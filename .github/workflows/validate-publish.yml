@@ -5,6 +5,11 @@ on:
     branches: [Dev, Release]
   push:
     branches: [Dev, Release]
+    paths-ignore:
+      - README.md
+      - CHANGELOG.md
+      - docs/**
+      - .github/workflows/validate-publish.yml
   workflow_dispatch:
 
 permissions:
