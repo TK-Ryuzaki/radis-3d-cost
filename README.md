@@ -14,6 +14,18 @@ L’application tourne avec Docker Compose et conserve ses données sur des doss
 
 Le classeur Excel V4 a servi de référence aux écrans et calculs; il n’est pas utilisé par l’application.
 
+## Aperçu
+
+Les images sont hébergées avec le dépôt afin qu’elles restent disponibles dans le temps. Clique sur une capture pour l’ouvrir en taille réelle.
+
+| Stock de filaments | Matériel et consommables |
+| --- | --- |
+| <a href="docs/images/stock-filaments.png"><img src="docs/images/stock-filaments.png" alt="Gestion des bobines et import ou export du stock de filaments" width="460"></a> | <a href="docs/images/stock-materiels.png"><img src="docs/images/stock-materiels.png" alt="Gestion du matériel, des catégories et des consommables" width="460"></a> |
+
+| Catalogues de fabricants | Exemple de devis PDF |
+| --- | --- |
+| <a href="docs/images/catalogues.png"><img src="docs/images/catalogues.png" alt="Configuration des catalogues de filament Bambu Lab, SUNLU, eSUN, Polymaker et ArianePlast" width="460"></a> | <a href="docs/images/devis-pdf.png"><img src="docs/images/devis-pdf.png" alt="Exemple de devis PDF généré par RADIS 3D Cost" width="350"></a> |
+
 ## Dépôt public et licence
 
 Le code du projet est distribué sous **PolyForm Noncommercial License 1.0.0**. Cette licence autorise l’usage, les modifications et leur redistribution pour des buts non commerciaux, avec les mentions requises. Elle ne permet pas l’usage commercial. Les dépendances tierces conservent leurs propres licences; voir `LICENSE` et `NOTICE`.
