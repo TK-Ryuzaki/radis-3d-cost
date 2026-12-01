@@ -2,7 +2,7 @@
 
 Les images suivent le versionnage sémantique. Les notes de chaque version sont reprises dans une Release GitHub et restent consignées ici.
 
-## [Unreleased]
+## [0.4.3] - 2026-12-01
 
 ### Corrigé
 
