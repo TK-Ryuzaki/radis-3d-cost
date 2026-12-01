@@ -3300,7 +3300,7 @@ def import_stock_filaments(request: Request, file: UploadFile = File(...), defau
         connection = current_connection()
         for item in preview["rows"]:
             exists = connection.execute(
-                "SELECT 1 FROM radis_stock_filaments WHERE external_source=%s AND external_id=%s",
+                "SELECT 1 FROM radis_stock_filaments WHERE external_source=%s AND external_id=%s AND archived_at IS NULL",
                 (preview["source"], item["external_id"]),
             ).fetchone()
             if exists:

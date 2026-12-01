@@ -2,6 +2,13 @@
 
 Les images suivent le versionnage sémantique. Les notes de chaque version sont reprises dans une Release GitHub et restent consignées ici.
 
+## [0.4.5] - 2026-12-01
+
+### Corrigé
+
+- Les bobines archivées après suppression ne bloquent plus leur réimportation depuis InvenTree ou un export RADIS; l’historique des anciennes bobines est conservé et les doublons sont toujours écartés parmi les bobines actives.
+- La contrainte d’unicité des références externes s’applique uniquement aux bobines actives, avec une migration automatique du schéma PostgreSQL.
+
 ## [0.4.4] - 2026-12-01
 
 ### Corrigé

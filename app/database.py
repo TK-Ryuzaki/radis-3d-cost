@@ -16,7 +16,7 @@ from psycopg.types.json import Jsonb
 
 LOGGER = logging.getLogger(__name__)
 STATE_LOCK_KEY = 784329105612
-CURRENT_SCHEMA_VERSION = 9
+CURRENT_SCHEMA_VERSION = 10
 _local = threading.local()
 
 SCHEMA = (
@@ -146,7 +146,7 @@ SCHEMA = (
     "ALTER TABLE radis_stock_filaments ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ",
     "ALTER TABLE radis_stock_filaments ADD COLUMN IF NOT EXISTS external_source TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE radis_stock_filaments ADD COLUMN IF NOT EXISTS external_id TEXT NOT NULL DEFAULT ''",
-    "CREATE UNIQUE INDEX IF NOT EXISTS radis_stock_filament_external_idx ON radis_stock_filaments (external_source,external_id) WHERE external_source <> '' AND external_id <> ''",
+    "CREATE UNIQUE INDEX IF NOT EXISTS radis_stock_filament_external_idx ON radis_stock_filaments (external_source,external_id) WHERE external_source <> '' AND external_id <> '' AND archived_at IS NULL",
     "CREATE INDEX IF NOT EXISTS radis_stock_filament_lookup_idx ON radis_stock_filaments (lower(brand), lower(material), lower(color))",
     "CREATE INDEX IF NOT EXISTS radis_stock_filament_location_idx ON radis_stock_filaments (lower(location))",
     """CREATE TABLE IF NOT EXISTS radis_stock_materials (
@@ -396,6 +396,20 @@ def initialize_database(seed_factory: Callable[[], dict[str, Any]], legacy_path:
             "ON radis_stock_filaments (lower(btrim(lot_code)))"
         )
         connection.execute("INSERT INTO radis_schema_version (version) VALUES (9) ON CONFLICT DO NOTHING")
+        # Keep imported source IDs unique among active spools. Archived rows retain
+        # their movement history, but must not prevent a later re-import from
+        # creating a fresh active spool for the same InvenTree/Spoolman item.
+        version_10 = connection.execute(
+            "SELECT 1 FROM radis_schema_version WHERE version=10"
+        ).fetchone()
+        if not version_10:
+            connection.execute("DROP INDEX IF EXISTS radis_stock_filament_external_idx")
+            connection.execute(
+                "CREATE UNIQUE INDEX radis_stock_filament_external_idx "
+                "ON radis_stock_filaments (external_source,external_id) "
+                "WHERE external_source <> '' AND external_id <> '' AND archived_at IS NULL"
+            )
+            connection.execute("INSERT INTO radis_schema_version (version) VALUES (10) ON CONFLICT DO NOTHING")
         if repaired:
             LOGGER.warning("Migration stock : %s Lot/ID vide(s) ou dupliqué(s) remplacé(s), aucune bobine supprimée.", repaired)
         bootstrapped = connection.execute("SELECT 1 FROM radis_auth_bootstrap WHERE id=1").fetchone()
