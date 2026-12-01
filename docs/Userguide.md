@@ -1,0 +1,65 @@
+# Guide utilisateur — paramètres du site
+
+Ce guide explique les réglages globaux de RADIS 3D Cost. La page **Paramètres** est réservée au groupe **Admin**. Les modifications s’appliquent aux nouveaux devis et factures; chaque document conserve les valeurs importantes avec lesquelles il a été créé.
+
+## Réglages des devis
+
+- **Titre et préfixe** définissent l’en-tête et les références des prochains devis.
+- **TVA par défaut**, **validité**, **main-d’œuvre par heure**, **taux d’échec** et **frais prédéfinis** fournissent les valeurs initiales du calculateur.
+- Les frais prédéfinis apparaissent dans la liste de frais de la page principale. Le calculateur permet aussi d’ajouter des frais propres à un devis.
+- **Langue de l’application** sélectionne le français ou l’anglais pour les pages et les nouveaux documents.
+- **Devise des devis** choisit la devise par défaut du site et des nouveaux devis.
+
+### Langue et devises
+
+Les devises disponibles sont EUR, USD, GBP, CHF, CAD, AUD et JPY. Les taux officiels sont lus auprès de la Banque centrale européenne, avec l’euro comme devise de base. Les devises autres que l’EUR sont activées après réception d’un taux exploitable; utilisez **Actualiser les tarifs** sur la page principale ou attendez la tâche du worker.
+
+Les taux BCE indiquent le nombre d’unités de la devise pour un euro. Le catalogue filament, les coûts des machines, le stock et les tarifs électriques sont conservés en EUR, puis convertis pour l’affichage et les calculs. USD et CAD conviennent aux devis destinés aux principaux marchés d’Amérique du Nord; EUR, GBP et CHF couvrent plusieurs marchés européens. La liste ne comprend pas toutes les devises locales d’Europe ou d’Amérique.
+
+Chaque devis enregistre sa devise, son taux de conversion et sa langue. Les PDF et factures issus d’un ancien devis gardent ces valeurs; changer les paramètres ne réécrit pas les documents historiques. Les graphiques de factures du Budget conservent les montants séparés par devise.
+
+## Facturation
+
+Dans l’onglet **Facturation**, réglez le titre, le préfixe, le délai de paiement, le nom légal, l’adresse, le numéro de TVA et l’IBAN. Le nom légal, l’adresse et l’IBAN doivent être valides avant l’émission d’une facture. L’IBAN est imprimé sur les nouvelles factures avec la communication libre correspondant à la référence de la facture.
+
+Le contrôle des documents permet de repérer les PDF plus anciens qui peuvent être mis à jour avec les fonctionnalités récentes. Lancez une migration uniquement lorsque l’interface indique qu’il reste des documents à corriger. Sauvegardez la base et le dossier des devis avant une migration importante.
+
+## Contrôle après mise à jour et tâches du worker
+
+Dans **Paramètres → Système**, lancez le contrôle après un déploiement. Il vérifie l’accès à PostgreSQL et aux tables attendues, la lecture des réglages, chaque paire de fichiers JSON/PDF enregistrée et la file Redis. Une liste vide de documents est signalée comme « sans objet ». Si le worker n’est pas détecté, le contrôle affiche un avertissement; les vérifications en erreur doivent être résolues avant de reprendre l’utilisation.
+
+La même page garde jusqu’à 100 tâches récentes dans Redis. Chaque ligne affiche le type, l’état, l’heure, les erreurs et le résultat partiel lorsqu’il existe. Les actualisations et migrations échouées ou incomplètes proposent **Relancer la tâche**. La relance est limitée à ces tâches connues; une migration peut être relancée après avoir corrigé son prérequis, par exemple l’IBAN manquant. Les résultats des tâches terminées sont conservés par RQ pendant 7 jours et ceux des tâches en échec jusqu’à 30 jours; l’historique Redis est borné aux 100 dernières entrées.
+
+## Identité du site et apparence
+
+L’onglet **Identité du site** règle le titre de l’onglet du navigateur, le titre affiché sur les pages, le fuseau horaire et l’origine HTTPS publique. Le fuseau choisit comment les dates sont montrées; l’heure réelle vient de l’horloge du NAS/serveur. Configurez la synchronisation NTP dans DSM ou sur l’hôte Docker.
+
+Le logo et le favicon se chargent avec les contrôles d’envoi. Les formats PNG, JPEG et WebP sont acceptés jusqu’à 5 Mo; le serveur les redimensionne et les convertit aux tailles adaptées. La même identité est utilisée dans les pages, devis et factures.
+
+L’onglet **Apparence / CSS** ajuste les tailles des textes, la largeur maximale des pages et la densité de l’interface. Il ne permet pas d’exécuter du CSS libre.
+
+## Catalogues, tarifs électriques et machines
+
+Dans **Sources et machines**, ajoutez ou modifiez les catalogues publics compatibles, activez les sources souhaitées et configurez les prix électriques par pays ou région. Le calculateur peut utiliser un de ces tarifs ou un tarif personnel pour un devis précis. Les statuts et le journal montrent le résultat des actualisations.
+
+Chaque profil de machine contient son nom, sa puissance moyenne, son prix d’achat, sa durée de vie et le tarif d’entretien horaire. Le calculateur affiche ces valeurs en lecture seule. La facture d’achat et le numéro de série d’une machine ne sont visibles que par les administrateurs.
+
+## E-mail et contact
+
+Dans **E-mail**, configurez le serveur SMTP, le port, STARTTLS ou SSL/TLS, l’utilisateur, le mot de passe et l’adresse d’envoi. Le mot de passe est chiffré dans les données du container et n’est pas réaffiché. Le bouton de test enregistre les réglages et envoie un courriel à l’adresse fournie.
+
+Dans **Contact**, ajoutez l’e-mail, le téléphone et le site web à imprimer sur les nouveaux documents. L’origine HTTPS publique, dans **Identité du site**, sert aux liens temporaires d’accès invité. Réglez aussi la rétention de l’accès en ligne (1 à 365 jours). Lorsqu’un devis ou une facture est envoyé, l’e-mail contient le lien, la référence et un code d’identification aléatoire unique. L’invité doit renseigner la référence et ce code pour consulter le document ou son PDF. La rétention expire l’accès invité; elle ne supprime pas l’historique interne. Après la mise à jour qui ajoute ce code, les anciens liens deviennent invalides; renvoyez les documents concernés pour créer une nouvelle invitation. Un devis peut être enregistré sans e-mail; il ne sera alors pas envoyé.
+
+## Utilisateurs et authentification
+
+Dans **Utilisateurs**, les administrateurs créent les comptes et peuvent leur attribuer plusieurs groupes : **Admin**, **Devis**, **Facturation**, **Budget** et **GestionStock**. Il n’y a pas d’inscription publique. Utilisez un compte par personne afin que l’auteur du document et l’historique d’accès soient identifiables.
+
+Le mode d’authentification est **local**, **Authentik** ou **OIDC (Synology SSO)**. Les modes externes s’appuient sur les groupes renvoyés par le fournisseur. Le compte Admin local reste disponible comme secours; la restriction à une ou plusieurs plages IP est facultative et désactivée par défaut. Ne configurez que les CIDR réellement utilisés par le proxy inverse de confiance.
+
+L’avertissement affiché lorsque l’Admin est connecté rappelle de ne pas utiliser ce compte pour les opérations quotidiennes. Donnez à chaque employé les groupes requis et réservez l’accès aux paramètres au groupe Admin.
+
+## Stock et Budget
+
+La page **Stock** permet d’importer des filaments, de suivre les bobines individuellement et de gérer consommables, catégories, emplacements et historique. Les devis ne déduisent pas automatiquement le stock : validez la consommation après la fabrication. La page **Budget**, accessible au groupe Budget, présente les achats enregistrés, les factures payées ou en attente, la TVA et les graphiques par période et par devise.
+
+Les factures d’achat de machines et leurs numéros de série sont réservés au groupe Admin. Les pages Devis, Factures, Stock et Budget sont contrôlées par les groupes correspondants.

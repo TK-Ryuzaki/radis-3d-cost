@@ -1,0 +1,107 @@
+services:
+  radis-3d-cost:
+    image: ghcr.io/tk-ryuzaki/radis-3d-cost:latest
+    pull_policy: always
+    container_name: radis-3d-cost
+    restart: unless-stopped
+    ports:
+      - "${APP_BIND_IP:-127.0.0.1}:${APP_HOST_PORT:-8084}:8080"
+    environment:
+      DATA_DIR: /data
+      QUOTE_DIR: /devis
+      SMTP_ENCRYPTION_KEY_FILE: ${SMTP_ENCRYPTION_KEY_FILE:-/data/.smtp-encryption.key}
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGDATABASE: ${POSTGRES_DB:-radis}
+      PGUSER: ${POSTGRES_USER:-radis}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Configure POSTGRES_PASSWORD dans l'environnement de la stack}
+      REDIS_URL: redis://redis:6379/0
+      RQ_QUEUE: radis-background
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      INITIAL_ADMIN_PASSWORD: ${INITIAL_ADMIN_PASSWORD:-}
+      PUID: ${PUID:-1001}
+      PGID: ${PGID:-1001}
+    volumes:
+      - ${DATA_ROOT:-/volume1/docker/radis-3d-cost}/data:/data
+      - ${DATA_ROOT:-/volume1/docker/radis-3d-cost}/devis:/devis
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  radis-3d-worker:
+    image: ghcr.io/tk-ryuzaki/radis-3d-cost:latest
+    pull_policy: always
+    container_name: radis-3d-worker
+    restart: unless-stopped
+    command: ["python", "-m", "app.worker"]
+    environment:
+      DATA_DIR: /data
+      QUOTE_DIR: /devis
+      SMTP_ENCRYPTION_KEY_FILE: ${SMTP_ENCRYPTION_KEY_FILE:-/data/.smtp-encryption.key}
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGDATABASE: ${POSTGRES_DB:-radis}
+      PGUSER: ${POSTGRES_USER:-radis}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Configure POSTGRES_PASSWORD dans l'environnement de la stack}
+      REDIS_URL: redis://redis:6379/0
+      RQ_QUEUE: radis-background
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      REFRESH_ON_START: ${REFRESH_ON_START:-true}
+      INITIAL_ADMIN_PASSWORD: ${INITIAL_ADMIN_PASSWORD:-}
+      PUID: ${PUID:-1001}
+      PGID: ${PGID:-1001}
+    volumes:
+      - ${DATA_ROOT:-/volume1/docker/radis-3d-cost}/data:/data
+      - ${DATA_ROOT:-/volume1/docker/radis-3d-cost}/devis:/devis
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  postgres:
+    image: postgres:17-alpine
+    container_name: radis-3d-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-radis}
+      POSTGRES_USER: ${POSTGRES_USER:-radis}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Configure POSTGRES_PASSWORD dans l'environnement de la stack}
+    volumes:
+      - ${DATA_ROOT:-/volume1/docker/radis-3d-cost}/postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  redis-data-init:
+    image: alpine:3.22
+    container_name: radis-3d-redis-permissions
+    restart: "no"
+    user: "0:0"
+    environment:
+      PUID: ${PUID:-1001}
+      PGID: ${PGID:-1001}
+    command: ["sh", "-c", "mkdir -p /data && chown -R \"$${PUID}:$${PGID}\" /data"]
+    volumes:
+      - ${DATA_ROOT:-/volume1/docker/radis-3d-cost}/redis-data:/data
+
+  redis:
+    image: redis:7-alpine
+    container_name: radis-3d-redis
+    restart: unless-stopped
+    user: "${PUID:-1001}:${PGID:-1001}"
+    command: ["redis-server", "--appendonly", "yes", "--save", "60", "1000"]
+    volumes:
+      - ${DATA_ROOT:-/volume1/docker/radis-3d-cost}/redis-data:/data
+    depends_on:
+      redis-data-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10

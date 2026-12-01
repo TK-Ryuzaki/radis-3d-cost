@@ -1,0 +1,193 @@
+# Changelog
+
+Les images suivent le versionnage sémantique. Les notes de chaque version sont reprises dans une Release GitHub et restent consignées ici.
+
+## [0.4.1] - 2026-12-01
+
+### Publication
+
+- Prépare le dépôt public `radis-3d-cost` avec les branches de collaboration `Dev` et de distribution `Release`.
+- Le contrôle de version consulte désormais les releases du dépôt public sans exiger de jeton GitHub.
+- La validation de la branche `Release` construit et publie l’image GHCR ainsi que la release GitHub correspondante.
+- Le code RADIS original est placé sous PolyForm Noncommercial 1.0.0; les composants tiers gardent leurs propres licences.
+
+## [0.4.0] - 2026-12-01
+
+### Ajouté
+
+- L’onglet **Paramètres → Système** conserve les 100 dernières tâches du worker dans Redis, montre les erreurs et résultats partiels, et permet de relancer uniquement les actualisations de sources et migrations documentaires reconnues.
+- Ajoute un contrôle post-mise à jour accessible à Admin pour vérifier PostgreSQL, la version du schéma, les réglages, l’accès aux fichiers JSON/PDF, Redis et la présence du worker.
+- Les pages Paramètres et les diagnostics système prennent en charge le français et l’anglais pour ces nouvelles fonctions.
+
+### Sécurité
+
+- La relance ne peut pas exécuter de chemin de tâche fourni par l’utilisateur; elle utilise une liste fixe de tâches internes et exige un état en échec ou partiel.
+- L’historique n’expose que le résumé de l’exception et masque les paramètres d’URL et les valeurs ressemblant à des secrets.
+- Le contrôle des documents ne lit que les fichiers situés dans les répertoires documentaires autorisés et refuse les liens symboliques.
+
+## [0.3.1] - 2026-12-01
+
+### Corrigé
+
+- La migration documentaire applique maintenant le logo actuellement configuré aux devis et factures archivés; chaque PDF remplacé est conservé dans les archives.
+- Le panneau de maintenance des documents précise que le logo actuel sera appliqué lors de la mise à jour.
+
+## [0.3.0] - 2026-12-01
+
+### Ajouté
+
+- Sécurise les liens invités avec un code d’identification aléatoire unique, envoyé avec la référence par e-mail; seul son condensat est conservé en base.
+- Ajoute le groupe **Budget** avec un contrôle d’accès indépendant pour la page et l’API du budget, y compris les mappings Authentik et OIDC.
+- Affiche la durée de consultation en ligne dans les devis, factures et e-mails, et décrit dans les paramètres sa portée (l’historique interne reste conservé).
+
+### Amélioré
+
+- Remplace la case d’envoi de facture par un interrupteur accessible aligné avec son libellé.
+- Permet de créer un devis sans adresse e-mail; le bouton d’envoi l’enregistre sans envoi si l’adresse est absente.
+- À la mise à jour, révoque les anciens liens invités qui ne possèdent pas de code; renvoyer le devis ou la facture pour créer une nouvelle invitation sécurisée.
+
+## [0.2.9] - 2026-12-01
+
+### Amélioré
+
+- Complète les traductions anglaises des pages de devis, factures, compte, paramètres, stock et budget, y compris les messages de validation et attributs d’aide.
+- La devise du site et des nouveaux documents peut être EUR, USD, GBP, CHF, CAD, AUD ou JPY; les taux BCE sont utilisés pour les calculs et les documents gardent leur devise, leur taux et leur langue.
+- Ajoute les guides d’installation Docker/Portainer/Caddy et de paramétrage utilisateur, reliés depuis le README.
+- Ajoute `APP_BIND_IP` au Compose pour permettre à Caddy sur un autre hôte d’accéder au port applicatif via le réseau local.
+
+### Sécurité
+
+- Les nouvelles bases PostgreSQL exigent un secret initial unique pour le compte Admin; le mot de passe public `admin` n'est plus créé.
+- Le serveur recalcule les coûts machine, main-d’œuvre, TVA, énergie configurée et tarifs de stock à partir des données persistées, sans faire confiance aux valeurs protégées du navigateur.
+- Authlib passe à une version corrigée des avis signalés par `pip-audit`; le flux BCE utilise `defusedxml` avec une limite de taille dédiée.
+- Le parseur BCE refuse explicitement les DTD et entités; les API JSON sont plafonnées à 1 Mio et les imports/téléversements gardent leurs limites dédiées.
+- Les requêtes SQL dynamiques utilisent les identifiants psycopg composables et les valeurs restent paramétrées. L'en-tête HSTS est ajouté aux réponses.
+
+### Tests
+
+- Ajoute des tests des conversions pour les sept devises disponibles, des valeurs de calcul faisant autorité côté serveur et du rejet des DTD/entités XML.
+
+## [0.2.8] - 2026-11-30
+
+### Ajouté
+
+- Les paramètres définissent le tarif horaire de main-d’œuvre, le taux d’échec par défaut et une liste de frais prédéfinis réutilisables dans les devis.
+- Sur la page principale, le taux de main-d’œuvre est en lecture seule, le taux d’échec reste ajustable et la TVA propose le taux configuré ou 0 %.
+
+### Corrigé
+
+- L’ajout d’une matière ajoute uniquement la nouvelle ligne au tableau; les lignes déjà saisies restent intactes.
+
+## [0.2.7] - 2026-11-30
+
+### Ajouté
+
+- Le Budget récapitule le prix d’achat configuré pour chaque machine et leur total en euros.
+- Les pages Devis et Factures affichent leurs archives par tranches de 25 documents, avec recherche et filtres conservés.
+
+### Corrigé
+
+- Le résumé du calculateur passe sous le formulaire quand l’écran ou la taille du texte ne permet plus une grille à deux colonnes.
+- Les formulaires, l’en-tête, les tableaux et les filtres s’adaptent mieux aux écrans étroits; les tableaux larges restent consultables avec défilement horizontal.
+
+## [0.2.6] - 2026-11-29
+
+### Ajouté
+
+- Réglages globaux d’apparence dans les paramètres : tailles de texte, largeur du contenu et densité d’espacement, avec des valeurs validées côté serveur.
+- Le Budget permet de choisir une période mensuelle (par défaut janvier à décembre de l’année en cours), sépare le montant hors TVA et la TVA, et filtre ses graphiques et listes sur cette période.
+- Les tableaux de bobines, matériels et historique du stock sont paginés; la référence fabricant réutilise le champ SKU existant des matériels.
+
+### Amélioré
+
+- Les graphiques du Budget affichent les échelles monétaires et des montants mensuels au survol.
+- L’état des catalogues de la page d’accueil se replie par défaut; le badge d’état des sources n’a plus de fond opaque dans l’en-tête.
+
+## [0.2.5] - 2026-11-29
+
+### Ajouté
+
+- Vérification des releases GitHub avec avertissement de mise à jour et numéro de version dans le pied de page; le jeton privé facultatif est configuré dans `.env`.
+- Fuseau horaire IANA configurable pour les références, dates, affichages et horaire quotidien du worker; l'horloge reste celle du serveur Docker/NAS.
+- Graphiques mensuels de dépenses et de factures sur 12 mois, avec sélection de devise.
+
+### Amélioré
+
+- La migration répare les Lot/ID vides ou en double sans supprimer de bobine, puis impose l'unicité en base; les nouveaux lots vides obtiennent un identifiant automatique et les doublons saisis sont refusés.
+- L'édition complète des bobines et matériels se fait dans le bouton **Détails**; les quantités corrigées créent un mouvement d'historique, et les tableaux ne contiennent plus de champs éditables.
+- Les catégories de matériel sont repliées par défaut et l'ajout ne dépend plus d'un formulaire détaché après la requête.
+- Le Budget filtre et pagine les factures et achats côté serveur, par 25 lignes, au lieu de charger l'historique entier.
+
+## [0.2.4] - 2026-11-28
+
+### Ajouté
+
+- Import de bobines au format CSV, TSV, XLSX et JSON, avec prise en charge des colonnes InvenTree et des exports Spoolman courants.
+- Export du stock de filaments en CSV RADIS, Spoolman et InvenTree.
+- Recherche et filtres par marque, matière et emplacement pour les bobines; recherche et filtres par catégorie et emplacement pour les matériels; filtres de l’historique par texte et type de mouvement.
+- Gestion des catégories de matériels; une catégorie supprimée laisse ses matériels sans catégorie.
+- Accueil personnalisé avec message selon l’heure, nom affiché et horloge en direct; avertissement visible lorsqu’un administrateur est connecté.
+
+### Amélioré
+
+- Les importations conservent chaque bobine séparément, décomposent les quantités InvenTree, utilisent un poids par défaut configurable et ignorent les identifiants déjà importés.
+- Les indicateurs d’actualisation passent au vert, à l’orange ou au rouge selon l’état réel des catalogues; l’état global se trouve sous le bouton d’actualisation.
+- Les catalogues suppriment les références dupliquées, ignorent les URL configurées plusieurs fois et privilégient le flux Shopify groupé; les boutiques qui le bloquent repassent aux fiches produit avec quatre requêtes simultanées au maximum.
+
+## [0.2.3] - 2026-11-28
+
+### Corrigé
+
+- Import de `connect_database` dans les routes de stock; il manquait et faisait échouer la lecture et les mouvements du stock avec une erreur 500.
+
+## [0.2.2] - 2026-11-28
+
+### Corrigé
+
+- Les erreurs des routes ne sont plus renvoyées à tort comme une indisponibilité du service d’authentification; elles sont journalisées comme erreurs internes.
+- Les PDF de devis version 2 migrent vers la ligne « Établi par » de la version 3.
+- Les factures version 4 migrent vers les coordonnées de contact de la version 5.
+- Ajout du stock de filaments comme source sélectionnable dans **Marque / catalogue** sur la page du calculateur.
+
+## [0.2.1] - 2026-11-28
+
+### Corrigé
+
+- Ajout de `httpx`, requis par le client OpenID Connect d'Authlib, afin que l'application démarre correctement dans l'image Docker.
+
+## [0.2.0] - 2026-11-28
+
+### Ajouté
+
+- Identité configurée du site (favicon, logo, titre de navigateur et titre des pages) sur toutes les pages, avec les valeurs intégrées comme valeurs de repli.
+- Historique de dernière connexion, adresse IP et pays visible aux administrateurs pour les comptes locaux et SSO.
+- Connexion de secours réservée aux comptes Admin locaux lors de l’utilisation d’Authentik ou d’OIDC Synology; restriction IP/CIDR facultative, désactivée par défaut.
+- Factures d’achat et numéros de série des machines, visibles uniquement aux administrateurs.
+- Liens invités temporaires pour consulter un devis ou une facture et télécharger son PDF, transmis par e-mail avec contrôle de référence, jeton haché, expiration, révocation et limitation de débit.
+- Coordonnées de contact dans les PDF de devis et de facture.
+- Groupe `GestionStock`, inventaire de filaments et de matériel, emplacements, historique d’achats et de sorties, liaison des bobines aux devis et déduction manuelle après fabrication.
+- Étiquettes PDF réelles pour QR ronds de 24 mm et formats descriptifs de 54 × 17 mm, imprimables depuis le navigateur sur Brother QL ou une autre imprimante.
+- Page Budget avec dépenses d’inventaire et factures payées ou en attente, regroupées par devise.
+- Authentification OpenID Connect pour Synology SSO, en complément d’Authentik.
+
+### Sécurité et migrations
+
+- Les données utilisateur et inventaire restent dans PostgreSQL; les nouvelles colonnes sont ajoutées sans supprimer les données existantes.
+- Le jeton invité reste dans le fragment d’URL, n’est jamais envoyé dans le chemin HTTP, et seule son empreinte est persistée.
+- Les détails de facture machine sont retirés de l’API de calcul et protégés par le rôle Admin.
+- L’image Docker versionnée `0.2.0` permet de revenir à une version précédente sans remplacer l’historique des documents.
+
+## [0.1.0] - 2026-11-27
+
+### Ajouté
+
+- Première version sémantique de l'image du calculateur RADIS 3D.
+- Calcul des coûts d'impression, catalogues de filaments, devis et factures PDF, envoi par e-mail et archivage PostgreSQL.
+- Comptes locaux ou Authentik, groupes multiples par compte et filtres « Mes documents ».
+- Worker Redis pour les actualisations et migrations en arrière-plan.
+
+### Modifié
+
+- Le taux de conversion de la devise sélectionnée est affiché dans l'onglet **Devis** des paramètres.
+- L'écran **Matières utilisées** commence avec une ligne, que l'utilisateur peut compléter selon ses besoins.
+- Les paramètres sont répartis par onglets pour faciliter leur lecture.

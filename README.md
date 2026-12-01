@@ -1,0 +1,135 @@
+# RADIS Laboratory — Calculateur impression 3D
+
+Application web de calcul de coûts d’impression 3D, avec gestion de devis, factures, stock, budget et export PDF. Le classeur V4 a servi de référence aux écrans et calculs; il n’est pas utilisé par l’application.
+
+## Dépôt public et licence
+
+Le code du projet est distribué sous **PolyForm Noncommercial License 1.0.0**. Cette licence autorise l’usage, les modifications et leur redistribution pour des buts non commerciaux, avec les mentions requises. Elle ne permet pas l’usage commercial. Les dépendances tierces conservent leurs propres licences; voir `LICENSE` et `NOTICE`.
+
+## Branches et contributions
+
+- **Dev** est la branche de développement et la branche par défaut. Les contributions publiques arrivent par des pull requests vers `Dev`. Les forks non commerciaux sont autorisés par la licence.
+- **Release** contient le code validé à distribuer. Après validation, les mainteneurs y fusionnent `Dev`, incrémentent `VERSION` et ajoutent les notes dans `CHANGELOG.md`.
+- Le workflow GitHub relance les contrôles sur `Release`, construit l’image et la publie dans GHCR. Une release GitHub est créée depuis le changelog.
+
+L’image est stockée dans le registre `ghcr.io/tk-ryuzaki/radis-3d-cost`; une branche Git contient le code source qui la construit, pas les couches Docker elles-mêmes. `latest` suit la dernière publication et les tags versionnés permettent d’épingler une version précise.
+
+## Démarrage avec Docker Compose
+
+Guides de déploiement et de configuration : [Installation](docs/Installation.md) · [Guide utilisateur et paramètres](docs/Userguide.md).
+
+1. Clone la branche `Release` et prépare les variables :
+
+   ```sh
+   git clone --branch Release https://github.com/TK-Ryuzaki/radis-3d-cost.git
+   cd radis-3d-cost
+   cp .env.example .env
+   ```
+
+2. Modifie au minimum `POSTGRES_PASSWORD`, `INITIAL_ADMIN_PASSWORD` et `DATA_ROOT` dans `.env`. Choisis des secrets uniques; ne les ajoute jamais au dépôt.
+3. Lance l’application :
+
+   ```sh
+   docker compose pull
+   docker compose up -d
+   ```
+
+L’image et les releases sont publiques; Portainer n’a donc pas besoin d’un jeton GHCR pour les télécharger. L’application interroge la page publique des releases GitHub sans jeton pour signaler une nouvelle version.
+
+Le port applicatif par défaut est `8084` sur l’hôte et `8080` dans le conteneur. PostgreSQL, Redis et le worker restent sur le réseau Docker interne. Toutes les données persistantes utilisent des dossiers locaux sous `DATA_ROOT` : `data`, `devis`, `postgres-data` et `redis-data`.
+
+Pour installer une nouvelle version, tire l’image mise à jour et redémarre la stack. Le contrôle **Paramètres → Système** permet ensuite de vérifier PostgreSQL, les réglages, les documents et le worker.
+
+## Calcul repris de V4
+
+- Matière : somme des grammes (modèle + supports/purge) multipliés par le prix €/kg.
+- Électricité : durée × puissance moyenne / 1000 × prix €/kWh.
+- Amortissement : durée × prix machine / durée de vie utile.
+- Entretien : durée × provision horaire.
+- Main-d'œuvre : minutes actives / 60 × taux horaire.
+- Provision pour échecs : (matière + électricité + amortissement + entretien) × taux / (1 − taux).
+- Coût du lot : somme de ces composantes et des autres frais.
+- Prix unitaire HT : coût par pièce × (1 + majoration); prix TTC : prix HT × (1 + TVA).
+
+Les machines et leurs paramètres se gèrent dans **Paramètres**; ils sont affichés en lecture seule sur la page du calculateur. Les réglages sont répartis dans des onglets (devis, facturation, identité, sources et machines, e-mail, utilisateurs). L'écran permet aussi d'ajouter des catalogues Shopify compatibles, le catalogue officiel eSUN EU, et des tarifs électriques manuels. Le tarif personnel ponctuel peut toujours remplacer le tarif enregistré. Sur la page principale, une ligne de matière est affichée au départ; chaque ligne permet de choisir la marque/le catalogue et peut être ajoutée ou retirée. La marque apparaît également dans le tableau et le PDF du devis.
+
+La section SMTP de **Paramètres** configure le serveur, le port, STARTTLS/SSL, l'identifiant, le mot de passe et l'adresse d'expédition. L'identifiant et le mot de passe sont chiffrés avec Fernet (chiffrement authentifié) dans `/data/smtp-settings.json`; les installations déjà configurées sont migrées depuis les anciens champs en clair dès la première lecture. La clé est créée automatiquement dans `/data/.smtp-encryption.key` avec des permissions `0600` et doit être sauvegardée avec les données. Ainsi, une copie du seul fichier JSON ne révèle pas les identifiants. Pour protéger aussi contre la lecture ou le vol complet du dossier `DATA_ROOT/data`, configure une clé hors de ce dossier et monte-la en lecture seule; `SMTP_ENCRYPTION_KEY_FILE` permet d'indiquer son chemin. Exemple de montage Compose après création d'une clé persistante sur l’hôte Docker :
+
+Pour une nouvelle installation, génère la clé une fois sur l’hôte Docker avec Python 3 :
+
+```sh
+mkdir -p /volume1/docker/radis-3d-cost
+python3 -c 'import base64,secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())' > /volume1/docker/radis-3d-cost/smtp-encryption.key
+chmod 600 /volume1/docker/radis-3d-cost/smtp-encryption.key
+```
+
+Puis ajoute ce montage au Compose :
+
+```yaml
+environment:
+  SMTP_ENCRYPTION_KEY_FILE: /run/secrets/smtp_encryption_key
+volumes:
+  - /volume1/docker/radis-3d-cost/smtp-encryption.key:/run/secrets/smtp_encryption_key:ro
+```
+
+Sur une installation existante, réutilise `/data/.smtp-encryption.key` (copie-le hors du dossier local avant d'ajouter le montage) au lieu d'en générer un autre. Ne remplace pas une clé existante sans reprendre l'ancienne : sans elle, les identifiants chiffrés ne peuvent pas être déchiffrés. Le bouton de test envoie un e-mail de validation à l'adresse indiquée. Le calculateur permet ensuite de générer et envoyer un devis ou une facture au client, ou de renvoyer un document depuis son historique.
+
+Le logo et le favicon n'acceptent plus d'URL distante. La page **Paramètres** accepte les formats PNG, JPEG et WebP, jusqu'à 5 Mo par fichier; SVG, GIF et les fichiers dont le contenu n'est pas une image valide sont refusés. Le serveur retire les métadonnées, redresse les photos, puis redimensionne le logo à 1200 × 360 pixels maximum et l'icône à 128 × 128; les images traitées ne dépassent pas 2 Mo. Le site fournit aussi son logo et son favicon RADIS par défaut. Les fichiers personnalisés sont enregistrés sous des noms fixes dans `/data/uploads`.
+
+## Sources et conservation des valeurs
+
+Le catalogue Bambu est chargé depuis la page de collection officielle configurée dans `BAMBU_COLLECTION_URL` (domaine Shopify EU `bambulab-eu.myshopify.com`). L'application retire les antislashs accidentels et le préfixe de langue Shopify (`/en-be/`), puis utilise d'abord le flux public Shopify groupé (jusqu'à 250 produits par requête). Si une boutique refuse ce flux ou renvoie une limitation `429`, l'import récupère les fiches produit publiques avec au plus quatre requêtes simultanées. Les anciennes URL `/products.json` sont converties en page de collection; l'ancien hôte `eu.store.bambulab.com` est remplacé par le domaine Shopify EU. Les variantes tarifées comprennent matière, couleur/option, SKU, format, poids, prix courant, prix catalogue éventuel, disponibilité, lien et date de collecte. Les références qui disparaissent du flux sont conservées comme indisponibles. Les valeurs V4 présentes au premier lancement sont marquées comme exemples et le bandeau le signale.
+
+La source CREG est le tableau de bord mensuel PDF. L'import retient la ligne résidentielle « prix moyen commercial de l'électricité (all in) » à 3 500 kWh/an et divise les factures annuelles des quatre zones par 3 500. L'import valide les valeurs avant remplacement; sur erreur, le dernier tarif reste enregistré et l'erreur est montrée dans l'interface.
+
+Les URL officielles des catalogues européens sont [SUNLU](https://fr.store.sunlu.com/en/collections/3d-printer-filament) et [eSUN](https://eu.esun3d.com/filaments). Les anciennes adresses `esun3dstoreeu.com` sont automatiquement remplacées par l'URL eSUN EU. L'import eSUN lit les fiches publiques et leurs données structurées; seules les variantes dont le prix est en EUR et le poids de bobine est identifiable sont ajoutées. La page principale affiche l'état de chaque source pendant l'actualisation, le nombre de références et les derniers messages de résultat; le journal container (`docker logs`) consigne aussi démarrage, succès ou erreur par catalogue.
+
+Chaque bobine possède un `Lot / ID` unique, généré automatiquement si le champ est vide. Les identifiants en double saisis à la main sont refusés; lors de la migration, les anciennes bobines vides ou en doublon reçoivent un nouvel ID et restent en stock. Les changements complets d'une bobine ou d'un matériel se font dans **Détails**; les quantités modifiées ajoutent un mouvement de correction à l'historique. La page **Budget** ne charge que 25 factures et 25 achats par page, avec filtres, recherche et graphiques mensuels sur 12 mois.
+
+Le PDF d'un devis inclut le logo configuré du site, la description facultative du projet, les lignes de filament, les autres frais détaillés, le numéro de version, le détail des coûts et les prix du lot. Chaque devis est conservé avec son PDF dans l'historique persistant et peut être chargé pour modification; chaque modification augmente sa version et archive le PDF précédent. L'historique peut être filtré par référence ou nom du client. La page d'accueil s'ouvre toujours sur un devis vierge et ne restaure pas automatiquement le dernier devis.
+
+Les archives sont séparées de la page principale : **Devis** (`/quotes`) conserve la recherche, le PDF, l'envoi e-mail, le chargement et la modification; **Factures** (`/invoices`) conserve la création, la recherche, le PDF, l'e-mail, les échéances et les statuts. Chaque page comporte le filtre **Mes documents**, appliqué par le serveur au compte connecté. Les nouveaux devis et factures affichent aussi le nom d'utilisateur de leur créateur dans la liste et le PDF; les documents déjà présents n'ont pas de créateur historique et ne figurent donc pas dans ce filtre. Les deux pages permettent aussi de supprimer un document; un devis encore lié à une facture doit d'abord être libéré, et une facture payée ne peut être supprimée que par Admin.
+
+Un devis peut être émis en facture avec une numérotation distincte, les coordonnées complètes du client et les montants figés du devis d'origine. Le logo du site figure sur les PDF des devis et des factures. Les factures PDF et JSON sont conservées dans `/devis/factures/AAAA/MM/JJ`. La recherche porte sur le numéro de facture, le devis source, le nom, l'e-mail ou le numéro TVA du client. La liste suit l'échéance et l'état; elle permet de renvoyer le PDF par e-mail, changer l'échéance, marquer une facture comme payée ou l'annuler. Une facture payée ou annulée reste archivée et son état ne peut plus être réouvert. Le nom légal, l'adresse et un IBAN valide doivent être renseignés dans **Paramètres** avant la première émission. Chaque PDF affiche l'IBAN enregistré à la date d'émission et sa communication libre reprend le numéro de facture.
+
+Dans **Identité du site**, configure une origine publique HTTPS (sans chemin) pour les liens invités et les étiquettes QR. Lorsqu'un devis ou une facture est envoyé par e-mail, le message inclut un lien temporaire, la référence et un code d’identification aléatoire unique; les deux champs sont requis pour ouvrir le document et télécharger son PDF. Le jeton et le code sont hachés en base, le code n’est jamais conservé en clair, le lien expire selon la rétention configurée et il est révoqué lors d'un nouvel envoi. La rétention concerne l’accès invité en ligne; l’historique interne reste conservé. Un devis peut être créé sans adresse e-mail; dans ce cas, il n’est pas envoyé. L'adresse e-mail, le téléphone et le site renseignés dans **Contact** apparaissent sur les nouveaux PDF. Le logo et le favicon du site sont aussi appliqués aux pages Compte et Connexion.
+
+La page **Stock** (`/stock`) est réservée au groupe **GestionStock**. Elle suit les bobines une par une (catalogue, marque, couleur, poids initial et restant, emplacement, lot, coût) et les matériels d'entretien et de réparation. Les détails sont modifiables; les achats, consommations et corrections restent horodatés. Une bobine peut être associée à un devis; la sortie de matière se valide après fabrication. Les liens d'étiquette génèrent un PDF QR rond de 24 mm ou descriptif de 54 × 17 mm, à imprimer à l'échelle réelle depuis le navigateur sur une Brother QL ou une autre imprimante. Aucun envoi réseau direct vers l'imprimante n'est effectué. La page **Budget** (`/budget`) montre les dépenses d'achat enregistrées et les factures payées ou en attente, regroupées par devise.
+
+Le stock accepte les exports CSV/TSV/XLSX InvenTree et les exports CSV/JSON Spoolman, avec aperçu avant validation. Les identifiants de bobine source empêchent un nouvel import en double; les quantités InvenTree sont séparées en bobines distinctes. Si le poids est absent, l'opérateur indique un poids par défaut à l'import. L'export propose un CSV complet RADIS ou un format CSV Spoolman/InvenTree. Les tableaux de bobines, matériels et historique ont des filtres de recherche. Les catégories de matériels se créent, se renomment et se suppriment; leur suppression laisse les éléments sans catégorie.
+
+Les formats PDF des devis et des factures sont versionnés. Après une mise à jour de l'application, le contrôle dans **Paramètres** indique combien de PDF ont besoin de la nouvelle fonction. Le bouton ne s'active que lorsqu'une mise à niveau est nécessaire. Les factures qui n'ont pas encore d'IBAN archivé attendent qu'un IBAN valide soit enregistré; les devis peuvent être mis à niveau indépendamment. La migration est idempotente, conserve le PDF précédent à côté du document et journalise l'action. Les documents déjà au format courant ou plus récent restent inchangés.
+
+Après un déploiement, **Paramètres → Système → Lancer le contrôle** vérifie l’accès à PostgreSQL et aux tables attendues, la lecture des réglages, l’accès aux fichiers JSON/PDF enregistrés et la file Redis. Une absence de documents est signalée comme non applicable; l’absence d’un worker est un avertissement. Consultez le résultat avant de remettre l’application à ses utilisateurs.
+
+## Utilisateurs, rôles et authentification
+
+Toutes les pages et API applicatives nécessitent une session, sauf `/login`, les ressources minimales de Connexion et `/guest`. Cette page invitée ne donne accès qu'au document associé à son lien, après vérification de la référence et du code d’identification aléatoire reçu par e-mail. Aucune inscription publique n'existe. Un administrateur crée, désactive, modifie ou supprime les comptes locaux dans **Paramètres**; les mots de passe temporaires sont remplacés à la première connexion. Les mots de passe sont hachés en Argon2id. Les sessions utilisent des jetons aléatoires dont seuls les condensats sont conservés dans PostgreSQL, expirent après 12 heures et peuvent être révoqués par déconnexion, changement ou réinitialisation du mot de passe. Les écritures vérifient l'origine et un jeton CSRF. Les tentatives de connexion et les accès invités sont limités par Redis; si Redis est indisponible, la connexion locale échoue sans ouvrir l'accès.
+
+Les rôles locaux sont **Admin**, **Devis**, **Facturation**, **Budget** et **GestionStock**. Un compte peut cumuler plusieurs groupes. Admin gère les paramètres et tous les écrans; Devis crée, consulte, modifie, envoie et supprime les devis; Facturation émet et gère les factures; Budget accède aux graphiques et données budgétaires; GestionStock gère les bobines et les matériels. Admin seul voit les factures d'achat des machines et leurs numéros de série. Les factures payées ne peuvent être supprimées que par Admin. Les devis liés à une facture ne peuvent être supprimés qu'après suppression de la facture. Les actions de compte et les suppressions de documents sont inscrites dans le journal d'audit PostgreSQL. **Utilisateurs** affiche la dernière connexion, l'adresse IP et, si le proxy fournit un en-tête GeoIP de confiance, le pays.
+
+Le choix **Authentik** délègue les identités et groupes au proxy. Les en-têtes par défaut sont `X-authentik-username` et `X-authentik-groups`, avec les groupes `Admin`, `Devis`, `Facturation`, `Budget` et `GestionStock`. OIDC (Synology SSO) propose aussi le mapping du groupe Budget. Renseigne le CIDR des proxies de confiance que l'application voit sur la connexion réseau. Uvicorn n'interprète pas les en-têtes `X-Forwarded-*`; le proxy doit retirer les en-têtes d'identité reçus du navigateur puis définir ses propres en-têtes après authentification. Les en-têtes venant d'une autre adresse sont ignorés. Le bouton de déconnexion renvoie vers le point de sortie de l'outpost Authentik puis revient à `/login`; vérifie que le proxy route `/outpost.goauthentik.io/` vers l'outpost.
+
+Le mode **OIDC (Synology SSO)** utilise l'URL Well-known, l'Application ID et le secret de SSO Server; le callback déclaré chez Synology est `/api/auth/oidc/callback` sur l'origine HTTPS publique. Les deux modes externes gardent le compte Admin local comme secours. La restriction de ses adresses IP/CIDR est facultative et désactivée par défaut. Les connexions locales Admin peuvent être limitées à un ou plusieurs réseaux dans **Paramètres**. Les en-têtes GeoIP sont lus uniquement depuis un proxy de confiance; aucune géolocalisation externe n'est appelée.
+
+## Limites de cette version
+
+- Les valeurs machine et tarifs de départ sont les valeurs illustratives de V4. Le bandeau les identifie jusqu'à une actualisation réussie.
+- Les pages publiques Bambu, eSUN et le PDF CREG peuvent évoluer. Toute extraction échouée conserve les données valides déjà présentes; le statut et le journal indiquent l'échec par source.
+- Les coordonnées et mentions TVA de l'émetteur et du client doivent être vérifiées avant usage commercial. Tous les utilisateurs partagent les mêmes réglages et archives; les documents ne sont pas cloisonnés par utilisateur.
+- Les liens invités et QR nécessitent une origine HTTPS publique configurée. Les étiquettes sont envoyées au navigateur en PDF; l'impression réseau Brother n'est pas pilotée par le serveur.
+- Pas de modification ni d'export Excel.
+
+## Devis multidevises et anglais
+
+La devise et la langue se choisissent dans **Paramètres**. Les devis peuvent être établis en EUR, USD, GBP, CHF, CAD, AUD ou JPY. Les taux de référence sont récupérés une fois par jour depuis le flux XML officiel de la Banque centrale européenne et lors de l'actualisation manuelle. Le tarif du catalogue, les coûts machine et les tarifs électriques restent conservés en EUR; l'application les convertit à l'affichage et au calcul. Chaque devis enregistre sa devise, son taux et sa langue afin que les anciens PDF et modifications restent cohérents. Les taux BCE sont nécessaires avant d'activer une devise autre que l'euro. USD et CAD couvrent les principaux marchés d'Amérique du Nord; EUR, GBP et CHF couvrent les principaux marchés européens.
+
+## Audit de sécurité
+
+Les contrôles revus pour cette version couvrent l'authentification avant les routes HTML et API, l'autorisation par rôle côté serveur, l'absence d'inscription publique, l'obligation de remplacer les mots de passe temporaires, le hachage Argon2id, les sessions révocables, la protection CSRF et la validation d'origine. La configuration Authentik n'accepte les en-têtes d'identité que lorsque la connexion vient d'un CIDR de proxy administrativement configuré. Les pièces d'achat machine sont protégées par le rôle Admin. Les liens invités ont un jeton et un code d’identification aléatoires, des empreintes stockées en base, une vérification de la référence et du code, une date d'expiration, une révocation et une limitation par IP et jeton; aucun secret ne passe dans le chemin HTTP. Les pages `/docs`, `/redoc` et l'OpenAPI sont désactivées. Les réponses applicatives ne sont pas mises en cache.
+
+Garde le port applicatif lié à `127.0.0.1` si le proxy HTTPS tourne sur le même hôte. Si Caddy tourne sur un autre serveur, utilise `APP_BIND_IP` avec l’adresse LAN de l’hôte Docker, puis limite ce port dans le pare-feu à l’adresse de Caddy. Ne définis pas `COOKIE_SECURE=false` sur un accès exposé. En mode Authentik, une liste CIDR trop large ou un proxy qui ne supprime pas les en-têtes entrants peut permettre l'usurpation d'identité; n'y inscris que l'adresse ou le petit sous-réseau réellement utilisé par le proxy. Le compte Admin local est conservé comme secours en mode SSO; configure une restriction IP si l'accès ne doit être possible que depuis le réseau local.
+
+Les archives sont communes aux rôles autorisés, pas privées par utilisateur; une séparation par propriétaire demanderait un modèle de données et des règles métier supplémentaires. Les suppressions sont définitives pour les fichiers et les lignes documentaires, mais la référence de l'action reste dans le journal d'audit. Sauvegarde PostgreSQL et `/devis` ensemble. Les contrôles effectués ici sont une revue statique du nouveau flux d'authentification et de ses routes, pas un audit d'intrusion sur une installation de production.
+
+Les protections précédentes restent en place : URL de catalogue HTTPS, refus des adresses IP privées/locales, revalidation des redirections, plafonds de taille, politique CSP, champs numériques et PDF validés, images converties côté serveur, et clé Fernet pour les identifiants SMTP. Le chiffrement SMTP ne protège pas contre le vol conjoint de la clé et des données; monter une clé externe en lecture seule pour ce scénario. La validation DNS SSRF ne fixe pas l'adresse résolue au socket; le filtrage réseau sortant reste recommandé pour une exposition non fiable.

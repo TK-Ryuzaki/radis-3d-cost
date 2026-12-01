@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title id="browser-title">RADIS Laboratory — Calculateur 3D</title>
+  <link id="site-favicon" rel="icon" href="/static/favicon.svg">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body data-page="calculator">
+  <header class="topbar">
+    <div class="brand-mark" id="brand-mark">R</div><img id="site-logo" class="site-logo hidden" alt="Logo"><div><div class="eyebrow" id="site-brand-title">RADIS LABORATORY</div><h1 id="site-heading">Calculateur impression 3D</h1></div>
+    <div class="top-actions"><nav id="app-navigation" class="app-navigation"><a data-access="quotes" href="/">Nouveau devis</a><a data-access="quotes" href="/quotes">Devis</a><a data-access="billing" href="/invoices">Factures</a><a data-access="stock" href="/stock">Stock</a><a data-access="budget" href="/budget">Budget</a><a data-access="admin" href="/settings">Paramètres</a><a href="/account">Compte</a><button id="logout-button" class="nav-logout" type="button">Déconnexion</button></nav><div class="refresh-controls"><button id="refresh-button" class="button button-light">Actualiser les tarifs</button><div class="source-health" role="status"><span class="live-dot"></span><span id="app-state">Initialisation</span></div></div></div>
+  </header>
+  <main>
+    <div id="welcome-panel" class="welcome-panel"><strong id="welcome-message"></strong><time id="live-clock"></time></div>
+    <div id="data-warning" class="notice hidden"></div>
+    <div class="page-heading"><div><span class="eyebrow">NOUVEAU CALCUL</span><h2>Votre estimation</h2><p>Les champs bleus sont modifiables. Le total se recalcule automatiquement.</p></div><div id="freshness" class="freshness"></div></div>
+    <details class="card catalog-status-card"><summary><div class="section-title"><div class="section-number">↻</div><div><h3>État des catalogues</h3><p>Progression et résultat de la dernière actualisation.</p></div></div></summary><div id="catalog-status-list" class="catalog-status-list"></div><details class="catalog-log-collapse"><summary>Journal d’actualisation</summary><div id="catalog-refresh-log" class="catalog-refresh-log"></div></details></details>
+    <div class="layout">
+      <section class="main-column">
+        <article class="card">
+          <div class="section-title"><div class="section-number">01</div><div><h3>Paramètres de l’impression</h3><p>Choisissez la machine et les caractéristiques du lot.</p></div></div>
+          <div class="field-grid four">
+            <label>Imprimante<select id="machine"></select></label>
+            <label>Nombre de pièces<input id="quantity" type="number" min="1" step="1" value="1"></label>
+            <label>Durée — heures<input id="hours" type="number" min="0" step="0.25"></label>
+            <label>Minutes en plus<input id="minutes" type="number" min="0" max="59" step="1"></label>
+          </div>
+          <div class="machine-parameters"><span class="parameter-caption">Paramètres machine · réglés dans Paramètres</span><div class="machine-readonly-grid"><div>Puissance moyenne <b id="machine-power">—</b> W</div><div>Prix d’achat <b id="machine-purchase">—</b> €</div><div>Durée de vie <b id="machine-life">—</b> h</div><div>Entretien <b id="machine-maintenance">—</b> €/h</div></div></div>
+        </article>
+        <article class="card material-card">
+          <div class="section-title"><div class="section-number">02</div><div><h3>Matières utilisées</h3></div></div>
+          <div class="table-scroll"><table><thead><tr><th>Marque / catalogue</th><th>Filament / couleur / format</th><th>Bobine du stock</th><th>Modèle (g)</th><th>Supports + purge (g)</th><th>Prix forcé €/kg <span class="help" title="Laissez vide pour utiliser le prix catalogue ou le coût réel de la bobine sélectionnée.">?</span></th><th>Tarif €/kg</th><th>Coût</th><th></th></tr></thead><tbody id="materials-body"></tbody></table></div>
+          <div class="table-actions"><button id="add-material" class="button button-light" type="button">Ajouter une matière</button></div>
+          <div class="table-foot"><span>Choisissez la marque par ligne. Les sources non actualisées gardent leur dernier catalogue valide.</span><span id="material-total">0 g · 0,00 €</span></div>
+        </article>
+        <article class="card">
+          <div class="section-title"><div class="section-number">03</div><div><h3>Électricité et frais</h3><p>Les paramètres de coût peuvent être ajustés pour chaque estimation.</p></div></div>
+          <div class="field-grid four">
+            <label>Région<select id="region"><option>Wallonie</option><option>Belgique</option><option>Flandre</option><option>Bruxelles</option><option>Personnel</option></select></label>
+            <label>Tarif personnel €/kWh<input id="manual-rate" type="number" min="0" step="0.001" placeholder="facultatif"></label>
+            <label>Main-d’œuvre (min)<input id="labor-minutes" type="number" min="0" step="1"></label>
+            <label id="labor-rate-label">Main-d’œuvre (€/h)<input id="labor-rate" type="number" min="0" step="0.5" readonly aria-readonly="true"><small>Tarif défini dans les paramètres.</small></label>
+            <label>Taux d’échec (%) <span class="help" title="Part des impressions qui échouent. Cette provision couvre la matière, l’électricité, l’amortissement et l’entretien consommés par les essais ratés.">?</span><input id="failure" type="number" min="0" max="99" step="0.5"></label>
+            <label>Majoration sur coût (%) <span class="help" title="Marge appliquée au coût de production pour calculer le prix de vente hors TVA.">?</span><input id="markup" type="number" min="0" step="1"></label>
+            <label>TVA appliquée<select id="vat"><option value="default">TVA par défaut (21 %)</option><option value="zero">0 %</option></select></label>
+          </div>
+          <div class="fee-editor"><div class="section-subtitle">Autres frais</div><div class="fee-template-tools"><label>Frais enregistrés<select id="fee-template-select"><option value="">Choisir un frais enregistré…</option></select></label><button id="add-fee-template" class="button button-light" type="button" disabled>Ajouter le frais</button><button id="add-fee" class="button button-light" type="button">Ajouter un frais personnalisé</button></div><div class="table-scroll"><table class="fee-table"><thead><tr><th>Nom du frais</th><th id="fee-price-header">Prix (EUR)</th><th>Quantité</th><th></th></tr></thead><tbody id="fees-body"></tbody></table></div></div>
+        </article>
+        <article class="card quote-card">
+          <div class="section-title"><div class="section-number">04</div><div><h3 id="quote-title-text">Créer un devis PDF</h3><p>Les tarifs et les paramètres du calcul seront conservés avec le devis.</p></div></div>
+          <div class="field-grid three">
+            <label>Nom du client<input id="client-name" autocomplete="name" placeholder="Nom ou société"></label>
+            <label>E-mail<input id="client-email" type="email" autocomplete="email" placeholder="client@exemple.be"><small>Facultatif. Sans adresse, le devis sera créé sans envoi par e-mail.</small></label>
+            <label>Validité<input id="quote-validity"></label>
+          </div>
+          <label class="project-description-label">Description du projet (facultatif)<textarea id="project-description" rows="3" placeholder="Description qui figurera sur le devis"></textarea></label>
+          <div class="quote-action"><span id="quote-status" role="status"></span><div class="quote-buttons"><button id="new-quote-button" class="button button-light hidden" type="button">Nouveau devis</button><button id="quote-button" class="button button-light">Générer le devis PDF</button><button id="quote-send-button" class="button button-primary">Créer et envoyer par e-mail</button></div></div>
+        </article>
+      </section>
+      <aside class="summary-card">
+        <div class="summary-head"><span class="eyebrow">RÉCAPITULATIF</span><h3>Coût de production</h3><span id="summary-quantity" class="pill">1 pièce</span></div>
+        <div class="cost-lines">
+          <div><span>Filament</span><b id="cost-material">0,00 €</b></div><div><span>Électricité</span><b id="cost-electricity">0,00 €</b></div>
+          <div><span>Amortissement</span><b id="cost-depreciation">0,00 €</b></div><div><span>Entretien</span><b id="cost-maintenance">0,00 €</b></div>
+          <div><span>Main-d’œuvre</span><b id="cost-labor">0,00 €</b></div><div><span>Autres frais</span><b id="cost-other">0,00 €</b></div>
+          <div><span>Provision pour échecs</span><b id="cost-failure">0,00 €</b></div>
+        </div>
+        <div class="subtotal"><span>Coût total du lot</span><strong id="cost-total">0,00 €</strong></div>
+        <div class="unit-price"><span>Coût par pièce</span><b id="cost-unit">0,00 €</b></div>
+        <div class="sale-box"><div><span>Prix de vente HT / pièce</span><b id="sale-ht">0,00 €</b></div><div class="sale-main"><span>Prix de vente TTC / pièce</span><strong id="sale-ttc">0,00 €</strong></div><div class="lot-total"><span>Total TTC du lot</span><strong id="sale-lot">0,00 €</strong></div></div>
+        <div class="energy-note"><span class="energy-icon">ϟ</span><div><b id="rate-note">Tarif électrique</b><small id="rate-source">Chargement de la source…</small></div></div>
+      </aside>
+    </div>
+    <footer><div>Projet par RADIS Laboratory</div><div>Les tarifs catalogues restent des estimations; vérifiez le prix final auprès du fournisseur.</div><div class="app-version" data-app-version></div></footer>
+  </main>
+  <script src="/static/auth.js" defer></script><script src="/static/app.js" defer></script>
+</body>
+</html>

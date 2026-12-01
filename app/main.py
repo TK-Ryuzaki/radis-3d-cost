@@ -1,0 +1,3886 @@
+from __future__ import annotations
+
+import json
+import csv
+import io
+import logging
+import math
+import os
+import re
+import smtplib
+import shutil
+import zipfile
+import warnings
+import hashlib
+import ipaddress
+import secrets
+import anyio
+import requests
+from threading import Lock
+from time import monotonic
+from contextlib import asynccontextmanager
+from datetime import date, datetime, timedelta
+from email.message import EmailMessage
+from email.utils import formataddr, parseaddr
+from html import escape
+from io import BytesIO
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote_plus, urlsplit
+from uuid import uuid4
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from cryptography.fernet import Fernet, InvalidToken
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.staticfiles import StaticFiles
+from psycopg import sql as pg_sql
+from psycopg.errors import UniqueViolation
+from starlette.middleware.sessions import SessionMiddleware
+from PIL import Image, ImageOps, UnidentifiedImageError
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+from reportlab.lib.units import mm
+from reportlab.lib.utils import ImageReader
+from reportlab.graphics.barcode.qr import QrCodeWidget
+from reportlab.graphics.shapes import Drawing
+from reportlab.graphics import renderPDF
+from reportlab.pdfgen import canvas as pdfcanvas
+from reportlab.platypus import Flowable, Image as PDFImage, KeepTogether, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+from .pricing import calculate, prepare_calculation_inputs
+from .database import CURRENT_SCHEMA_VERSION, DatabaseLock, connect_database, current_connection, initialize_database, read_persisted_document, read_persisted_state, write_persisted_state
+from .jobs import background_job_history, background_job_status, enqueue_background_task, redis_connection, retry_background_job
+from .sources import normalize_esun_url, now_iso, refresh_bambu, refresh_creg, refresh_currency_rates, validate_catalog_url
+from .auth import (authenticate_and_create_session, audit_event, authentik_user,
+                   current_auth_context, local_users, normalize_roles, normalize_username, record_external_login, revoke_session)
+from .passwords import hash_password, verify_password
+from .sso import oidc_client, oidc_identity
+from .stock_import import parse_upload
+from redis import Redis
+
+DATA_DIR = Path(os.getenv("DATA_DIR", "/data"))
+STATE_FILE = DATA_DIR / "state.json"
+SMTP_SETTINGS_FILE = DATA_DIR / "smtp-settings.json"
+SMTP_ENCRYPTION_KEY_FILE = Path(os.getenv("SMTP_ENCRYPTION_KEY_FILE", str(DATA_DIR / ".smtp-encryption.key")))
+QUOTE_DIR = Path(os.getenv("QUOTE_DIR", "/devis"))
+UPLOAD_DIR = DATA_DIR / "uploads"
+MAX_IMAGE_UPLOAD_BYTES = 5 * 1024 * 1024
+MAX_MACHINE_INVOICE_BYTES = 10 * 1024 * 1024
+MAX_STOCK_IMPORT_BYTES = 10 * 1024 * 1024
+MAX_IMAGE_OUTPUT_BYTES = 2 * 1024 * 1024
+MAX_IMAGE_PIXELS = 24_000_000
+INVOICE_PDF_VERSION = 6
+QUOTE_PDF_VERSION = 4
+
+
+class UploadBodyTooLarge(Exception):
+    pass
+
+
+class UploadSizeLimitMiddleware:
+    """Bound upload and public JSON bodies before Starlette parses them."""
+    def __init__(self, app: Any) -> None:
+        self.app = app
+        self.asset_limit = MAX_IMAGE_UPLOAD_BYTES + 64 * 1024
+        self.invoice_limit = MAX_MACHINE_INVOICE_BYTES + 64 * 1024
+        self.stock_import_limit = MAX_STOCK_IMPORT_BYTES + 64 * 1024
+        self.public_json_limit = 16 * 1024
+        self.api_json_limit = 1024 * 1024
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        path = scope.get("path", "")
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        if path.startswith("/api/settings/assets/"):
+            limit = self.asset_limit
+        elif path == "/api/settings/machine-invoice":
+            limit = self.invoice_limit
+        elif path == "/api/stock/filaments/import":
+            limit = self.stock_import_limit
+        elif path == "/api/auth/login" or path.startswith("/api/guest/"):
+            limit = self.public_json_limit
+        elif path.startswith("/api/"):
+            limit = self.api_json_limit
+        else:
+            await self.app(scope, receive, send)
+            return
+        headers = dict(scope.get("headers", []))
+        try:
+            declared = int(headers.get(b"content-length", b"0"))
+        except ValueError:
+            declared = 0
+        if declared > limit:
+            message = "Requête trop volumineuse." if limit in {self.public_json_limit, self.api_json_limit} else "Le fichier dépasse la taille maximale autorisée."
+            await JSONResponse(status_code=413, content={"detail": message})(scope, receive, send)
+            return
+        received = 0
+
+        async def limited_receive() -> dict[str, Any]:
+            nonlocal received
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > limit:
+                    raise UploadBodyTooLarge
+            return message
+
+        try:
+            await self.app(scope, limited_receive, send)
+        except UploadBodyTooLarge:
+            message = "Requête trop volumineuse." if limit in {self.public_json_limit, self.api_json_limit} else "Le fichier dépasse la taille maximale autorisée."
+            await JSONResponse(status_code=413, content={"detail": message})(scope, receive, send)
+LOCK = DatabaseLock()
+LOGGER = logging.getLogger(__name__)
+MACHINES = {
+    "Bambu Lab X1C": {"power_w": 150, "purchase_eur": 1200, "life_hours": 5000, "maintenance_eur_h": 0.10},
+    "Bambu Lab A1": {"power_w": 100, "purchase_eur": 400, "life_hours": 5000, "maintenance_eur_h": 0.08},
+}
+SEED_FILAMENTS = [
+    ("PLA Basic", "PLA Basic - Recharge", "Recharge", 22.99), ("PLA Basic", "PLA Basic - Bobine", "Bobine", 25.99),
+    ("PLA Matte", "PLA Matte - Recharge", "Recharge", 22.99), ("PLA Matte", "PLA Matte - Bobine", "Bobine", 25.99),
+    ("PETG HF", "PETG HF - Recharge", "Recharge", 22.99), ("PETG HF", "PETG HF - Bobine", "Bobine", 25.99),
+    ("PETG Translucent", "PETG Translucent - Recharge", "Recharge", 22.99), ("PETG Translucent", "PETG Translucent - Bobine", "Bobine", 25.99),
+    ("ABS", "ABS - Recharge", "Recharge", 22.99), ("ABS", "ABS - Bobine", "Bobine", 25.99), ("PLA Silk+", "PLA Silk+ - Bobine", "Bobine", 25.99),
+]
+
+
+def app_timezone(app_settings: dict[str, Any] | None = None) -> ZoneInfo:
+    settings = app_settings or read_state(include_documents=False).get("app_settings", {})
+    name = str(settings.get("time_zone") or "Europe/Brussels").strip()
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError):
+        LOGGER.error("Fuseau horaire invalide en stockage: %s; repli sur Europe/Brussels", name)
+        return ZoneInfo("Europe/Brussels")
+
+
+def seed_state() -> dict[str, Any]:
+    catalog = [{"key": f"example-{i}", "brand": "Bambu Lab", "material": material, "product": name, "sku": "", "color": "À sélectionner", "format": fmt,
+                "weight_g": 1000, "price_eur": price, "compare_at_price_eur": None, "available": True, "source": "Valeur illustrative du classeur V4",
+                "url": "https://eu.store.bambulab.com/", "fetched_at": "", "example": True}
+               for i, (material, name, fmt, price) in enumerate(SEED_FILAMENTS)]
+    bills = {"Wallonie": 1606.05, "Belgique": 1542.84, "Flandre": 1475.05, "Bruxelles": 1655.42}
+    return {"machines": MACHINES, "app_settings": {"quote_title": "Devis — Impression 3D", "quote_prefix": "RADIS", "invoice_title": "Facture — Impression 3D", "invoice_prefix": "RADIS-F", "payment_terms_days": 30, "payment_iban": "", "legal_name": "RADIS Laboratory", "legal_address": "", "legal_vat_number": "", "contact_email": "", "contact_phone": "", "contact_website": "", "public_base_url": "", "guest_link_days": 90, "default_vat": 21, "default_labor_eur_h": 15, "default_failure_rate": 5, "custom_fee_templates": [], "default_validity": "30 jours", "site_title": "RADIS Laboratory", "page_title": "Calculateur impression 3D", "logo_url": "/static/logo.svg", "favicon_url": "/static/favicon.svg", "currency": "EUR", "language": "fr", "time_zone": "Europe/Brussels", "ui_font_body_px": 16, "ui_font_small_px": 11, "ui_font_table_px": 10, "ui_font_title_px": 26, "ui_content_width_px": 1460, "ui_density": "standard", "auth_provider": "local", "authentik_trusted_proxy_cidrs": [], "authentik_username_header": "X-authentik-username", "authentik_groups_header": "X-authentik-groups", "authentik_admin_group": "Admin", "authentik_quotes_group": "Devis", "authentik_billing_group": "Facturation", "authentik_stock_group": "GestionStock", "authentik_budget_group": "Budget", "oidc_well_known_url": "", "oidc_client_id": "", "oidc_client_secret_encrypted": "", "oidc_groups_claim": "groups", "oidc_admin_group": "Admin", "oidc_quotes_group": "Devis", "oidc_billing_group": "Facturation", "oidc_stock_group": "GestionStock", "oidc_budget_group": "Budget", "oidc_scope": "openid profile email groups", "local_admin_fallback_enabled": True, "local_admin_ip_restriction_enabled": False, "local_admin_allowed_cidrs": [], "stock_qr_label_mm": 24, "stock_label_width_mm": 54, "stock_label_height_mm": 17, "stock_label_printer_name": ""}, "currency_rates": {"base": "EUR", "rates": {"EUR": 1.0}, "status": "pending", "source": "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml"}, "catalog_sources": [{"id": "bambu-eu", "name": "Bambu Lab EU", "url": os.getenv("BAMBU_COLLECTION_URL", "https://bambulab-eu.myshopify.com/en-be/collections/bambu-lab-3d-printer-filament"), "enabled": True}],
+            "manual_tariffs": [], "catalog": catalog,
+            "catalog_sync": {"status": "exemples", "message": "Valeurs illustratives V4; actualiser pour obtenir les prix courants.", "fetched_at": None},
+            "electricity": {"rates": {r: round(v / 3500, 5) for r, v in bills.items()}, "annual_bill_eur": bills,
+                            "period": "2026-10 (exemple du classeur)", "source": "https://www.creg.be/fr/professionnels/fonctionnement-et-monitoring-du-marche/tableau-de-bord",
+            "fetched_at": None, "status": "exemple"}, "refresh_log": [], "quotes": [], "invoices": [], "quote_sequences": {}, "next_invoice_sequence": 1}
+
+
+def write_state(state: dict[str, Any]) -> None:
+    write_persisted_state(state)
+
+
+def read_state(include_documents: bool = True) -> dict[str, Any]:
+    try:
+        state = read_persisted_state(include_documents=include_documents)
+        defaults = seed_state()
+        for key, value in defaults.items():
+            if not include_documents and key in {"quotes", "invoices"}:
+                continue
+            state.setdefault(key, value)
+        state["app_settings"] = {**defaults["app_settings"], **state.get("app_settings", {})}
+        if state["app_settings"].get("logo_url") not in {"/static/logo.svg", "/uploads/logo.webp"}:
+            state["app_settings"]["logo_url"] = "/static/logo.svg"
+        if state["app_settings"].get("favicon_url") not in {"/static/favicon.svg", "/uploads/favicon.png"}:
+            state["app_settings"]["favicon_url"] = "/static/favicon.svg"
+        return state
+    except Exception as exc:
+        LOGGER.exception("Lecture de l’état PostgreSQL impossible")
+        raise RuntimeError("La base PostgreSQL est indisponible.") from exc
+
+
+def smtp_fernet() -> Fernet:
+    configured_key = os.getenv("SMTP_ENCRYPTION_KEY", "").strip()
+    if configured_key:
+        key = configured_key.encode("ascii")
+    else:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            key = SMTP_ENCRYPTION_KEY_FILE.read_bytes().strip()
+            if not os.getenv("SMTP_ENCRYPTION_KEY_FILE"):
+                os.chmod(SMTP_ENCRYPTION_KEY_FILE, 0o600)
+        except FileNotFoundError:
+            if os.getenv("SMTP_ENCRYPTION_KEY_FILE") and SMTP_ENCRYPTION_KEY_FILE != DATA_DIR / ".smtp-encryption.key":
+                raise RuntimeError(f"La clé SMTP configurée est introuvable: {SMTP_ENCRYPTION_KEY_FILE}")
+            generated = Fernet.generate_key()
+            try:
+                fd = os.open(SMTP_ENCRYPTION_KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                key = SMTP_ENCRYPTION_KEY_FILE.read_bytes().strip()
+            else:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(generated)
+                key = generated
+    try:
+        return Fernet(key)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("La clé de chiffrement SMTP est invalide; utilisez une clé Fernet valide.") from exc
+
+
+def write_smtp_settings(config: dict[str, Any]) -> None:
+    stored = dict(config)
+    password = str(stored.pop("password", ""))
+    username = str(stored.pop("username", ""))
+    stored.pop("password_encrypted", None)
+    stored.pop("username_encrypted", None)
+    stored["password_encrypted"] = "fernet:v1:" + smtp_fernet().encrypt(password.encode("utf-8")).decode("ascii") if password else ""
+    stored["username_encrypted"] = "fernet:v1:" + smtp_fernet().encrypt(username.encode("utf-8")).decode("ascii") if username else ""
+    SMTP_SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    temp_file = SMTP_SETTINGS_FILE.with_suffix(".tmp")
+    fd = os.open(temp_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(stored, ensure_ascii=False, indent=2))
+    temp_file.replace(SMTP_SETTINGS_FILE)
+
+
+def read_smtp_settings() -> dict[str, Any]:
+    defaults = {"host": "", "port": 587, "security": "starttls", "username": "", "sender_email": "", "sender_name": "RADIS Laboratory", "password": ""}
+    try:
+        saved = json.loads(SMTP_SETTINGS_FILE.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return defaults
+    config = {**defaults, **saved}
+    for key in ("username", "password"):
+        encrypted = saved.get(f"{key}_encrypted", "")
+        if encrypted:
+            if not encrypted.startswith("fernet:v1:"):
+                raise RuntimeError(f"Le format chiffré du champ SMTP {key} n’est pas reconnu.")
+            try:
+                config[key] = smtp_fernet().decrypt(encrypted.removeprefix("fernet:v1:").encode("ascii")).decode("utf-8")
+            except (InvalidToken, UnicodeDecodeError) as exc:
+                raise RuntimeError(f"Impossible de déchiffrer le champ SMTP {key}. Vérifiez que la clé d’origine est disponible.") from exc
+    if (saved.get("username") and not saved.get("username_encrypted")) or (saved.get("password") and not saved.get("password_encrypted")):
+        # Migrate existing installations away from the former plaintext field.
+        write_smtp_settings(config)
+    return config
+
+
+def public_smtp_settings() -> dict[str, Any]:
+    config = read_smtp_settings()
+    return {key: config[key] for key in ("host", "port", "security", "username", "sender_email", "sender_name")} | {"password_saved": bool(config.get("password"))}
+
+
+def save_smtp_settings(payload: dict[str, Any]) -> None:
+    config = read_smtp_settings()
+    for key in ("host", "port", "security", "username", "sender_email", "sender_name"):
+        config[key] = payload.get(key, config[key])
+    if payload.get("password"):
+        config["password"] = payload["password"]
+    if payload.get("clear_password"):
+        config["password"] = ""
+    write_smtp_settings(config)
+
+
+def smtp_send(message: EmailMessage, config: dict[str, Any]) -> None:
+    host, port = str(config.get("host", "")).strip(), int(config.get("port", 0) or 0)
+    security = config.get("security", "starttls")
+    if not host or not 1 <= port <= 65535 or security not in {"starttls", "ssl", "none"}:
+        raise ValueError("Configurez une adresse de serveur, un port et un mode de sécurité SMTP valides.")
+    timeout = 20
+    if security == "ssl":
+        connection = smtplib.SMTP_SSL(host, port, timeout=timeout)
+    else:
+        connection = smtplib.SMTP(host, port, timeout=timeout)
+    with connection as smtp:
+        smtp.ehlo()
+        if security == "starttls":
+            smtp.starttls()
+            smtp.ehlo()
+        if config.get("username"):
+            smtp.login(config["username"], config.get("password", ""))
+        smtp.send_message(message)
+
+
+def valid_email(value: str) -> bool:
+    return "\r" not in value and "\n" not in value and parseaddr(value)[1] == value.strip() and "@" in value
+
+
+def normalize_iban(value: Any) -> str:
+    return re.sub(r"\s+", "", str(value or "")).upper()
+
+
+def valid_iban(value: Any) -> bool:
+    iban = normalize_iban(value)
+    if not re.fullmatch(r"[A-Z]{2}\d{2}[A-Z0-9]{11,30}", iban):
+        return False
+    rearranged = iban[4:] + iban[:4]
+    remainder = 0
+    for character in rearranged:
+        digits = str(ord(character) - 55) if character.isalpha() else character
+        for digit in digits:
+            remainder = (remainder * 10 + int(digit)) % 97
+    return remainder == 1
+
+
+def format_iban(value: Any) -> str:
+    iban = normalize_iban(value)
+    return " ".join(iban[index:index + 4] for index in range(0, len(iban), 4))
+
+
+def invoice_payment_details(invoice: dict[str, Any]) -> dict[str, Any]:
+    details = invoice.get("payment_details")
+    return details if isinstance(details, dict) else {}
+
+
+def refresh_sources() -> dict[str, Any]:
+    with LOCK:
+        state = read_state(include_documents=False)
+        sources = [dict(source) for source in state.get("catalog_sources", seed_state()["catalog_sources"])]
+        for source in sources:
+            source["url"] = normalize_esun_url(source.get("url", "")) if source.get("url") else source.get("url", "")
+        state["catalog_sources"] = sources
+        started_at = now_iso()
+        log_id = uuid4().hex
+        state.setdefault("refresh_log", []).insert(
+            0, {"id": log_id, "at": started_at, "status": "running", "messages": ["Actualisation des catalogues démarrée."]}
+        )
+        state["refresh_log"] = state["refresh_log"][:30]
+        catalog_sync = state.setdefault("catalog_sync", {})
+        if not isinstance(catalog_sync, dict):
+            catalog_sync = state["catalog_sync"] = {}
+        previous_source_states = catalog_sync.get("sources", {})
+        if not isinstance(previous_source_states, dict):
+            previous_source_states = {}
+        source_states: dict[str, dict[str, Any]] = {}
+        for source in sources:
+            source_id = source.get("id", source.get("name", "catalogue"))
+            previous = previous_source_states.get(source_id, {})
+            previous = previous if isinstance(previous, dict) else {}
+            source_states[source_id] = {
+                **previous,
+                "name": source.get("name", source_id),
+                "url": source.get("url", ""),
+                "status": "pending" if source.get("enabled", True) else "disabled",
+                "last_attempt": started_at,
+                "last_error": None,
+            }
+        catalog_sync["sources"] = source_states
+        catalog_sync["is_refreshing"] = True
+        catalog_sync["last_attempt"] = started_at
+        write_state(state)
+
+    fresh_records: list[dict[str, Any]] = []
+    errors: list[str] = []
+    failed_ids: list[str] = []
+    duplicate_source_ids: list[str] = []
+    enabled_sources = [source for source in sources if source.get("enabled", True)]
+
+    def record_progress(message: str, source_id: str | None = None) -> None:
+        with LOCK:
+            current = read_state(include_documents=False)
+            sync = current.setdefault("catalog_sync", {})
+            if not isinstance(sync, dict):
+                sync = current["catalog_sync"] = {}
+            if source_id is not None:
+                current_sources = sync.setdefault("sources", {})
+                if not isinstance(current_sources, dict):
+                    current_sources = sync["sources"] = {}
+                current_sources[source_id] = dict(source_states[source_id])
+            entry = next((item for item in current.get("refresh_log", []) if item.get("id") == log_id), None)
+            if entry is not None:
+                entry.setdefault("messages", []).append(message)
+            write_state(current)
+
+    seen_source_urls: dict[tuple[str, str], str] = {}
+    for source in sources:
+        source_id = source.get("id", source.get("name", "catalogue"))
+        source_name = source.get("name", source_id)
+        if not source.get("enabled", True):
+            LOGGER.info("Catalogue %s: désactivé", source_name)
+            record_progress(f"{source_name} : catalogue désactivé.", source_id)
+            continue
+        parsed_source_url = urlsplit(str(source.get("url", "")).strip().replace("\\", ""))
+        canonical_host = (parsed_source_url.hostname or "").lower()
+        if canonical_host == "eu.store.bambulab.com":
+            canonical_host = "bambulab-eu.myshopify.com"
+        canonical_path = re.sub(r"^/[a-z]{2}(?:-[a-z]{2})?(?=/)", "", parsed_source_url.path, flags=re.I)
+        canonical_path = re.sub(r"/products\.json/?$", "", canonical_path, flags=re.I).rstrip("/").lower()
+        source_url_key = (canonical_host, canonical_path)
+        if canonical_host and canonical_path and source_url_key in seen_source_urls:
+            source_states[source_id].update({"status": "duplicate", "count": 0, "duplicate_of": seen_source_urls[source_url_key]})
+            duplicate_source_ids.append(source_id)
+            record_progress(f"{source_name} : URL déjà utilisée par {seen_source_urls[source_url_key]}, source ignorée.", source_id)
+            LOGGER.info("Catalogue %s: URL dupliquée, source ignorée", source_name)
+            continue
+        if canonical_host and canonical_path:
+            seen_source_urls[source_url_key] = source_name
+        source_states[source_id]["status"] = "loading"
+        source_states[source_id]["started_at"] = now_iso()
+        record_progress(f"{source_name} : actualisation en cours.", source_id)
+        LOGGER.info("Catalogue %s: actualisation démarrée (%s)", source_name, source.get("url", ""))
+        try:
+            fresh = refresh_bambu(source_url=source["url"], source_name=source_name, source_id=source_id)
+            fresh_records.extend(fresh["products"])
+            source["url"] = fresh.get("source", source["url"])
+            source_states[source_id].update({
+                "name": source_name,
+                "url": source["url"],
+                "status": "success",
+                "count": fresh["count"],
+                "last_success": fresh["fetched_at"],
+                "last_error": None,
+            })
+            record_progress(f"{source_name} : succès, {fresh['count']} références chargées.", source_id)
+            LOGGER.info("Catalogue %s: actualisation réussie (%s références)", source_name, fresh["count"])
+        except Exception as exc:
+            error = str(exc)
+            errors.append(f"{source_name}: {error}")
+            failed_ids.append(source_id)
+            source_states[source_id].update({"status": "error", "last_error": error})
+            record_progress(f"{source_name} : échec — {error}", source_id)
+            LOGGER.warning("Catalogue %s: actualisation impossible: %s", source_name, error)
+
+    electricity_result: dict[str, Any] | None = None
+    electricity_error: str | None = None
+    try:
+        electricity_result = refresh_creg()
+    except Exception as exc:
+        electricity_error = str(exc)
+        LOGGER.warning("CREG: actualisation impossible: %s", exc)
+
+    currency_result: dict[str, Any] | None = None
+    currency_error: str | None = None
+    try:
+        currency_result = refresh_currency_rates()
+        LOGGER.info("Taux de change BCE actualisés (%s)", currency_result.get("period"))
+    except Exception as exc:
+        currency_error = str(exc)
+        LOGGER.warning("Taux BCE: actualisation impossible: %s", exc)
+
+    with LOCK:
+        state = read_state(include_documents=False)
+        if fresh_records:
+            successful_keys = {item["key"] for item in fresh_records}
+            successful_sources = {item["source_id"] for item in fresh_records}
+            archived_by_key = {
+                item.get("key"): {**item, "available": False}
+                for item in state.get("catalog", [])
+                if item.get("key") not in successful_keys
+                and not item.get("example")
+                and item.get("source_id", "bambu-eu") in successful_sources
+            }
+            preserved_by_key = {
+                item.get("key"): item
+                for item in state.get("catalog", [])
+                if item.get("source_id", "bambu-eu") in failed_ids
+            }
+            fresh_by_key = {item["key"]: item for item in fresh_records}
+            state["catalog"] = list(fresh_by_key.values()) + list(archived_by_key.values()) + list(preserved_by_key.values())
+        if duplicate_source_ids:
+            for item in state.get("catalog", []):
+                if item.get("source_id", "bambu-eu") in duplicate_source_ids:
+                    item["available"] = False
+        for source_id in failed_ids:
+            source_states[source_id]["count"] = sum(
+                1 for item in state.get("catalog", [])
+                if item.get("source_id", "bambu-eu") == source_id and item.get("available", True)
+            )
+        catalog_sync = state.setdefault("catalog_sync", {})
+        if not isinstance(catalog_sync, dict):
+            catalog_sync = state["catalog_sync"] = {}
+        catalog_sync["source"] = ", ".join(source.get("name", "") for source in enabled_sources)
+        catalog_sync["sources"] = source_states
+        if fresh_records:
+            catalog_sync.update({"fetched_at": now_iso(), "status": "partial" if errors or duplicate_source_ids else "ok", "count": len(fresh_records)})
+        elif errors:
+            catalog_sync["status"] = "error"
+        elif not enabled_sources:
+            catalog_sync["status"] = "disabled"
+        catalog_sync["is_refreshing"] = False
+        catalog_sync["last_error"] = " | ".join(errors) if errors else None
+
+        if electricity_result is not None:
+            state["electricity"] = electricity_result
+            electricity_message = f"CREG : succès, tarifs {electricity_result.get('period', '')}."
+        else:
+            state["electricity"] = {
+                **state.get("electricity", {}),
+                "last_error": electricity_error,
+                "last_attempt": now_iso(),
+            }
+            electricity_message = f"CREG : échec — {electricity_error}"
+        if currency_result is not None:
+            state["currency_rates"] = currency_result
+            currency_message = f"Taux de change BCE : succès, période {currency_result.get('period') or 'courante'}."
+        else:
+            state["currency_rates"] = {
+                **state.get("currency_rates", {}),
+                "status": "error",
+                "last_error": currency_error,
+                "last_attempt": now_iso(),
+            }
+            currency_message = f"Taux BCE : échec — {currency_error}"
+
+        log_entry = next((item for item in state.get("refresh_log", []) if item.get("id") == log_id), None)
+        if log_entry is not None:
+            log_entry.setdefault("messages", []).extend([electricity_message, currency_message])
+            partial = bool(errors or duplicate_source_ids or electricity_error or currency_error or not enabled_sources)
+            log_entry["status"] = "error" if errors and not fresh_records else "partial" if partial else "success"
+            log_entry["completed_at"] = now_iso()
+        write_state(state)
+
+    result_errors = list(errors)
+    if duplicate_source_ids:
+        result_errors.extend(
+            f"{source_states[source_id].get('name', source_id)} : URL de catalogue dupliquée."
+            for source_id in duplicate_source_ids
+        )
+    if electricity_error:
+        result_errors.append(f"CREG : {electricity_error}")
+    if currency_error:
+        result_errors.append(f"BCE : {currency_error}")
+    if not enabled_sources:
+        result_errors.append("Aucun catalogue n’est activé.")
+    is_partial = bool(result_errors)
+    return {
+        "status": "partial" if is_partial and fresh_records else "error" if is_partial else "finished",
+        "catalog_count": len(fresh_records),
+        "source_count": len(enabled_sources),
+        "sources": [
+            {"name": item.get("name", ""), "status": item.get("status"), "count": item.get("count", 0)}
+            for item in source_states.values()
+        ],
+        "errors": result_errors,
+        "electricity_error": electricity_error,
+        "currency_error": currency_error,
+    }
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    QUOTE_DIR.mkdir(parents=True, exist_ok=True)
+    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    initialize_database(seed_state, STATE_FILE)
+    yield
+
+
+app = FastAPI(title="RADIS Laboratory — Calculateur impression 3D", version=os.getenv("APP_VERSION", "0.4.1"), lifespan=lifespan,
+              docs_url=None, redoc_url=None, openapi_url=None)
+app.add_middleware(UploadSizeLimitMiddleware)
+
+
+SESSION_COOKIE = "radis_session"
+CSRF_COOKIE = "radis_csrf"
+AUTH_PUBLIC_PATHS = {"/login", "/api/auth/status", "/api/version", "/api/auth/login", "/api/auth/oidc/login", "/api/auth/oidc/callback", "/guest"}
+AUTH_PUBLIC_ASSETS = {"/static/styles.css", "/static/login.css", "/static/login.js",
+                      "/static/favicon.svg", "/static/logo.svg", "/static/guest.js", "/static/auth.js",
+                      "/uploads/logo.webp", "/uploads/favicon.png"}
+AUTH_ACCOUNT_ASSETS = {"/static/auth.js", "/static/account.js"}
+COOKIE_SECURE = os.getenv("COOKIE_SECURE", "true").strip().lower() not in {"0", "false", "no"}
+VERSION_CHECK_LOCK = Lock()
+VERSION_CHECK_CACHE: dict[str, Any] = {"expires_at": 0.0, "status": "unknown", "latest_version": "", "release_url": ""}
+
+
+def _version_tuple(value: str) -> tuple[int, int, int] | None:
+    match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?", value.strip())
+    return tuple(int(part) for part in match.groups()) if match else None
+
+
+def latest_app_release() -> dict[str, Any]:
+    now = monotonic()
+    with VERSION_CHECK_LOCK:
+        if now < float(VERSION_CHECK_CACHE.get("expires_at", 0)):
+            return {key: value for key, value in VERSION_CHECK_CACHE.items() if key != "expires_at"}
+        token = os.getenv("GITHUB_TOKEN", "").strip()
+        headers = {"Accept": "application/vnd.github+json",
+                   "X-GitHub-Api-Version": "2022-11-28",
+                   "User-Agent": "RADIS-3D-Cost-version-check"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        try:
+            response = requests.get(
+                "https://api.github.com/repos/TK-Ryuzaki/radis-3d-cost/releases/latest",
+                headers=headers, timeout=(2, 4), allow_redirects=False,
+            )
+            response.raise_for_status()
+            release = response.json()
+            latest = str(release.get("tag_name") or "").strip()
+            release_url = str(release.get("html_url") or "")
+            if not _version_tuple(latest) or urlsplit(release_url).hostname != "github.com":
+                raise ValueError("Réponse GitHub invalide")
+            current = _version_tuple(app.version)
+            newer = bool(current and _version_tuple(latest) > current)
+            result = {"status": "update_available" if newer else "current", "latest_version": latest.lstrip("v"),
+                      "release_url": release_url}
+        except (requests.RequestException, ValueError, TypeError, KeyError):
+            result = {"status": "unavailable", "latest_version": "", "release_url": ""}
+        VERSION_CHECK_CACHE.clear()
+        VERSION_CHECK_CACHE.update(result, expires_at=now + 6 * 60 * 60)
+        return dict(result)
+
+
+def oidc_cookie_secret() -> str:
+    configured = os.getenv("OIDC_SESSION_SECRET", "").strip()
+    if configured:
+        return configured
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    secret_file = DATA_DIR / ".oidc-session.key"
+    try:
+        secret = secret_file.read_text(encoding="ascii").strip()
+    except FileNotFoundError:
+        secret = secrets.token_urlsafe(64)
+        try:
+            fd = os.open(secret_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            secret = secret_file.read_text(encoding="ascii").strip()
+        else:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="ascii") as handle:
+                handle.write(secret)
+    if len(secret) < 32:
+        raise RuntimeError("La clé de session OIDC persistante est invalide.")
+    return secret
+
+
+def role_allowed(user: dict[str, Any], required: set[str]) -> bool:
+    roles = set(user.get("roles", []))
+    return not required or "admin" in roles or bool(roles & required)
+
+
+def required_roles(path: str) -> set[str] | None:
+    if path == "/stock" or path.startswith("/api/stock"):
+        if path == "/api/stock/filament-options":
+            return {"quotes"}
+        return {"stock"}
+    if path == "/budget" or path.startswith("/api/budget"):
+        return {"budget"}
+    if path.startswith("/api/guest/") or path == "/guest" or path.startswith("/guest/"):
+        return set()
+    if path.startswith("/api/invoices/maintenance"):
+        return {"admin"}
+    if path == "/api/quotes/available-for-invoice" or (path.startswith("/api/quotes/") and path.endswith("/invoice")):
+        return {"billing"}
+    if path in {"/", "/quotes", "/api/calculate", "/api/quotes"} or path.startswith("/api/quotes/"):
+        return {"quotes"}
+    if path == "/invoices" or path.startswith("/api/invoices/") or path == "/api/invoices":
+        return {"billing"}
+    if path == "/settings" or path.startswith("/api/settings") or path.startswith("/api/auth/users") or path.startswith("/api/documents"):
+        return {"admin"}
+    if path == "/api/refresh" or path == "/api/jobs" or path.startswith("/api/jobs/") or path.startswith("/api/system/"):
+        return {"admin"}
+    if path in {"/account", "/api/auth/password", "/api/auth/logout", "/api/bootstrap"}:
+        return set()
+    if path.startswith("/static/") or path.startswith("/uploads/"):
+        return set()
+    return None
+
+
+def same_origin_request(request: Request) -> bool:
+    origin = request.headers.get("origin", "")
+    if not origin:
+        referer = request.headers.get("referer", "")
+        origin = f"{urlsplit(referer).scheme}://{urlsplit(referer).netloc}" if referer else ""
+    try:
+        parsed = urlsplit(origin)
+        host = request.headers.get("host", "").strip().lower()
+        return parsed.scheme in {"http", "https"} and parsed.netloc.lower() == host
+    except ValueError:
+        return False
+
+
+def csrf_valid(request: Request, user: dict[str, Any], csrf_db_hash: str | None) -> bool:
+    cookie_token = request.cookies.get(CSRF_COOKIE, "")
+    header_token = request.headers.get("x-csrf-token", "")
+    if not cookie_token or not header_token or not secrets.compare_digest(cookie_token, header_token):
+        return False
+    if user.get("provider") == "local":
+        digest = hashlib.sha256(header_token.encode("utf-8")).hexdigest()
+        return bool(csrf_db_hash and secrets.compare_digest(csrf_db_hash, digest))
+    return bool(csrf_db_hash is None)
+
+
+def auth_cookie(response: Response, token: str, csrf_token: str) -> None:
+    response.set_cookie(SESSION_COOKIE, token, max_age=12 * 60 * 60, path="/", secure=COOKIE_SECURE,
+                        httponly=True, samesite="strict")
+    response.set_cookie(CSRF_COOKIE, csrf_token, max_age=12 * 60 * 60, path="/", secure=COOKIE_SECURE,
+                        httponly=False, samesite="strict")
+
+
+def clear_auth_cookies(response: Response) -> None:
+    response.delete_cookie(SESSION_COOKIE, path="/", secure=COOKIE_SECURE, httponly=True, samesite="strict")
+    response.delete_cookie(CSRF_COOKIE, path="/", secure=COOKIE_SECURE, httponly=False, samesite="strict")
+    response.delete_cookie("radis_sso", path="/", secure=COOKIE_SECURE, httponly=True, samesite="lax")
+
+
+def secure_response(response: Response) -> Response:
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Strict-Transport-Security", "max-age=31536000")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    response.headers.setdefault("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'")
+    response.headers.setdefault("Cache-Control", "no-store")
+    return response
+
+
+def request_ip_and_country(request: Request, settings: dict[str, Any]) -> tuple[str, str]:
+    peer = request.client.host if request.client else ""
+    try:
+        peer_ip = ipaddress.ip_address(peer)
+    except ValueError:
+        return "", ""
+    try:
+        trusted = [ipaddress.ip_network(str(value), strict=False) for value in settings.get("authentik_trusted_proxy_cidrs", [])]
+    except (ValueError, TypeError):
+        trusted = []
+    client_ip = peer_ip
+    if any(peer_ip in network for network in trusted):
+        for value in reversed(request.headers.get("x-forwarded-for", "").split(",")):
+            try:
+                candidate = ipaddress.ip_address(value.strip())
+            except ValueError:
+                continue
+            if any(client_ip in network for network in trusted):
+                client_ip = candidate
+            else:
+                break
+    country = ""
+    if any(peer_ip in network for network in trusted):
+        header = str(settings.get("authentik_country_header") or "X-GeoIP-Country-Code")
+        candidate = request.headers.get(header, "").strip().upper()
+        if re.fullmatch(r"[A-Z]{2}", candidate):
+            country = candidate
+    return str(client_ip), country
+
+
+def local_admin_fallback_allowed(settings: dict[str, Any], client_ip: str) -> bool:
+    # Local Admin remains available as a recovery route with external SSO.
+    # The optional allow-list is its only additional gate.
+    return local_admin_ip_allowed(settings, client_ip)
+
+
+def local_admin_ip_allowed(settings: dict[str, Any], client_ip: str) -> bool:
+    if not settings.get("local_admin_ip_restriction_enabled"):
+        return True
+    try:
+        address = ipaddress.ip_address(client_ip)
+        networks = [ipaddress.ip_network(str(value), strict=False) for value in settings.get("local_admin_allowed_cidrs", [])]
+        return bool(networks) and any(address in network for network in networks)
+    except (ValueError, TypeError):
+        return False
+
+
+async def resolve_request_identity(request: Request) -> tuple[dict[str, Any] | None, str | None]:
+    app_settings, session_user, csrf_hash = await anyio.to_thread.run_sync(
+        current_auth_context, request.cookies.get(SESSION_COOKIE)
+    )
+    auth_provider = app_settings.get("auth_provider", "local")
+    client_ip, country_code = request_ip_and_country(request, app_settings)
+    if auth_provider in {"authentik", "oidc"} and session_user and "admin" in session_user.get("roles", []) and local_admin_fallback_allowed(app_settings, client_ip):
+        return session_user, csrf_hash
+    if auth_provider == "authentik":
+        external_user = authentik_user(request, app_settings, client_ip)
+        if external_user:
+            if request.url.path in {"/", "/quotes", "/invoices", "/settings", "/stock", "/budget"}:
+                await anyio.to_thread.run_sync(record_external_login, external_user["username"], "authentik", client_ip, country_code, external_user["display_name"])
+            return external_user, None
+        return None, None
+    if auth_provider == "oidc":
+        oidc_user = request.session.get("radis_oidc_user") if hasattr(request, "session") else None
+        if isinstance(oidc_user, dict) and isinstance(oidc_user.get("roles"), list):
+            return oidc_user, None
+        return None, None
+    if session_user and "admin" in session_user.get("roles", []) and app_settings.get("local_admin_ip_restriction_enabled") and not local_admin_ip_allowed(app_settings, client_ip):
+        return None, None
+    return session_user, csrf_hash
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next: Any) -> Response:
+    path = request.url.path
+    user: dict[str, Any] | None = None
+    csrf_db_hash: str | None = None
+    try:
+        if path == "/api/auth/status":
+            user, csrf_db_hash = await resolve_request_identity(request)
+            if user:
+                request.state.user = user
+        elif path not in AUTH_PUBLIC_PATHS and path not in AUTH_PUBLIC_ASSETS and not path.startswith("/api/auth/oidc/") and not path.startswith("/api/guest/") and not path.startswith("/guest/"):
+            user, csrf_db_hash = await resolve_request_identity(request)
+            if not user:
+                if path.startswith("/api/"):
+                    return secure_response(JSONResponse(status_code=401, content={"detail": "Connexion requise."}))
+                return secure_response(RedirectResponse("/login", status_code=303))
+            request.state.user = user
+            if user.get("must_change_password") and path not in {"/account", "/api/auth/status", "/api/auth/password", "/api/auth/logout"} and path not in (AUTH_PUBLIC_ASSETS | AUTH_ACCOUNT_ASSETS):
+                if path.startswith("/api/"):
+                    return secure_response(JSONResponse(status_code=403, content={"detail": "Changez votre mot de passe avant de continuer."}))
+                return secure_response(RedirectResponse("/account", status_code=303))
+            roles = required_roles(path)
+            if roles is None:
+                response = JSONResponse(status_code=404, content={"detail": "Ressource introuvable."}) if path.startswith("/api/") else Response(status_code=404)
+                return secure_response(response)
+            if not role_allowed(user, roles):
+                response = JSONResponse(status_code=403, content={"detail": "Votre groupe ne permet pas cette action."}) if path.startswith("/api/") else Response(status_code=403)
+                return secure_response(response)
+
+            if request.method not in {"GET", "HEAD", "OPTIONS"}:
+                if not same_origin_request(request):
+                    return secure_response(JSONResponse(status_code=403, content={"detail": "Origine de la requête refusée."}))
+                if path != "/api/auth/login" and not csrf_valid(request, user, csrf_db_hash):
+                    return secure_response(JSONResponse(status_code=403, content={"detail": "Jeton CSRF invalide ou expiré."}))
+        elif path == "/api/auth/login" and request.method != "GET" and not same_origin_request(request):
+            return secure_response(JSONResponse(status_code=403, content={"detail": "Origine de la requête refusée."}))
+    except Exception:
+        LOGGER.exception("Contrôle d’accès indisponible")
+        return secure_response(JSONResponse(status_code=503, content={"detail": "Le service d’authentification est indisponible."}))
+
+    try:
+        response = await call_next(request)
+    except Exception:
+        LOGGER.exception("Erreur interne pendant le traitement de %s %s", request.method, path)
+        return secure_response(JSONResponse(status_code=500, content={"detail": "Une erreur interne est survenue. Consultez les journaux du serveur."}))
+
+    response = secure_response(response)
+    if user and user.get("provider") != "local" and not request.cookies.get(CSRF_COOKIE):
+        response.set_cookie(CSRF_COOKIE, secrets.token_urlsafe(32), max_age=12 * 60 * 60, path="/",
+                            secure=COOKIE_SECURE, httponly=False, samesite="strict")
+    return response
+
+
+# Middleware is wrapped in reverse registration order by Starlette. Register
+# the signed session after security_headers so request.session exists while the
+# access middleware resolves an OIDC identity.
+app.add_middleware(SessionMiddleware, secret_key=oidc_cookie_secret(), session_cookie="radis_sso",
+                   max_age=12 * 60 * 60, same_site="lax", https_only=COOKIE_SECURE)
+
+
+@app.get("/login", response_class=HTMLResponse)
+def login_page() -> str:
+    return (Path(__file__).parent / "static" / "login.html").read_text(encoding="utf-8")
+
+
+@app.get("/account", response_class=HTMLResponse)
+def account_page() -> str:
+    return (Path(__file__).parent / "static" / "account.html").read_text(encoding="utf-8")
+
+
+@app.get("/guest", response_class=HTMLResponse)
+def guest_page() -> str:
+    return (Path(__file__).parent / "static" / "guest.html").read_text(encoding="utf-8")
+
+
+def guest_link_record(token: str, document_type: str, reference: str, access_code: str) -> dict[str, Any] | None:
+    token_digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    code = access_code.strip().upper()
+    if not re.fullmatch(r"[A-HJ-NP-Z2-9]{12}", code):
+        return None
+    code_digest = hashlib.sha256(code.encode("ascii")).hexdigest()
+    active_connection = current_connection()
+    if active_connection is None:
+        with connect_database() as connection:
+            row = connection.execute(
+                """SELECT document_type,document_id,document_reference,expires_at,access_code_hash
+                   FROM radis_guest_links WHERE token_hash=%s AND revoked_at IS NULL AND expires_at>now()""",
+                (token_digest,),
+            ).fetchone()
+    else:
+        row = active_connection.execute(
+            """SELECT document_type,document_id,document_reference,expires_at,access_code_hash
+               FROM radis_guest_links WHERE token_hash=%s AND revoked_at IS NULL AND expires_at>now()""",
+            (token_digest,),
+        ).fetchone()
+    if (not row or row[0] != document_type
+            or not secrets.compare_digest(str(row[2]).casefold(), reference.strip().casefold())
+            or not row[4] or not secrets.compare_digest(str(row[4]), code_digest)):
+        return None
+    return {"document_type": row[0], "document_id": row[1], "reference": row[2], "expires_at": row[3]}
+
+
+def guest_rate_limit(request: Request, token: str) -> None:
+    client_ip, _ = request_ip_and_country(request, read_state(include_documents=False).get("app_settings", {}))
+    ip_digest = hashlib.sha256(client_ip.encode()).hexdigest()
+    token_digest = hashlib.sha256(f"{client_ip}|{hashlib.sha256(token.encode()).hexdigest()}".encode()).hexdigest()
+    try:
+        with Redis.from_url(os.getenv("REDIS_URL", "redis://redis:6379/0"), socket_connect_timeout=2, socket_timeout=2) as redis:
+            script = """
+            local ip_count=redis.call('INCR',KEYS[1]);
+            if ip_count==1 then redis.call('EXPIRE',KEYS[1],900) end;
+            if ip_count>120 then return {ip_count,0} end;
+            local token_count=redis.call('INCR',KEYS[2]);
+            if token_count==1 then redis.call('EXPIRE',KEYS[2],900) end;
+            return {ip_count,token_count}
+            """
+            counts = redis.eval(script, 2, f"radis:guest:ip:{ip_digest}", f"radis:guest:token:{token_digest}")
+            ip_count, token_count = int(counts[0]), int(counts[1])
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Le contrôle de sécurité est temporairement indisponible.") from exc
+    if ip_count > 120 or token_count > 12:
+        raise HTTPException(status_code=429, detail="Trop de tentatives. Réessayez dans 15 minutes.")
+
+
+@app.post("/api/guest/resolve")
+def resolve_guest_document(payload: dict[str, Any], request: Request) -> dict[str, Any]:
+    token = str(payload.get("token") or "")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{40,80}", token):
+        raise HTTPException(status_code=404, detail="Lien invité invalide ou expiré.")
+    guest_rate_limit(request, token)
+    document_type = str(payload.get("type") or "").strip().lower()
+    reference = str(payload.get("reference") or "").strip()
+    access_code = str(payload.get("code") or "")
+    if document_type not in {"quote", "invoice"} or not reference or len(reference) > 80 or len(access_code) > 20:
+        raise HTTPException(status_code=422, detail="Saisissez le type, la référence et le code d’identification du document.")
+    link = guest_link_record(token, document_type, reference, access_code)
+    if not link:
+        raise HTTPException(status_code=404, detail="Référence, code incorrect ou lien expiré.")
+    document = read_persisted_document(document_type, link["document_id"])
+    if not document:
+        raise HTTPException(status_code=404, detail="Le document n’est plus disponible.")
+    if document_type == "quote":
+        actual_reference = str(document.get("number") or "")
+        amount = (document.get("calculation") or {}).get("sale_ttc_total")
+        currency = document.get("currency", "EUR")
+        client = (document.get("client") or {}).get("name", "")
+        status = "quote"
+    else:
+        actual_reference = str(document.get("invoice_number") or "")
+        amount = (document.get("calculation") or {}).get("sale_ttc_total")
+        currency = document.get("currency", "EUR")
+        client = (document.get("bill_to") or {}).get("name", "")
+        status = str(document.get("status") or "unpaid")
+    if not secrets.compare_digest(actual_reference.casefold(), reference.casefold()):
+        raise HTTPException(status_code=404, detail="Référence incorrecte ou lien expiré.")
+    branding = read_state(include_documents=False).get("app_settings", {})
+    return {"type": document_type, "reference": actual_reference, "client": client, "amount": amount,
+            "currency": currency, "status": status, "expires_at": link["expires_at"].isoformat(),
+            "branding": {key: branding.get(key) for key in ("site_title", "page_title", "logo_url", "favicon_url")},
+            "language": document.get("language", "fr")}
+
+
+@app.post("/api/guest/pdf")
+def guest_document_pdf(payload: dict[str, Any], request: Request) -> Response:
+    token = str(payload.get("token") or "")
+    document_type = str(payload.get("type") or "")
+    reference = str(payload.get("reference") or "")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{40,80}", token):
+        raise HTTPException(status_code=404, detail="Lien invité invalide ou expiré.")
+    guest_rate_limit(request, token)
+    access_code = str(payload.get("code") or "")
+    link = guest_link_record(token, document_type, reference, access_code)
+    if not link:
+        raise HTTPException(status_code=404, detail="Référence, code incorrect ou lien expiré.")
+    document = read_persisted_document(document_type, link["document_id"])
+    if not document:
+        raise HTTPException(status_code=404, detail="Le document n’est plus disponible.")
+    actual_reference = str((document.get("number") if document_type == "quote" else document.get("invoice_number")) or "")
+    if not secrets.compare_digest(actual_reference.casefold(), reference.strip().casefold()):
+        raise HTTPException(status_code=404, detail="Référence, code incorrect ou lien expiré.")
+    if document_type == "quote":
+        pdf_path, _ = quote_file_paths(document, str(document.get("id")))
+        filename = f"devis-{re.sub(r'[^A-Za-z0-9_-]','_',reference)[:80]}.pdf"
+    else:
+        pdf_path, _ = invoice_paths(document, str(document.get("id")))
+        filename = f"facture-{re.sub(r'[^A-Za-z0-9_-]','_',reference)[:80]}.pdf"
+    if not pdf_path.is_file():
+        raise HTTPException(status_code=404, detail="Le PDF du document n’est plus disponible.")
+    return Response(pdf_path.read_bytes(), media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{filename}"', "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"})
+
+
+def decrypt_oidc_client_secret(settings: dict[str, Any]) -> str:
+    encrypted = str(settings.get("oidc_client_secret_encrypted") or "")
+    if not encrypted.startswith("fernet:v1:"):
+        raise HTTPException(status_code=409, detail="Le secret client OIDC n’est pas configuré dans Paramètres.")
+    try:
+        return smtp_fernet().decrypt(encrypted.removeprefix("fernet:v1:").encode("ascii")).decode("utf-8")
+    except (InvalidToken, UnicodeDecodeError) as exc:
+        raise HTTPException(status_code=503, detail="Impossible de déchiffrer le secret OIDC; vérifiez la clé persistante du container.") from exc
+
+
+def oidc_redirect_uri(settings: dict[str, Any]) -> str:
+    base = str(settings.get("public_base_url") or "").rstrip("/")
+    if not base:
+        raise HTTPException(status_code=409, detail="Configurez le domaine public HTTPS dans Paramètres > Identité du site.")
+    return f"{base}/api/auth/oidc/callback"
+
+
+@app.get("/api/auth/oidc/login")
+async def oidc_login(request: Request) -> Response:
+    settings = read_state(include_documents=False).get("app_settings", {})
+    if settings.get("auth_provider") != "oidc":
+        raise HTTPException(status_code=409, detail="Le mode OIDC n’est pas activé.")
+    client = oidc_client(settings, decrypt_oidc_client_secret(settings))
+    return await client.authorize_redirect(request, oidc_redirect_uri(settings))
+
+
+@app.get("/api/auth/oidc/callback")
+async def oidc_callback(request: Request) -> Response:
+    settings = read_state(include_documents=False).get("app_settings", {})
+    if settings.get("auth_provider") != "oidc":
+        raise HTTPException(status_code=409, detail="Le mode OIDC n’est pas activé.")
+    client = oidc_client(settings, decrypt_oidc_client_secret(settings))
+    try:
+        token = await client.authorize_access_token(request)
+    except Exception as exc:
+        LOGGER.warning("Échec du retour OIDC: %s", type(exc).__name__)
+        request.session.clear()
+        raise HTTPException(status_code=401, detail="La connexion SSO a échoué ou a expiré.") from exc
+    claims = token.get("userinfo")
+    if not isinstance(claims, dict):
+        raise HTTPException(status_code=401, detail="Le fournisseur OIDC n’a pas retourné d’identité vérifiable.")
+    user = oidc_identity(claims, settings)
+    if not user:
+        request.session.clear()
+        raise HTTPException(status_code=403, detail="Aucun groupe RADIS autorisé n’est attribué à ce compte SSO.")
+    request.session.clear()
+    request.session["radis_oidc_user"] = user
+    client_ip, country_code = request_ip_and_country(request, settings)
+    await anyio.to_thread.run_sync(record_external_login, user["username"], "oidc", client_ip, country_code, user["display_name"], True)
+    if "quotes" in user["roles"] or "admin" in user["roles"]:
+        destination = "/"
+    elif "stock" in user["roles"]:
+        destination = "/stock"
+    else:
+        destination = "/invoices"
+    return RedirectResponse(destination, status_code=303)
+
+
+def _auth_settings() -> dict[str, Any]:
+    settings = read_state(include_documents=False).get("app_settings", {})
+    result = {key: settings.get(key) for key in ("auth_provider", "authentik_trusted_proxy_cidrs", "authentik_username_header", "authentik_groups_header", "authentik_country_header", "local_admin_fallback_enabled", "local_admin_ip_restriction_enabled", "local_admin_allowed_cidrs")}
+    if result.get("auth_provider") in {"authentik", "oidc"}:
+        result["local_admin_fallback_enabled"] = True
+    return result
+
+
+def _rate_limit_login(username: str, request: Request) -> None:
+    host = request_ip_and_country(request, _auth_settings())[0] or "unknown"
+    identity = hashlib.sha256(f"{host}|{username}".encode()).hexdigest()
+    address = hashlib.sha256(host.encode()).hexdigest()
+    try:
+        with Redis.from_url(os.getenv("REDIS_URL", "redis://redis:6379/0"), socket_connect_timeout=2, socket_timeout=2) as redis:
+            script = "local n=redis.call('INCR',KEYS[1]); if n==1 then redis.call('EXPIRE',KEYS[1],900) end; return n"
+            user_count = int(redis.eval(script, 1, f"radis:login:user:{identity}"))
+            ip_count = int(redis.eval(script, 1, f"radis:login:ip:{address}"))
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Le service de connexion est indisponible.") from exc
+    if user_count > 8 or ip_count > 60:
+        raise HTTPException(status_code=429, detail="Trop de tentatives. Réessayez dans 15 minutes.")
+
+
+@app.get("/api/auth/status")
+def auth_status(request: Request) -> dict[str, Any]:
+    settings = read_state(include_documents=False).get("app_settings", {})
+    user = getattr(request.state, "user", None)
+    defaults = seed_state()["app_settings"]
+    public_settings = {key: settings.get(key) or defaults[key] for key in ("site_title", "page_title", "logo_url", "favicon_url")}
+    appearance = {key: settings.get(key, defaults[key]) for key in ("ui_font_body_px", "ui_font_small_px", "ui_font_table_px", "ui_font_title_px", "ui_content_width_px", "ui_density")}
+    return {"provider": settings.get("auth_provider", "local"), "language": settings.get("language", "fr"),
+            "time_zone": settings.get("time_zone", "Europe/Brussels"),
+            "server_time": datetime.now(app_timezone(settings)).isoformat(timespec="seconds"),
+            "version": app.version,
+            "branding": public_settings,
+            "appearance": appearance,
+            "local_admin_fallback": settings.get("auth_provider") != "local",
+            "authenticated": bool(user),
+            "user": ({"username": user["username"], "display_name": user["display_name"],
+                      "roles": user["roles"], "provider": user.get("provider"),
+                      "must_change_password": bool(user.get("must_change_password"))} if user else None)}
+
+
+@app.get("/api/version")
+def app_version_status() -> dict[str, Any]:
+    return {"version": app.version, "update_check": latest_app_release()}
+
+
+@app.post("/api/auth/login")
+def auth_login(payload: dict[str, Any], request: Request) -> Response:
+    username = str(payload.get("username") or "").strip().lower()
+    if len(username) > 64:
+        raise HTTPException(status_code=422, detail="Identifiants invalides.")
+    password = str(payload.get("password") or "")
+    if len(password) > 1024:
+        raise HTTPException(status_code=422, detail="Identifiants invalides.")
+    _rate_limit_login(username, request)
+    auth_settings = _auth_settings()
+    client_ip, country_code = request_ip_and_country(request, auth_settings)
+    fallback_allowed = auth_settings.get("auth_provider") == "local" or local_admin_fallback_allowed(auth_settings, client_ip)
+    authenticated = authenticate_and_create_session(username, password, auth_settings.get("auth_provider", "local"), client_ip, country_code, fallback_allowed)
+    if not authenticated:
+        if auth_settings.get("auth_provider") in {"authentik", "oidc"} and not fallback_allowed:
+            raise HTTPException(status_code=403, detail="L’accès local de secours est désactivé ou refusé pour cette adresse IP.")
+        if auth_settings.get("auth_provider") == "authentik":
+            raise HTTPException(status_code=401, detail="Authentification Authentik requise; seul un administrateur local peut utiliser le secours.")
+        if auth_settings.get("auth_provider") == "oidc":
+            raise HTTPException(status_code=401, detail="Authentification SSO requise; seul un administrateur local peut utiliser le secours.")
+        raise HTTPException(status_code=401, detail="Nom d’utilisateur ou mot de passe incorrect.")
+    user, session_token, csrf_token = authenticated
+    response = JSONResponse({"ok": True, "must_change_password": user["must_change_password"], "roles": user["roles"]})
+    auth_cookie(response, session_token, csrf_token)
+    return response
+
+
+@app.post("/api/auth/logout")
+def auth_logout(request: Request) -> Response:
+    revoke_session(request.cookies.get(SESSION_COOKIE))
+    if hasattr(request, "session"):
+        request.session.clear()
+    response = JSONResponse({"ok": True})
+    clear_auth_cookies(response)
+    return response
+
+
+@app.post("/api/auth/password")
+def change_password(payload: dict[str, Any], request: Request) -> Response:
+    user = request.state.user
+    if user.get("provider") != "local":
+        raise HTTPException(status_code=409, detail="Le mot de passe est géré par Authentik.")
+    current_password = str(payload.get("current_password") or "")
+    new_password = str(payload.get("new_password") or "")
+    if len(new_password) < 12 or len(new_password) > 1024:
+        raise HTTPException(status_code=422, detail="Le nouveau mot de passe doit contenir au moins 12 caractères.")
+    with LOCK:
+        connection = current_connection()
+        row = connection.execute("SELECT password_hash, must_change_password FROM radis_users WHERE username=%s AND enabled", (user["username"],)).fetchone()
+        if not row or (not row[1] and not verify_password(row[0], current_password)):
+            raise HTTPException(status_code=401, detail="Le mot de passe actuel est incorrect.")
+        connection.execute("UPDATE radis_users SET password_hash=%s, must_change_password=FALSE, updated_at=now() WHERE username=%s", (hash_password(new_password), user["username"]))
+        connection.execute("DELETE FROM radis_sessions WHERE username=%s", (user["username"],))
+        audit_event(user["username"], "password_changed", user["username"])
+    response = JSONResponse({"ok": True, "message": "Mot de passe modifié. Reconnectez-vous."})
+    clear_auth_cookies(response)
+    return response
+
+
+@app.get("/api/auth/users")
+def get_users() -> list[dict[str, Any]]:
+    return local_users()
+
+
+@app.post("/api/auth/users", status_code=201)
+def create_user(payload: dict[str, Any], request: Request) -> dict[str, Any]:
+    auth_config = _auth_settings()
+    try:
+        username = normalize_username(payload.get("username"))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    display_name = str(payload.get("display_name") or username).strip()
+    try:
+        roles = normalize_roles(payload.get("roles"))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    primary_role = roles[0]
+    if auth_config.get("auth_provider") in {"authentik", "oidc"} and (not auth_config.get("local_admin_fallback_enabled") or roles != ["admin"]):
+        raise HTTPException(status_code=409, detail="En mode SSO, seuls des comptes locaux Admin de secours peuvent être créés, et uniquement si le secours local est activé.")
+    password = str(payload.get("password") or "")
+    if not display_name or len(display_name) > 120:
+        raise HTTPException(status_code=422, detail="Nom affiché ou groupe invalide.")
+    if len(password) < 12 or len(password) > 1024:
+        raise HTTPException(status_code=422, detail="Le mot de passe temporaire doit contenir au moins 12 caractères.")
+    try:
+        with LOCK:
+            connection = current_connection()
+            connection.execute("INSERT INTO radis_users(username,display_name,password_hash,role,roles,must_change_password) VALUES (%s,%s,%s,%s,%s,TRUE)", (username, display_name, hash_password(password), primary_role, roles))
+            audit_event(request.state.user["username"], "user_created", username, {"roles": roles})
+    except Exception as exc:
+        if "duplicate key" in str(exc).lower() or getattr(exc, "sqlstate", None) == "23505":
+            raise HTTPException(status_code=409, detail="Ce nom d’utilisateur existe déjà.") from exc
+        raise
+    return {"username": username, "display_name": display_name, "roles": roles, "enabled": True, "must_change_password": True}
+
+
+@app.put("/api/auth/users/{username}")
+def update_user(username: str, payload: dict[str, Any], request: Request) -> dict[str, Any]:
+    try:
+        username = normalize_username(username)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="Utilisateur introuvable.") from exc
+    try:
+        roles = normalize_roles(payload.get("roles"))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    primary_role = roles[0]
+    auth_config = _auth_settings()
+    if auth_config.get("auth_provider") in {"authentik", "oidc"} and roles != ["admin"]:
+        raise HTTPException(status_code=409, detail="En mode SSO, un compte local de secours doit conserver uniquement le groupe Admin.")
+    display_name = str(payload.get("display_name") or "").strip()
+    enabled_value = payload.get("enabled")
+    if not isinstance(enabled_value, bool):
+        raise HTTPException(status_code=422, detail="L’état actif doit être un booléen.")
+    enabled = enabled_value
+    if not display_name or len(display_name) > 120:
+        raise HTTPException(status_code=422, detail="Nom affiché ou groupe invalide.")
+    actor = request.state.user["username"]
+    if username == actor and ("admin" not in roles or not enabled):
+        raise HTTPException(status_code=409, detail="Vous ne pouvez pas désactiver ou rétrograder votre propre compte.")
+    with LOCK:
+        connection = current_connection()
+        row = connection.execute("SELECT roles,enabled FROM radis_users WHERE username=%s FOR UPDATE", (username,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Utilisateur introuvable.")
+        if "admin" in row[0] and row[1] and ("admin" not in roles or not enabled):
+            remaining = connection.execute("SELECT count(*) FROM radis_users WHERE roles @> ARRAY['admin']::TEXT[] AND enabled AND username<>%s", (username,)).fetchone()[0]
+            if remaining < 1:
+                raise HTTPException(status_code=409, detail="Il doit rester au moins un administrateur actif.")
+        connection.execute("UPDATE radis_users SET display_name=%s,role=%s,roles=%s,enabled=%s,updated_at=now() WHERE username=%s", (display_name, primary_role, roles, enabled, username))
+        if not enabled:
+            connection.execute("DELETE FROM radis_sessions WHERE username=%s", (username,))
+        audit_event(actor, "user_updated", username, {"roles": roles, "enabled": enabled})
+    return {"username": username, "display_name": display_name, "roles": roles, "enabled": enabled}
+
+
+@app.post("/api/auth/users/{username}/reset-password")
+def reset_user_password(username: str, payload: dict[str, Any], request: Request) -> dict[str, str]:
+    try:
+        username = normalize_username(username)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="Utilisateur introuvable.") from exc
+    if username == request.state.user["username"]:
+        raise HTTPException(status_code=409, detail="Utilisez la page Compte pour changer votre propre mot de passe.")
+    password = str(payload.get("password") or "")
+    if len(password) < 12 or len(password) > 1024:
+        raise HTTPException(status_code=422, detail="Le mot de passe temporaire doit contenir au moins 12 caractères.")
+    with LOCK:
+        connection = current_connection()
+        result = connection.execute("UPDATE radis_users SET password_hash=%s,must_change_password=TRUE,updated_at=now() WHERE username=%s", (hash_password(password), username))
+        if result.rowcount != 1:
+            raise HTTPException(status_code=404, detail="Utilisateur introuvable.")
+        connection.execute("DELETE FROM radis_sessions WHERE username=%s", (username,))
+        audit_event(request.state.user["username"], "user_password_reset", username)
+    return {"message": "Mot de passe temporaire défini; changement obligatoire à la prochaine connexion."}
+
+
+@app.delete("/api/auth/users/{username}")
+def delete_user(username: str, request: Request) -> dict[str, bool]:
+    try:
+        username = normalize_username(username)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="Utilisateur introuvable.") from exc
+    actor = request.state.user["username"]
+    if username == actor:
+        raise HTTPException(status_code=409, detail="Vous ne pouvez pas supprimer votre propre compte.")
+    with LOCK:
+        connection = current_connection()
+        row = connection.execute("SELECT roles,enabled FROM radis_users WHERE username=%s FOR UPDATE", (username,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Utilisateur introuvable.")
+        if "admin" in row[0] and row[1] and connection.execute("SELECT count(*) FROM radis_users WHERE roles @> ARRAY['admin']::TEXT[] AND enabled AND username<>%s", (username,)).fetchone()[0] < 1:
+            raise HTTPException(status_code=409, detail="Il doit rester au moins un administrateur actif.")
+        audit_event(actor, "user_deleted", username, {"roles": row[0]})
+        connection.execute("DELETE FROM radis_users WHERE username=%s", (username,))
+    return {"ok": True}
+
+
+app.mount("/static", StaticFiles(directory=Path(__file__).parent / "static"), name="static")
+app.mount("/uploads", StaticFiles(directory=UPLOAD_DIR, check_dir=False), name="uploads")
+
+
+@app.get("/", response_class=HTMLResponse)
+def index() -> str:
+    return (Path(__file__).parent / "static" / "index.html").read_text(encoding="utf-8")
+
+
+@app.get("/settings", response_class=HTMLResponse)
+def settings_page() -> str:
+    return (Path(__file__).parent / "static" / "settings.html").read_text(encoding="utf-8")
+
+
+@app.get("/quotes", response_class=HTMLResponse)
+def quotes_page() -> str:
+    return (Path(__file__).parent / "static" / "quotes.html").read_text(encoding="utf-8")
+
+
+@app.get("/invoices", response_class=HTMLResponse)
+def invoices_page() -> str:
+    return (Path(__file__).parent / "static" / "invoices.html").read_text(encoding="utf-8")
+
+
+@app.get("/stock", response_class=HTMLResponse)
+def stock_page() -> str:
+    return (Path(__file__).parent / "static" / "stock.html").read_text(encoding="utf-8")
+
+
+@app.get("/budget", response_class=HTMLResponse)
+def budget_page() -> str:
+    return (Path(__file__).parent / "static" / "budget.html").read_text(encoding="utf-8")
+
+
+@app.get("/api/bootstrap")
+def bootstrap() -> dict[str, Any]:
+    state = read_state(include_documents=False)
+    state.pop("quotes", None)
+    state.pop("invoices", None)
+    # Machine invoices and serial numbers are private Admin data. The quote
+    # calculator only needs machine cost parameters from bootstrap.
+    for machine in state.get("machines", {}).values():
+        for key in ("serial_number", "invoice_storage_key", "invoice_original_name", "invoice_url"):
+            machine.pop(key, None)
+    private_settings = {"payment_iban", "auth_provider", "authentik_trusted_proxy_cidrs", "authentik_username_header",
+                        "authentik_groups_header", "authentik_admin_group", "authentik_quotes_group", "authentik_billing_group",
+                        "authentik_stock_group", "authentik_budget_group", "oidc_client_secret_encrypted", "oidc_well_known_url", "oidc_client_id",
+                        "oidc_groups_claim", "oidc_admin_group", "oidc_quotes_group", "oidc_billing_group", "oidc_stock_group", "oidc_budget_group",
+                        "oidc_scope", "local_admin_allowed_cidrs", "local_admin_fallback_enabled", "local_admin_ip_restriction_enabled"}
+    state["app_settings"] = {key: value for key, value in state.get("app_settings", {}).items() if key not in private_settings}
+    return state
+
+
+@app.get("/api/settings")
+def get_settings() -> dict[str, Any]:
+    state = read_state(include_documents=False)
+    app_settings = dict(state["app_settings"])
+    app_settings["oidc_client_secret_saved"] = bool(app_settings.pop("oidc_client_secret_encrypted", ""))
+    machines = {}
+    for name, machine in state["machines"].items():
+        safe_machine = dict(machine)
+        file_key = safe_machine.get("invoice_storage_key", "")
+        if file_key:
+            from urllib.parse import urlencode
+            safe_machine["invoice_url"] = "/api/settings/machine-invoice?" + urlencode({"machine": name})
+        machines[name] = safe_machine
+    return {"machines": machines, "catalog_sources": state["catalog_sources"],
+            "manual_tariffs": state["manual_tariffs"], "app_settings": app_settings, "currency_rates": state.get("currency_rates", seed_state()["currency_rates"]), "smtp": public_smtp_settings()}
+
+
+def normalize_uploaded_image(raw: bytes, asset_name: str) -> tuple[bytes, str, int, int]:
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            image = Image.open(BytesIO(raw))
+            if image.format not in {"JPEG", "PNG", "WEBP"}:
+                raise ValueError("Formats acceptés : PNG, JPEG et WebP. Les fichiers SVG et GIF ne sont pas acceptés.")
+            if image.width * image.height > MAX_IMAGE_PIXELS:
+                raise ValueError("L’image dépasse la limite de 24 mégapixels.")
+            image.seek(0)
+            image = ImageOps.exif_transpose(image).convert("RGBA")
+            image.load()
+    except ValueError:
+        raise
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
+        raise ValueError("Le fichier envoyé n’est pas une image valide ou est trop volumineux à décoder.") from exc
+
+    output = BytesIO()
+    if asset_name == "logo":
+        image.thumbnail((1200, 360), Image.Resampling.LANCZOS)
+        image.save(output, format="WEBP", quality=88, method=6)
+        content_type = "image/webp"
+    else:
+        image.thumbnail((128, 128), Image.Resampling.LANCZOS)
+        square = Image.new("RGBA", (128, 128), (0, 0, 0, 0))
+        square.alpha_composite(image, ((128-image.width)//2, (128-image.height)//2))
+        square.save(output, format="PNG", optimize=True)
+        content_type = "image/png"
+    if output.tell() > MAX_IMAGE_OUTPUT_BYTES:
+        raise ValueError("L’image redimensionnée dépasse la limite de 2 Mo.")
+    return output.getvalue(), content_type, image.width, image.height
+
+
+@app.post("/api/settings/assets/{asset_name}")
+async def upload_site_asset(asset_name: str, request: Request, file: UploadFile = File(...)) -> dict[str, Any]:
+    if asset_name not in {"logo", "favicon"}:
+        raise HTTPException(status_code=404, detail="Type d’image inconnu.")
+    try:
+        content_length = int(request.headers.get("content-length", "0"))
+    except ValueError:
+        content_length = 0
+    if content_length > MAX_IMAGE_UPLOAD_BYTES + 64 * 1024:
+        raise HTTPException(status_code=413, detail="L’image ne peut pas dépasser 5 Mo.")
+    raw = await file.read(MAX_IMAGE_UPLOAD_BYTES + 1)
+    await file.close()
+    if len(raw) > MAX_IMAGE_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="L’image ne peut pas dépasser 5 Mo.")
+    try:
+        normalized, content_type, width, height = normalize_uploaded_image(raw, asset_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    with LOCK:
+        UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        filename = "logo.webp" if asset_name == "logo" else "favicon.png"
+        destination = UPLOAD_DIR / filename
+        temporary = UPLOAD_DIR / f".{filename}.tmp"
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(normalized)
+        temporary.replace(destination)
+        url = f"/uploads/{filename}"
+        state = read_state(include_documents=False)
+        setting_key = "logo_url" if asset_name == "logo" else "favicon_url"
+        state["app_settings"][setting_key] = url
+        write_state(state)
+    return {"url": url, "content_type": content_type, "size_bytes": len(normalized), "width": width, "height": height}
+
+
+@app.post("/api/settings/machine-invoice")
+async def upload_machine_invoice(request: Request, machine: str = Form(...), file: UploadFile = File(...)) -> dict[str, Any]:
+    if len(machine) > 80 or not machine.strip():
+        raise HTTPException(status_code=422, detail="Sélectionnez une machine valide.")
+    state = read_state(include_documents=False)
+    if machine not in state.get("machines", {}):
+        raise HTTPException(status_code=404, detail="Machine introuvable.")
+    raw = await file.read(MAX_MACHINE_INVOICE_BYTES + 1)
+    await file.close()
+    if len(raw) > MAX_MACHINE_INVOICE_BYTES:
+        raise HTTPException(status_code=413, detail="La facture de machine ne peut pas dépasser 10 Mo.")
+    client_filename = Path((file.filename or "").replace("\\", "/")).name
+    suffix = Path(client_filename).suffix.lower()
+    content_type = "application/pdf"
+    if suffix == ".pdf":
+        if not raw.startswith(b"%PDF-"):
+            raise HTTPException(status_code=422, detail="Le fichier PDF est invalide.")
+        final_suffix, normalized = ".pdf", raw
+    elif suffix in {".jpg", ".jpeg", ".png", ".webp"}:
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", Image.DecompressionBombWarning)
+                image = Image.open(BytesIO(raw))
+                if image.format not in {"JPEG", "PNG", "WEBP"} or image.width * image.height > MAX_IMAGE_PIXELS:
+                    raise ValueError("Format ou dimensions d’image non pris en charge.")
+                image = ImageOps.exif_transpose(image).convert("RGB")
+                image.thumbnail((3000, 3000), Image.Resampling.LANCZOS)
+                image.load()
+                buffer = BytesIO()
+                image.save(buffer, format="JPEG", quality=88, optimize=True)
+                normalized = buffer.getvalue()
+            final_suffix, content_type = ".jpg", "image/jpeg"
+        except (ValueError, OSError, UnidentifiedImageError, Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
+            raise HTTPException(status_code=422, detail="L’image de la facture est invalide ou trop volumineuse.") from exc
+    else:
+        raise HTTPException(status_code=422, detail="Formats acceptés : PDF, JPEG, PNG ou WebP.")
+    machine_dir = DATA_DIR / "machine-documents"
+    machine_dir.mkdir(parents=True, exist_ok=True)
+    storage_key = f"{uuid4().hex}{final_suffix}"
+    destination = machine_dir / storage_key
+    fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(normalized)
+    with LOCK:
+        current = read_state(include_documents=False)
+        current_machine = current.get("machines", {}).get(machine)
+        if current_machine is None:
+            destination.unlink(missing_ok=True)
+            raise HTTPException(status_code=404, detail="Machine supprimée pendant l’envoi.")
+        old_key = current_machine.get("invoice_storage_key", "")
+        current_machine.update({"invoice_storage_key": storage_key, "invoice_original_name": client_filename[:180] or "facture"})
+        write_state(current)
+        if old_key and re.fullmatch(r"[a-f0-9]{32}\.(pdf|jpg|jpeg|png|webp)", str(old_key)):
+            (machine_dir / old_key).unlink(missing_ok=True)
+        audit_event(request.state.user["username"], "machine_invoice_uploaded", machine, {"size_bytes": len(normalized), "content_type": content_type})
+    from urllib.parse import urlencode
+    return {"storage_key": storage_key, "filename": client_filename[:180] or "facture",
+            "size_bytes": len(normalized), "url": "/api/settings/machine-invoice?" + urlencode({"machine": machine})}
+
+
+@app.get("/api/settings/machine-invoice")
+def get_machine_invoice(machine: str) -> Response:
+    if len(machine) > 80:
+        raise HTTPException(status_code=404, detail="Facture d’achat introuvable.")
+    config = read_state(include_documents=False).get("machines", {}).get(machine)
+    storage_key = str(config.get("invoice_storage_key", "")) if config else ""
+    if not re.fullmatch(r"[a-f0-9]{32}\.(pdf|jpg|jpeg|png|webp)", storage_key):
+        raise HTTPException(status_code=404, detail="Facture d’achat introuvable.")
+    root = (DATA_DIR / "machine-documents").resolve()
+    target = (root / storage_key).resolve()
+    if not target.is_relative_to(root) or not target.is_file():
+        raise HTTPException(status_code=404, detail="Facture d’achat introuvable.")
+    mime = "application/pdf" if target.suffix == ".pdf" else "image/jpeg"
+    name = re.sub(r"[^A-Za-z0-9_. -]", "_", str(config.get("invoice_original_name") or "facture"))[:120]
+    return FileResponse(target, media_type=mime, filename=name, headers={"Content-Disposition": f'attachment; filename="{name}"', "X-Content-Type-Options": "nosniff"})
+
+
+@app.put("/api/settings")
+def save_settings(payload: dict[str, Any]) -> dict[str, str]:
+    machines = payload.get("machines")
+    catalogs = payload.get("catalog_sources")
+    tariffs = payload.get("manual_tariffs")
+    stored_settings = read_state(include_documents=False).get("app_settings", seed_state()["app_settings"])
+    submitted_settings = payload.get("app_settings", stored_settings)
+    if not isinstance(submitted_settings, dict):
+        raise HTTPException(status_code=422, detail="Les paramètres généraux doivent être un objet valide.")
+    app_settings = dict(submitted_settings)
+    app_settings["time_zone"] = str(app_settings.get("time_zone") or stored_settings.get("time_zone") or "Europe/Brussels").strip()
+    submitted_oidc_secret = str(app_settings.pop("oidc_client_secret", ""))
+    clear_oidc_secret = bool(app_settings.pop("clear_oidc_client_secret", False))
+    app_settings.pop("oidc_client_secret_saved", None)
+    if submitted_oidc_secret:
+        if len(submitted_oidc_secret) > 4096:
+            raise HTTPException(status_code=422, detail="Le secret client OIDC dépasse la taille autorisée.")
+        app_settings["oidc_client_secret_encrypted"] = "fernet:v1:" + smtp_fernet().encrypt(submitted_oidc_secret.encode("utf-8")).decode("ascii")
+    elif clear_oidc_secret:
+        app_settings["oidc_client_secret_encrypted"] = ""
+    else:
+        app_settings["oidc_client_secret_encrypted"] = stored_settings.get("oidc_client_secret_encrypted", "")
+    if not isinstance(machines, dict) or not isinstance(catalogs, list) or not isinstance(tariffs, list):
+        raise HTTPException(status_code=422, detail="Vérifiez les machines, catalogues et tarifs configurés.")
+    if not machines:
+        raise HTTPException(status_code=422, detail="Ajoutez au moins une machine.")
+    try:
+        for name, values in machines.items():
+            if not str(name).strip():
+                raise ValueError("Chaque machine doit avoir un nom.")
+            if len(str(name)) > 80:
+                raise ValueError("Le nom d’une machine ne peut dépasser 80 caractères.")
+            for key in ("power_w", "purchase_eur", "life_hours", "maintenance_eur_h"):
+                value = float(values[key])
+                if not math.isfinite(value) or value > 1_000_000_000 or value < (0.01 if key == "life_hours" else 0):
+                    raise ValueError(f"Valeur invalide pour {name}: {key}.")
+            serial = str(values.get("serial_number", "")).strip()
+            if len(serial) > 120 or "\n" in serial or "\r" in serial:
+                raise ValueError(f"Le numéro de série de {name} est invalide.")
+            values["serial_number"] = serial
+            file_key = str(values.get("invoice_storage_key", ""))
+            if file_key and not re.fullmatch(r"[a-f0-9]{32}\.(pdf|jpg|jpeg|png|webp)", file_key):
+                raise ValueError(f"La facture d’achat de {name} est invalide.")
+            values["invoice_storage_key"] = file_key
+            original_filename = str(values.get("invoice_original_name", ""))
+            if len(original_filename) > 180 or "\n" in original_filename or "\r" in original_filename:
+                raise ValueError(f"Le nom de facture de {name} est invalide.")
+            values["invoice_original_name"] = original_filename
+        for source in catalogs:
+            if not source.get("name", "").strip() or not source.get("url", "").strip() or len(source["name"]) > 100 or len(source["url"]) > 2048:
+                raise ValueError("Chaque catalogue doit avoir un nom et une URL.")
+            source["url"] = validate_catalog_url(normalize_esun_url(source["url"]))
+            if not source.get("id"):
+                source["id"] = uuid4().hex[:12]
+        for tariff in tariffs:
+            tariff_price = float(tariff["price_eur_kwh"])
+            if not tariff.get("country", "").strip() or not tariff.get("region", "").strip() or not math.isfinite(tariff_price) or tariff_price < 0 or tariff_price > 1_000_000:
+                raise ValueError("Vérifiez le pays, la région et le tarif électrique.")
+            if not tariff.get("id"):
+                tariff["id"] = uuid4().hex[:12]
+        for key in ("quote_title", "invoice_title", "default_validity", "site_title", "page_title"):
+            if not str(app_settings.get(key, "")).strip():
+                raise ValueError(f"Le réglage {key} ne peut pas être vide.")
+            if len(str(app_settings[key])) > 120:
+                raise ValueError(f"Le réglage {key} ne peut dépasser 120 caractères.")
+        if len(app_settings["time_zone"]) > 80:
+            raise ValueError("Le fuseau horaire ne peut dépasser 80 caractères.")
+        try:
+            ZoneInfo(app_settings["time_zone"])
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError("Fuseau horaire invalide; utilisez un identifiant IANA tel que Europe/Brussels ou UTC.") from exc
+        for key, default, minimum, maximum in (
+            ("ui_font_body_px", 16, 12, 20), ("ui_font_small_px", 11, 9, 16),
+            ("ui_font_table_px", 10, 9, 16), ("ui_font_title_px", 26, 22, 34),
+            ("ui_content_width_px", 1460, 1000, 1800),
+        ):
+            value = float(app_settings.get(key, default))
+            if not math.isfinite(value) or not value.is_integer() or not minimum <= value <= maximum:
+                raise ValueError(f"Le réglage {key} doit être un nombre entier compris entre {minimum} et {maximum}.")
+            app_settings[key] = int(value)
+        if app_settings.get("ui_density", "standard") not in {"compact", "standard", "comfortable"}:
+            raise ValueError("La densité de l’interface doit être compact, standard ou confortable.")
+        prefix = str(app_settings.get("quote_prefix", ""))
+        if len(prefix) > 24 or (prefix and not re.fullmatch(r"[A-Za-z0-9_-]+", prefix)):
+            raise ValueError("Le préfixe de devis doit contenir au plus 24 caractères (lettres, chiffres, tiret ou souligné).")
+        invoice_prefix = str(app_settings.get("invoice_prefix", "RADIS-F"))
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,24}", invoice_prefix):
+            raise ValueError("Le préfixe de facture doit contenir de 1 à 24 caractères (lettres, chiffres, tiret ou souligné).")
+        payment_terms_days = int(app_settings.get("payment_terms_days", 30))
+        if payment_terms_days < 0 or payment_terms_days > 365:
+            raise ValueError("Le délai de paiement doit être compris entre 0 et 365 jours.")
+        for key, limit in (("legal_name", 160), ("legal_address", 600), ("legal_vat_number", 40),
+                           ("contact_email", 254), ("contact_phone", 60), ("contact_website", 240)):
+            if len(str(app_settings.get(key, ""))) > limit:
+                raise ValueError(f"Le champ {key} dépasse sa longueur maximale.")
+        if app_settings.get("contact_email") and not valid_email(str(app_settings.get("contact_email"))):
+            raise ValueError("L’adresse e-mail de contact est invalide.")
+        if "\r" in str(app_settings.get("contact_phone", "")) or "\n" in str(app_settings.get("contact_phone", "")):
+            raise ValueError("Le numéro de téléphone de contact est invalide.")
+        base_url = str(app_settings.get("public_base_url", "")).strip().rstrip("/")
+        if base_url:
+            parsed_base = urlsplit(base_url)
+            if parsed_base.scheme != "https" or not parsed_base.netloc or parsed_base.username or parsed_base.password or parsed_base.query or parsed_base.fragment or parsed_base.path not in {"", "/"}:
+                raise ValueError("Le domaine public doit être une origine HTTPS sans chemin, identifiants, paramètres ou fragment.")
+        app_settings["public_base_url"] = base_url
+        guest_link_days = int(app_settings.get("guest_link_days", 90))
+        if not 1 <= guest_link_days <= 365:
+            raise ValueError("La durée de validité des liens invités doit être comprise entre 1 et 365 jours.")
+        app_settings["guest_link_days"] = guest_link_days
+        payment_iban = normalize_iban(app_settings.get("payment_iban", ""))
+        if payment_iban and not valid_iban(payment_iban):
+            raise ValueError("L’IBAN doit être complet et valide (contrôle IBAN incorrect).")
+        app_settings["payment_iban"] = payment_iban
+        vat = float(app_settings.get("default_vat", 21))
+        if not math.isfinite(vat) or vat < 0 or vat > 100:
+            raise ValueError("La TVA par défaut doit être comprise entre 0 et 100 %.")
+        default_labor = float(app_settings.get("default_labor_eur_h", 15))
+        if not math.isfinite(default_labor) or default_labor < 0 or default_labor > 1_000_000:
+            raise ValueError("Le tarif de main-d’œuvre doit être compris entre 0 et 1 000 000 EUR/h.")
+        app_settings["default_labor_eur_h"] = default_labor
+        default_failure = float(app_settings.get("default_failure_rate", 5))
+        if not math.isfinite(default_failure) or default_failure < 0 or default_failure > 99:
+            raise ValueError("Le taux d’échec par défaut doit être compris entre 0 et 99 %.")
+        app_settings["default_failure_rate"] = default_failure
+        fee_templates = app_settings.get("custom_fee_templates", [])
+        if not isinstance(fee_templates, list) or len(fee_templates) > 100:
+            raise ValueError("La liste des frais prédéfinis doit contenir au maximum 100 lignes.")
+        normalized_templates = []
+        for fee in fee_templates:
+            if not isinstance(fee, dict):
+                raise ValueError("Chaque frais prédéfini doit contenir un nom et un prix.")
+            fee_name = str(fee.get("name") or "").strip()
+            fee_price = float(fee.get("price_eur", 0))
+            if not fee_name or len(fee_name) > 200 or "\n" in fee_name or "\r" in fee_name:
+                raise ValueError("Le nom d’un frais prédéfini doit contenir entre 1 et 200 caractères.")
+            if not math.isfinite(fee_price) or fee_price < 0 or fee_price > 1_000_000_000:
+                raise ValueError("Le prix d’un frais prédéfini doit être compris entre 0 et 1 000 000 000 EUR.")
+            normalized_templates.append({"name": fee_name, "price_eur": fee_price})
+        app_settings["custom_fee_templates"] = normalized_templates
+        if app_settings.get("currency", "EUR") not in {"EUR", "USD", "GBP", "CHF", "CAD", "AUD", "JPY"}:
+            raise ValueError("Devise non prise en charge.")
+        supported_rates = read_state(include_documents=False).get("currency_rates", {}).get("rates", {"EUR": 1})
+        if app_settings.get("currency", "EUR") not in supported_rates:
+            raise ValueError("Aucun taux BCE disponible pour cette devise. Actualisez d’abord les sources.")
+        if app_settings.get("language", "fr") not in {"fr", "en"}:
+            raise ValueError("Langue non prise en charge.")
+        provider = str(app_settings.get("auth_provider", "local"))
+        if provider not in {"local", "authentik", "oidc"}:
+            raise ValueError("Le fournisseur d’authentification doit être local, Authentik ou OIDC.")
+        proxy_cidrs = app_settings.get("authentik_trusted_proxy_cidrs", [])
+        if isinstance(proxy_cidrs, str):
+            proxy_cidrs = [line.strip() for line in proxy_cidrs.splitlines() if line.strip()]
+        if not isinstance(proxy_cidrs, list) or len(proxy_cidrs) > 32:
+            raise ValueError("Renseignez au maximum 32 réseaux de proxy Authentik.")
+        for cidr in proxy_cidrs:
+            ipaddress.ip_network(str(cidr), strict=False)
+        if provider == "authentik" and not proxy_cidrs:
+            raise ValueError("Ajoutez l’adresse ou le réseau du proxy Authentik avant d’activer ce mode.")
+        app_settings["authentik_trusted_proxy_cidrs"] = [str(value).strip() for value in proxy_cidrs]
+        for key, default in (("authentik_username_header", "X-authentik-username"), ("authentik_groups_header", "X-authentik-groups")):
+            header = str(app_settings.get(key) or default).strip()
+            if not re.fullmatch(r"[A-Za-z0-9-]{1,64}", header):
+                raise ValueError("Un nom d’en-tête Authentik est invalide.")
+            app_settings[key] = header
+        for key, default in (("authentik_admin_group", "Admin"), ("authentik_quotes_group", "Devis"), ("authentik_billing_group", "Facturation"), ("authentik_stock_group", "GestionStock"), ("authentik_budget_group", "Budget")):
+            group = str(app_settings.get(key) or default).strip()
+            if not group or len(group) > 120 or "\n" in group or "\r" in group:
+                raise ValueError("Le nom d’un groupe Authentik est invalide.")
+            app_settings[key] = group
+        country_header = str(app_settings.get("authentik_country_header") or "X-GeoIP-Country-Code").strip()
+        if not re.fullmatch(r"[A-Za-z0-9-]{1,64}", country_header):
+            raise ValueError("L’en-tête de pays transmis par le proxy n’est pas valide.")
+        app_settings["authentik_country_header"] = country_header
+        fallback_enabled = app_settings.get("local_admin_fallback_enabled", True)
+        restrict_admin_ip = app_settings.get("local_admin_ip_restriction_enabled", False)
+        if not isinstance(fallback_enabled, bool) or not isinstance(restrict_admin_ip, bool):
+            raise ValueError("Les options de secours administrateur doivent être des cases à cocher valides.")
+        app_settings["local_admin_fallback_enabled"] = True
+        app_settings["local_admin_ip_restriction_enabled"] = restrict_admin_ip
+        admin_cidrs = app_settings.get("local_admin_allowed_cidrs", [])
+        if isinstance(admin_cidrs, str):
+            admin_cidrs = [line.strip() for line in admin_cidrs.splitlines() if line.strip()]
+        if not isinstance(admin_cidrs, list) or len(admin_cidrs) > 32:
+            raise ValueError("Configurez au maximum 32 réseaux autorisés pour le secours local.")
+        app_settings["local_admin_allowed_cidrs"] = [str(value).strip() for value in admin_cidrs]
+        for cidr in admin_cidrs:
+            ipaddress.ip_network(str(cidr), strict=False)
+        if restrict_admin_ip and not admin_cidrs:
+            raise ValueError("Ajoutez au moins un réseau IP avant d’activer la restriction de l’administrateur local.")
+        for key, default in (("oidc_admin_group", "Admin"), ("oidc_quotes_group", "Devis"), ("oidc_billing_group", "Facturation"), ("oidc_stock_group", "GestionStock"), ("oidc_budget_group", "Budget")):
+            group = str(app_settings.get(key) or default).strip()
+            if not group or len(group) > 120 or "\n" in group or "\r" in group:
+                raise ValueError("Le nom d’un groupe OIDC est invalide.")
+            app_settings[key] = group
+        claim = str(app_settings.get("oidc_groups_claim") or "groups").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", claim):
+            raise ValueError("Le nom de la claim de groupes OIDC est invalide.")
+        app_settings["oidc_groups_claim"] = claim
+        scope = str(app_settings.get("oidc_scope") or "openid profile email groups").strip()
+        if "openid" not in scope.split() or len(scope) > 300:
+            raise ValueError("Les scopes OIDC doivent inclure openid.")
+        app_settings["oidc_scope"] = scope
+        if provider == "oidc":
+            issuer = str(app_settings.get("oidc_well_known_url") or "").strip()
+            parsed_issuer = urlsplit(issuer)
+            if parsed_issuer.scheme != "https" or not parsed_issuer.netloc or parsed_issuer.username or parsed_issuer.password or len(issuer) > 2048:
+                raise ValueError("Saisissez l’URL HTTPS du document OIDC well-known de Synology SSO.")
+            if not str(app_settings.get("oidc_client_id") or "").strip() or len(str(app_settings.get("oidc_client_id"))) > 240:
+                raise ValueError("Saisissez un Application ID OIDC valide.")
+            if not app_settings.get("oidc_client_secret_encrypted"):
+                raise ValueError("Enregistrez le secret client OIDC avant d’activer ce fournisseur.")
+            oidc_redirect_uri(app_settings)
+        for key, default, minimum, maximum in (("stock_qr_label_mm", 24, 15, 50), ("stock_label_width_mm", 54, 20, 100), ("stock_label_height_mm", 17, 10, 60)):
+            value = float(app_settings.get(key, default))
+            if not math.isfinite(value) or not minimum <= value <= maximum:
+                raise ValueError("Vérifiez le format des étiquettes de stock.")
+            app_settings[key] = value
+        printer_name = str(app_settings.get("stock_label_printer_name", "")).strip()
+        if len(printer_name) > 120 or "\r" in printer_name or "\n" in printer_name:
+            raise ValueError("Le nom de l’imprimante d’étiquettes est invalide.")
+        app_settings["stock_label_printer_name"] = printer_name
+        if app_settings.get("logo_url") not in {"/static/logo.svg", "/uploads/logo.webp"}:
+            raise ValueError("Le logo doit être choisi parmi le logo intégré ou le fichier envoyé.")
+        if app_settings.get("favicon_url") not in {"/static/favicon.svg", "/uploads/favicon.png"}:
+            raise ValueError("Le favicon doit être choisi parmi le favicon intégré ou le fichier envoyé.")
+        smtp_config = payload.get("smtp", {})
+        if smtp_config:
+            port = int(smtp_config.get("port", 587))
+            if not 1 <= port <= 65535 or smtp_config.get("security", "starttls") not in {"starttls", "ssl", "none"}:
+                raise ValueError("Vérifiez le port et le mode de sécurité SMTP.")
+            if any(len(str(smtp_config.get(key, ""))) > limit for key, limit in (("host", 255), ("username", 320), ("password", 4096), ("sender_name", 120))):
+                raise ValueError("Un réglage SMTP dépasse sa longueur maximale autorisée.")
+            sender = str(smtp_config.get("sender_email", "")).strip()
+            if sender and not valid_email(sender):
+                raise ValueError("L’adresse e-mail d’expédition est invalide.")
+            sender_name = str(smtp_config.get("sender_name", ""))
+            if len(sender_name) > 120 or "\r" in sender_name or "\n" in sender_name:
+                raise ValueError("Le nom d’expéditeur SMTP est invalide.")
+    except (TypeError, KeyError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    with LOCK:
+        state = read_state(include_documents=False)
+        previous_provider = state.get("app_settings", {}).get("auth_provider", "local")
+        state["machines"] = machines
+        state["catalog_sources"] = catalogs
+        state["manual_tariffs"] = tariffs
+        state["app_settings"] = {**state.get("app_settings", seed_state()["app_settings"]), **app_settings}
+        if previous_provider != provider:
+            current_connection().execute("DELETE FROM radis_sessions")
+        write_state(state)
+        if smtp_config:
+            save_smtp_settings(smtp_config)
+    return {"status": "saved", "message": "Réglages enregistrés."}
+
+
+@app.post("/api/settings/test-smtp")
+def test_smtp(payload: dict[str, Any]) -> dict[str, str]:
+    recipient = str(payload.get("recipient", "")).strip()
+    if not valid_email(recipient):
+        raise HTTPException(status_code=422, detail="Saisissez une adresse e-mail valide pour recevoir le test.")
+    config = read_smtp_settings()
+    if not config.get("sender_email") or not valid_email(config["sender_email"]):
+        raise HTTPException(status_code=422, detail="Enregistrez une adresse d’expéditeur valide dans les paramètres SMTP.")
+    message = EmailMessage()
+    message["Subject"] = "Test de configuration SMTP — RADIS Laboratory"
+    message["From"] = formataddr((config.get("sender_name", "RADIS Laboratory"), config["sender_email"]), charset="utf-8")
+    message["To"] = recipient
+    message.set_content("Cet e-mail confirme que la configuration SMTP de RADIS Laboratory fonctionne.")
+    try:
+        smtp_send(message, config)
+    except (OSError, smtplib.SMTPException, ValueError) as exc:
+        raise HTTPException(status_code=502, detail=f"Échec du test SMTP : {exc}") from exc
+    return {"status": "sent", "message": f"E-mail de test envoyé à {recipient}."}
+
+
+@app.post("/api/calculate")
+def calculate_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        state = read_state(include_documents=False)
+        inputs = prepare_calculation_inputs(payload, state)
+        canonicalize_stock_materials(inputs, inputs["exchange_rate"])
+        return calculate(inputs)
+    except (TypeError, ValueError, ZeroDivisionError) as exc:
+        raise HTTPException(status_code=422, detail=f"Données invalides: {exc}") from exc
+
+
+@app.post("/api/refresh")
+def refresh_endpoint() -> dict[str, str]:
+    try:
+        job, already_active = enqueue_background_task("app.tasks.refresh_sources_task", "catalog-refresh", 3600)
+    except Exception as exc:
+        LOGGER.exception("Mise en file de l’actualisation impossible")
+        raise HTTPException(status_code=503, detail="La file Redis est indisponible; actualisation non lancée.") from exc
+    return {"status": "started", "job_id": job.id,
+            "message": "Actualisation déjà en cours." if already_active else "Actualisation lancée; les données valides restent visibles pendant le traitement."}
+
+
+@app.get("/api/jobs/{job_id}")
+def get_background_job(job_id: str) -> dict[str, Any]:
+    if not re.fullmatch(r"[a-f0-9]{32}", job_id):
+        raise HTTPException(status_code=404, detail="Tâche introuvable.")
+    try:
+        result = background_job_status(job_id)
+    except Exception as exc:
+        LOGGER.exception("Lecture de l’état de tâche %s impossible", job_id)
+        raise HTTPException(status_code=503, detail="La file Redis est indisponible.") from exc
+    if result is None:
+        raise HTTPException(status_code=404, detail="Tâche introuvable ou expirée.")
+    return result
+
+
+@app.get("/api/jobs")
+def list_background_jobs() -> dict[str, Any]:
+    try:
+        return {"jobs": background_job_history()}
+    except Exception as exc:
+        LOGGER.exception("Lecture de l’historique des tâches impossible")
+        raise HTTPException(status_code=503, detail="La file Redis est indisponible.") from exc
+
+
+@app.post("/api/jobs/{job_id}/retry", status_code=202)
+def retry_background_job_endpoint(job_id: str) -> dict[str, Any]:
+    if not re.fullmatch(r"[a-f0-9]{32}", job_id):
+        raise HTTPException(status_code=404, detail="Tâche introuvable.")
+    try:
+        job, already_active = retry_background_job(job_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except Exception as exc:
+        LOGGER.exception("Relance de la tâche %s impossible", job_id)
+        raise HTTPException(status_code=503, detail="La file Redis est indisponible; relance non lancée.") from exc
+    return {"job_id": job.id, "status": "started" if already_active else "queued",
+            "already_active": already_active, "retry_of": job_id}
+
+
+def post_update_health_check(language: str = "fr") -> dict[str, Any]:
+    """Check database, saved settings, document files and worker queue access."""
+    english = language == "en"
+    checks: dict[str, dict[str, Any]] = {}
+    try:
+        with connect_database() as connection:
+            database_name, schema_version = connection.execute(
+                "SELECT current_database(), COALESCE((SELECT MAX(version) FROM radis_schema_version), 0)"
+            ).fetchone()
+            required_tables = (
+                "radis_app_state", "radis_quotes", "radis_invoices", "radis_users", "radis_sessions",
+                "radis_auth_bootstrap", "radis_guest_links", "radis_audit_log", "radis_login_activity",
+                "radis_stock_filaments", "radis_stock_materials", "radis_stock_categories",
+                "radis_stock_movements", "radis_schema_version",
+            )
+            rows = connection.execute(
+                "SELECT name, to_regclass(name) IS NOT NULL FROM unnest(%s::text[]) AS tables(name)",
+                (list(required_tables),),
+            ).fetchall()
+            missing_tables = [name for name, exists in rows if not exists]
+            version = int(schema_version or 0)
+            schema_ok = not missing_tables and version >= CURRENT_SCHEMA_VERSION
+            schema_note = f"schéma {version} (application attend au moins {CURRENT_SCHEMA_VERSION})"
+            if english:
+                schema_note = f"schema {version} (application requires at least {CURRENT_SCHEMA_VERSION})"
+            if missing_tables:
+                schema_note += (f"; missing tables: {', '.join(missing_tables)}" if english
+                                else f"; tables absentes : {', '.join(missing_tables)}")
+            checks["database"] = {
+                "status": "ok" if schema_ok else "error",
+                "detail": (f"PostgreSQL accessible — base {database_name}, {schema_note}." if not english
+                           else f"PostgreSQL accessible — database {database_name}, {schema_note}."),
+            }
+    except Exception:
+        LOGGER.exception("Diagnostic post-mise à jour : contrôle PostgreSQL impossible")
+        checks["database"] = {"status": "error", "detail": "PostgreSQL connection or schema check failed." if english else "Connexion PostgreSQL ou lecture du schéma impossible."}
+
+    try:
+        state = read_state(include_documents=False)
+        settings = state.get("app_settings")
+        if not isinstance(settings, dict):
+            raise ValueError("Réglages applicatifs absents.")
+        settings_count = len(settings)
+        catalog_count = len(state.get("catalog_sources", [])) if isinstance(state.get("catalog_sources"), list) else 0
+        machine_count = len(state.get("machines", {})) if isinstance(state.get("machines"), dict) else 0
+        checks["settings"] = {
+            "status": "ok",
+            "detail": (f"Settings loaded ({settings_count} fields, {catalog_count} catalogues, {machine_count} printers)." if english
+                       else f"Réglages chargés ({settings_count} paramètres, {catalog_count} catalogues, {machine_count} machines)."),
+        }
+    except Exception:
+        LOGGER.exception("Diagnostic post-mise à jour : lecture des réglages impossible")
+        checks["settings"] = {"status": "error", "detail": "Application settings could not be read from PostgreSQL." if english else "Les réglages applicatifs n’ont pas pu être lus dans PostgreSQL."}
+
+    document_dir_ok = QUOTE_DIR.is_dir() and os.access(QUOTE_DIR, os.R_OK | os.W_OK | os.X_OK)
+    if not document_dir_ok:
+        checks["documents"] = {"status": "error", "detail": "The quote and invoice folder is missing or not readable and writable." if english else "Le répertoire des devis et factures est absent ou inaccessible en lecture/écriture."}
+    else:
+        try:
+            state = read_state(include_documents=True)
+            accessible = 0
+            inaccessible: list[str] = []
+            total = 0
+            for kind, records in (("Devis", state.get("quotes", [])), ("Factures", state.get("invoices", []))):
+                for record in records if isinstance(records, list) else []:
+                    total += 1
+                    document_id = str(record.get("id") or "") if isinstance(record, dict) else ""
+                    if not document_id.isalnum():
+                        if len(inaccessible) < 5:
+                            inaccessible.append(f"{kind} sans identifiant valide")
+                        continue
+                    if kind == "Devis":
+                        pdf_path, json_path = quote_file_paths(record, document_id)
+                    else:
+                        pdf_path, json_path = invoice_paths(record, document_id)
+                    try:
+                        roots = (QUOTE_DIR.resolve(), (DATA_DIR / "quotes").resolve())
+                        if pdf_path.is_symlink() or json_path.is_symlink():
+                            raise ValueError("Document symbolique non autorisé.")
+                        pdf_resolved = pdf_path.resolve(strict=True)
+                        json_resolved = json_path.resolve(strict=True)
+                        if not any(pdf_resolved.is_relative_to(root) for root in roots):
+                            raise ValueError("Chemin PDF hors du dossier des documents.")
+                        if not any(json_resolved.is_relative_to(root) for root in roots):
+                            raise ValueError("Chemin JSON hors du dossier des documents.")
+                        document = read_quote_file(record) if kind == "Devis" else read_invoice_file(record)
+                        with pdf_path.open("rb") as handle:
+                            pdf_header = handle.read(5)
+                        valid = bool(document) and pdf_header == b"%PDF-" and os.access(json_path, os.R_OK)
+                    except (OSError, ValueError):
+                        valid = False
+                    if valid:
+                        accessible += 1
+                    elif len(inaccessible) < 5:
+                        inaccessible.append(str(record.get("number") or record.get("invoice_number") or document_id))
+            missing = total - accessible
+            checks["documents"] = {
+                "status": "error" if missing else "not_applicable" if total == 0 else "ok",
+                "detail": (("Document folder accessible; there are no saved documents to check." if english else "Répertoire accessible; aucun document enregistré à contrôler.") if total == 0 else
+                           (f"{accessible}/{total} quote(s) and invoice(s) are readable (JSON and PDF files)." if english else f"{accessible}/{total} devis et factures lisibles (fichiers JSON et PDF).") +
+                           ((f" Documents to check: {', '.join(inaccessible)}" if english else f" Documents à vérifier : {', '.join(inaccessible)}") if inaccessible else "")),
+                "document_count": total,
+                "accessible_count": accessible,
+                "inaccessible_count": missing,
+            }
+        except Exception:
+            LOGGER.exception("Diagnostic post-mise à jour : contrôle des documents impossible")
+            checks["documents"] = {"status": "error", "detail": "Could not check the saved quotes or invoices." if english else "Les devis ou factures n’ont pas pu être contrôlés."}
+
+    try:
+        connection = redis_connection()
+        try:
+            connection.ping()
+            from rq import Queue, Worker
+
+            queue = Queue(os.getenv("RQ_QUEUE", "radis-background"), connection=connection)
+            workers = Worker.all(connection=connection)
+            checks["worker"] = {
+                "status": "ok" if workers else "warning",
+                "detail": (f"Redis accessible; {len(workers)} worker(s) detected, {queue.count} task(s) queued." if english
+                           else f"Redis accessible; {len(workers)} worker(s) détecté(s), {queue.count} tâche(s) en attente."),
+            }
+        finally:
+            connection.close()
+    except Exception:
+        LOGGER.exception("Diagnostic post-mise à jour : contrôle Redis impossible")
+        checks["worker"] = {"status": "error", "detail": "Redis or the background queue is inaccessible." if english else "Redis ou la file de tâches est inaccessible."}
+
+    failed = sum(check["status"] == "error" for check in checks.values())
+    warned = any(check["status"] == "warning" for check in checks.values())
+    return {"version": app.version, "checked_at": now_iso(),
+            "status": "error" if failed else "warning" if warned else "ok", "checks": checks}
+
+
+@app.get("/api/system/health-check")
+def run_post_update_health_check(language: str = "fr") -> dict[str, Any]:
+    if language not in {"fr", "en"}:
+        language = "fr"
+    return post_update_health_check(language)
+
+
+class DefaultSiteLogo(Flowable):
+    """Draw the bundled RADIS SVG mark as vector shapes in PDFs."""
+    def __init__(self) -> None:
+        super().__init__()
+        self.width = 64 * mm
+        self.height = self.width * 150 / 560
+
+    def wrap(self, available_width: float, available_height: float) -> tuple[float, float]:
+        return min(self.width, available_width), self.height
+
+    def draw(self) -> None:
+        canvas = self.canv
+        canvas.saveState()
+        canvas.scale(self.width / 560, self.width / 560)
+        canvas.setFillColor(colors.HexColor("#14283f"))
+        canvas.roundRect(4, 4, 142, 142, 30, fill=1, stroke=0)
+        canvas.setFillColor(colors.HexColor("#b8e0dd"))
+        mark = canvas.beginPath()
+        mark.moveTo(40, 39); mark.lineTo(40, 111); mark.lineTo(57, 111); mark.lineTo(106, 66)
+        mark.lineTo(106, 111); mark.lineTo(124, 111); mark.lineTo(124, 39); mark.lineTo(107, 39)
+        mark.lineTo(58, 84); mark.lineTo(58, 39); mark.close()
+        canvas.drawPath(mark, fill=1, stroke=0)
+        canvas.setFillColor(colors.HexColor("#14283f"))
+        text = canvas.beginText(176, 67)
+        text.setFont("Helvetica-Bold", 42); text.setCharSpace(1); text.textLine("RADIS")
+        canvas.drawText(text)
+        canvas.setFillColor(colors.HexColor("#137a78"))
+        text = canvas.beginText(178, 31)
+        text.setFont("Helvetica-Bold", 21); text.setCharSpace(2); text.textLine("LABORATORY")
+        canvas.drawText(text)
+        canvas.restoreState()
+
+
+def site_logo_flowable(app_settings: dict[str, Any]) -> Flowable:
+    """Return the configured local logo, with a vector RADIS fallback."""
+    if app_settings.get("logo_url") == "/uploads/logo.webp":
+        logo_path = UPLOAD_DIR / "logo.webp"
+        try:
+            with Image.open(logo_path) as source:
+                if source.width * source.height > MAX_IMAGE_PIXELS:
+                    raise ValueError("Logo trop volumineux.")
+                raster = source.convert("RGBA")
+                image_buffer = BytesIO()
+                raster.save(image_buffer, format="PNG", optimize=True)
+            image_buffer.seek(0)
+            image_reader = ImageReader(image_buffer)
+            image_width, image_height = image_reader.getSize()
+            scale = min((64 * mm) / image_width, (20 * mm) / image_height)
+            image_buffer.seek(0)
+            logo = PDFImage(image_buffer, width=image_width * scale, height=image_height * scale)
+            logo.hAlign = "LEFT"
+            return logo
+        except (OSError, ValueError, UnidentifiedImageError):
+            pass
+    return DefaultSiteLogo()
+
+
+def make_pdf(quote: dict[str, Any], document_type: str = "quote") -> bytes:
+    invoice = quote if document_type == "invoice" else None
+    if invoice:
+        quote = invoice["quote_snapshot"]
+    output = BytesIO()
+    doc = SimpleDocTemplate(output, pagesize=A4, rightMargin=18 * mm, leftMargin=18 * mm, topMargin=17 * mm, bottomMargin=17 * mm)
+    styles = getSampleStyleSheet()
+    navy, teal = colors.HexColor("#14283f"), colors.HexColor("#137a78")
+    app_settings = (invoice or {}).get("app_settings", quote.get("app_settings", {}))
+    language = quote.get("language") or app_settings.get("language", "fr")
+    currency = quote.get("currency") or app_settings.get("currency", "EUR")
+    quote_title = app_settings.get("invoice_title" if invoice else "quote_title", "Facture — Impression 3D" if invoice else "Devis — Impression 3D")
+    if language == "en" and quote_title == ("Facture — Impression 3D" if invoice else "Devis — Impression 3D"):
+        quote_title = "3D Printing Invoice" if invoice else "3D Printing Quote"
+    currency_decimals = 0 if currency == "JPY" else 2
+    def tr(fr: str, en: str) -> str:
+        return en if language == "en" else fr
+    def amount(value: Any) -> str:
+        return f"{currency} {float(value or 0):.{currency_decimals}f}"
+    story = [site_logo_flowable(app_settings), Spacer(1, 3 * mm), Paragraph(escape(str(app_settings.get("legal_name") or app_settings.get("site_title", "RADIS Laboratory"))), styles["Title"]), Paragraph(escape(quote_title), styles["Heading2"]), Spacer(1, 5 * mm)]
+    client = invoice.get("bill_to", {}) if invoice else quote.get("client", {})
+    doc_number = invoice.get("invoice_number") if invoice else quote["number"]
+    doc_date = invoice.get("invoice_date") if invoice else quote["date"]
+    story.append(Paragraph(f"{tr('N° de facture', 'Invoice no.') if invoice else tr('Référence du devis', 'Quote reference')} : {escape(str(doc_number))}{'' if invoice else f' v{quote.get("version", 1)}'} &nbsp;&nbsp;&nbsp; {tr('Date', 'Date')} : {escape(str(doc_date))}", styles["Normal"]))
+    if invoice:
+        story.append(Paragraph(f"{tr('Échéance', 'Due date')} : {escape(str(invoice.get('due_date', '')))} &nbsp;&nbsp;&nbsp; {tr('Devis d’origine', 'Source quote')} : {escape(str(invoice.get('source_quote_number', '')))}", styles["Normal"]))
+        seller_address = escape(str(app_settings.get("legal_address") or "").strip()).replace("\n", "<br/>")
+        legal_details = [seller_address, f"{tr('N° TVA', 'VAT no.')} : {escape(str(app_settings.get('legal_vat_number')))}" if app_settings.get("legal_vat_number") else ""]
+        if any(legal_details):
+            story.append(Paragraph("<br/>".join(item for item in legal_details if item), styles["Normal"]))
+        invoice_address = escape(str(client.get("address") or "")).replace("\n", "<br/>")
+        buyer_vat = f"<br/>{tr('N° TVA', 'VAT no.')} : {escape(str(client.get('vat_number')))}" if client.get("vat_number") else ""
+        story.append(Paragraph(f"{tr('Facturer à', 'Bill to')} : {escape(str(client.get('name') or '—'))}<br/>{tr('E-mail', 'Email')} : {escape(str(client.get('email') or '—'))}<br/>{invoice_address}{buyer_vat}", styles["Normal"]))
+        if invoice.get("status") == "cancelled":
+            story.append(Paragraph(tr("FACTURE ANNULÉE", "CANCELLED INVOICE"), styles["Heading2"]))
+        elif invoice.get("status") == "paid":
+            paid_at = str(invoice.get("paid_at") or "")[:10]
+            payment_label = tr("PAYÉE", "PAID")
+            if paid_at:
+                payment_label += f" · {tr('le', 'on')} {escape(paid_at)}"
+            story.append(Paragraph(payment_label, styles["Heading2"]))
+    else:
+        story.append(Paragraph(f"{tr('Client', 'Client')} : {escape(str(client.get('name') or '—'))}<br/>{tr('E-mail', 'Email')} : {escape(str(client.get('email') or '—'))}<br/>{tr('Validité', 'Validity')} : {escape(str(client.get('validity') or ('30 jours' if language == 'fr' else '30 days')))}", styles["Normal"]))
+    document = invoice or quote
+    author = re.sub(r"[\r\n]+", " ", str(document.get("created_by") or "").strip())[:120]
+    story.append(Paragraph(f"{tr('Établi par', 'Prepared by')} : {escape(author or tr('Non renseigné', 'Not recorded'))}", styles["Normal"]))
+    updated_by = re.sub(r"[\r\n]+", " ", str(quote.get("updated_by") or "").strip())[:120]
+    if not invoice and updated_by and updated_by != author:
+        story.append(Paragraph(f"{tr('Dernière modification par', 'Last updated by')} : {escape(updated_by)}", styles["Normal"]))
+    contact_parts = []
+    if app_settings.get("contact_email"):
+        contact_parts.append(f"{tr('E-mail', 'Email')} : {escape(str(app_settings['contact_email']))}")
+    if app_settings.get("contact_phone"):
+        contact_parts.append(f"{tr('Téléphone', 'Phone')} : {escape(str(app_settings['contact_phone']))}")
+    if app_settings.get("contact_website"):
+        contact_parts.append(f"{tr('Site web', 'Website')} : {escape(str(app_settings['contact_website']))}")
+    if contact_parts:
+        story.append(Paragraph("<br/>".join(contact_parts), styles["Normal"]))
+    if quote.get("description"):
+        description = escape(str(quote["description"])).replace("\n", "<br/>")
+        story.extend([Spacer(1, 3 * mm), Paragraph(f"{tr('Projet', 'Project')} : {description}", styles["Normal"])])
+    story.append(Spacer(1, 7 * mm))
+    calc, inputs = quote["calculation"], quote["inputs"]
+    region = str(inputs.get("region", "tarif personnel"))
+    if language == "en":
+        region = {"Wallonie": "Wallonia", "Belgique": "Belgium", "Flandre": "Flanders", "Bruxelles": "Brussels", "Personnel": "Custom"}.get(region, region)
+    rows = [[tr("Désignation", "Description"), tr("Détail", "Details"), tr("Montant", "Amount")]]
+    designation_style = ParagraphStyle("MaterialDesignation", parent=styles["BodyText"], fontName="Helvetica", fontSize=8, leading=10)
+    for item in calc.get("materials", []):
+        parts = [item.get("brand") or "", item.get("product") or "Filament", item.get("color") or "", item.get("format") or ""]
+        if item.get("sku"):
+            parts.append(f"{tr('Réf.', 'Ref.')} {item['sku']}")
+        if language == "en":
+            parts = [{"Bobine": "Spool", "Recharge": "Refill", "Format non précisé": "Unspecified format"}.get(str(part), part) for part in parts]
+        if item.get("stock_label"):
+            parts.append(f"{tr('Bobine du stock', 'Stock spool')} : {item['stock_label']}")
+        designation = Paragraph("<br/>".join(escape(str(part)) for part in parts if part), designation_style)
+        rows.append([designation, f"{item['grams']:.0f} g", amount(item['cost'])])
+    for fee in inputs.get("other_fees", []):
+        name = escape(str(fee.get("name") or tr("Frais", "Fee")))
+        rows.append([name, f"{fee.get('quantity', 1)} × {amount(fee.get('price_eur', 0))}", amount(float(fee.get('quantity', 1))*float(fee.get('price_eur', 0)))])
+    if inputs.get("other_fees") or calc.get("other", 0):
+        rows.append([tr("Total autres frais", "Other costs total"), "", amount(calc['other'])])
+    rows.extend([
+            [tr("Filament — total", "Filament — total"), f"{calc['material_grams']:.0f} g", amount(calc['material'])],
+            [tr("Électricité", "Electricity"), f"{inputs.get('hours', 0)} h, {region}", amount(calc['electricity'])],
+            [tr("Amortissement machine", "Machine depreciation"), tr("Durée d'impression", "Print duration"), amount(calc['depreciation'])],
+            [tr("Entretien", "Maintenance"), tr("Durée d'impression", "Print duration"), amount(calc['maintenance'])],
+            [tr("Main-d’œuvre", "Labor"), f"{inputs.get('labor_minutes', 0)} min", amount(calc['labor'])],
+            [tr("Provision pour échecs", "Failure allowance"), f"{float(inputs.get('failure_rate', 0))*100:.1f} %", amount(calc['failure'])]])
+    table = Table(rows, colWidths=[72 * mm, 58 * mm, 40 * mm], repeatRows=1)
+    table.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, 0), navy), ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+                               ("GRID", (0, 0), (-1, -1), .35, colors.HexColor("#d4dee7")), ("ALIGN", (-1, 0), (-1, -1), "RIGHT"),
+                               ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                               ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f4f7fa")]),
+                               ("TOPPADDING", (0, 0), (-1, -1), 7), ("BOTTOMPADDING", (0, 0), (-1, -1), 7)]))
+    summary = [[tr("Quantité", "Quantity"), str(inputs.get("quantity", 1))], [tr("Coût total", "Total cost"), amount(calc['total'])],
+               [tr("Prix unitaire HT", "Unit price excl. VAT"), amount(calc['sale_ht_each'])], ["TVA" if language == "fr" else "VAT", f"{float(inputs.get('vat_rate', 0))*100:.1f} %"],
+               [tr("Prix unitaire TTC", "Unit price incl. VAT"), amount(calc['sale_ttc_each'])], [tr("Total TTC", "Total incl. VAT"), amount(calc['sale_ttc_total'])]]
+    summary_table = Table(summary, colWidths=[120 * mm, 50 * mm])
+    summary_table.setStyle(TableStyle([("ALIGN", (1, 0), (1, -1), "RIGHT"), ("LINEABOVE", (0, 4), (-1, 4), 1, teal),
+                                       ("TEXTCOLOR", (0, 5), (-1, 5), teal), ("FONTNAME", (0, 5), (-1, 5), "Helvetica-Bold"),
+                                       ("FONTSIZE", (0, 5), (-1, 5), 13), ("TOPPADDING", (0, 0), (-1, -1), 5), ("BOTTOMPADDING", (0, 0), (-1, -1), 5)]))
+    footer_text = tr("Facture établie à partir du devis et des coordonnées enregistrés.", "Invoice issued from the saved quote and billing details.") if invoice else tr("Prix calculé selon les paramètres et tarifs enregistrés à la date du devis.", "Price calculated from the settings and rates saved on the quote date.")
+    story.extend([table, Spacer(1, 6 * mm), summary_table])
+    if invoice:
+        payment = invoice_payment_details(invoice)
+        payment_iban = format_iban(payment.get("iban"))
+        payment_reference = str(payment.get("reference") or invoice.get("invoice_number") or "")
+        if payment_iban and payment_reference:
+            payment_style = ParagraphStyle("PaymentDetails", parent=styles["BodyText"], fontSize=9, leading=12)
+            payment_rows = [
+                [Paragraph(tr("Coordonnées de paiement", "Payment details"), styles["Heading3"]), ""],
+                [Paragraph(f"<b>{tr('IBAN', 'IBAN')}</b>", payment_style), Paragraph(escape(payment_iban), payment_style)],
+                [Paragraph(f"<b>{tr('Communication libre', 'Unstructured payment reference')}</b>", payment_style), Paragraph(escape(payment_reference), payment_style)],
+            ]
+            payment_table = Table(payment_rows, colWidths=[52 * mm, 118 * mm], hAlign="LEFT")
+            payment_table.setStyle(TableStyle([
+                ("SPAN", (0, 0), (1, 0)), ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#e7f1f0")),
+                ("BACKGROUND", (0, 1), (-1, -1), colors.HexColor("#f6f9fb")),
+                ("BOX", (0, 0), (-1, -1), .5, colors.HexColor("#cddbdc")),
+                ("INNERGRID", (0, 1), (-1, -1), .35, colors.HexColor("#d4dee7")),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), 8),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 8), ("TOPPADDING", (0, 0), (-1, -1), 7),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 7),
+            ]))
+            story.extend([Spacer(1, 8 * mm), KeepTogether([payment_table])])
+    retention_days = max(1, min(365, int(app_settings.get("guest_link_days", 90))))
+    online_retention = tr(
+        f"Si un lien de consultation est envoyé, l’accès en ligne reste ouvert pendant {retention_days} jours après son envoi.",
+        f"If a viewer link is sent, online access remains available for {retention_days} days after it is sent.",
+    )
+    story.extend([Spacer(1, 6 * mm), Paragraph(escape(online_retention), styles["Italic"]),
+                  Spacer(1, 2 * mm), Paragraph(footer_text, styles["Italic"])])
+    doc.build(story)
+    return output.getvalue()
+
+
+def canonicalize_stock_materials(inputs: dict[str, Any], exchange_rate: float) -> None:
+    input_lines = inputs.get("materials", [])
+    if not isinstance(input_lines, list):
+        raise HTTPException(status_code=422, detail="Les lignes de matières doivent être une liste.")
+    for line in input_lines:
+        if not isinstance(line, dict):
+            raise HTTPException(status_code=422, detail="Chaque ligne de matière doit être un objet valide.")
+        item_id = str(line.get("stock_filament_id") or "")
+        if not item_id:
+            line.pop("stock_label", None)
+            continue
+        if not re.fullmatch(r"[a-f0-9]{32}", item_id):
+            raise HTTPException(status_code=422, detail="La bobine sélectionnée est invalide.")
+        query = """SELECT brand,material,color,sku,lot_code,purchase_cost_eur,initial_weight_g
+                   FROM radis_stock_filaments WHERE id=%s AND archived_at IS NULL"""
+        connection = current_connection()
+        if connection is None:
+            with connect_database() as connection:
+                row = connection.execute(query, (item_id,)).fetchone()
+        else:
+            row = connection.execute(query, (item_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=409, detail="La bobine sélectionnée n’est plus disponible dans le stock.")
+        parts = [str(value).strip() for value in (row[0], row[1], row[2], row[3] or row[4]) if value]
+        label = " · ".join(parts)
+        line.update({
+            "brand": str(row[0] or ""),
+            "product": str(row[1] or "Filament"),
+            "color": str(row[2] or ""),
+            "sku": str(row[3] or ""),
+            "format": "Stock",
+            "catalog_source": "stock",
+            "price_eur_kg": float(row[5] or 0) * exchange_rate * 1000 / max(1.0, float(row[6] or 0)),
+        })
+        line["stock_label"] = label[:300]
+
+
+@app.post("/api/quotes")
+def create_quote(payload: dict[str, Any], request: Request) -> dict[str, Any]:
+    if "inputs" not in payload or "client" not in payload or not isinstance(payload.get("client"), dict) or not isinstance(payload.get("inputs"), dict):
+        raise HTTPException(status_code=422, detail="Les champs client et inputs sont requis.")
+    client_input = payload["client"]
+    if len(str(client_input.get("name", ""))) > 200 or len(str(client_input.get("email", ""))) > 254 or len(str(client_input.get("validity", ""))) > 100 or len(str(payload.get("description", ""))) > 4000:
+        raise HTTPException(status_code=422, detail="Un champ du devis dépasse la longueur maximale autorisée.")
+    if client_input.get("email") and not valid_email(str(client_input["email"])):
+        raise HTTPException(status_code=422, detail="L’adresse e-mail du client est invalide.")
+    with LOCK:
+        state = read_state()
+        try:
+            inputs = prepare_calculation_inputs(payload["inputs"], state)
+            canonicalize_stock_materials(inputs, inputs["exchange_rate"])
+            calc = calculate(inputs)
+        except (TypeError, ValueError, ZeroDivisionError) as exc:
+            raise HTTPException(status_code=422, detail="Données de devis invalides.") from exc
+        settings = state["app_settings"]
+        local_now = datetime.now(app_timezone(settings))
+        prefix = settings["quote_prefix"].strip()
+        period = local_now.strftime("%Y%m")
+        sequences = state.setdefault("quote_sequences", {})
+        try:
+            sequence = max(1, int(sequences.get(period, 1)))
+        except (TypeError, ValueError):
+            sequence = 1
+        pattern = re.compile(rf"(?:[A-Za-z0-9_-]+-)?{period}-(\d+)$")
+        for saved in state.get("quotes", []):
+            match = pattern.search(str(saved.get("number") or ""))
+            if match:
+                sequence = max(sequence, int(match.group(1)) + 1)
+        number = f"{prefix + '-' if prefix else ''}{period}-{sequence:04d}"
+        sequences[period] = sequence + 1
+        client = {"name": str(client_input.get("name") or "").strip(), "email": str(client_input.get("email") or "").strip(),
+                  "validity": str(client_input.get("validity") or settings["default_validity"]).strip()}
+        currency = settings.get("currency", "EUR")
+        rate = float(state.get("currency_rates", {}).get("rates", {}).get(currency, 1))
+        quote = {"id": uuid4().hex, "number": number, "version": 1, "currency": currency, "exchange_rate": rate,
+                 "language": settings.get("language", "fr"),
+                 "date": local_now.strftime("%d/%m/%Y"), "client": client, "description": str(payload.get("description") or "").strip(), "inputs": inputs,
+                 "calculation": calc, "created_at": now_iso(), "electricity_snapshot": state.get("electricity"),
+                 "catalog_snapshot": state.get("catalog_sync"), "app_settings": settings, "versions": [],
+                 "created_by": request.state.user["username"],
+                 "quote_pdf_version": QUOTE_PDF_VERSION}
+        pdf = make_pdf(quote)
+        archive_dir = QUOTE_DIR / f"{local_now:%Y/%m/%d}"
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        pdf_path, json_path = archive_dir / f"{quote['id']}.pdf", archive_dir / f"{quote['id']}.json"
+        pdf_path.write_bytes(pdf)
+        json_path.write_text(json.dumps(quote, ensure_ascii=False, indent=2), encoding="utf-8")
+        state.setdefault("quotes", []).insert(0, {k: quote[k] for k in ("id", "number", "version", "date", "created_at", "created_by", "client", "description", "inputs", "calculation", "currency", "exchange_rate", "language", "quote_pdf_version")} | {"pdf_path": str(pdf_path), "json_path": str(json_path)})
+        write_state(state)
+    return {"id": quote["id"], "number": quote["number"], "pdf_url": f"/api/quotes/{quote['id']}.pdf", "calculation": calc}
+
+
+def quote_file_paths(quote: dict[str, Any], quote_id: str) -> tuple[Path, Path]:
+    pdf_path = Path(quote["pdf_path"]) if quote.get("pdf_path") else QUOTE_DIR / f"{quote_id}.pdf"
+    json_path = Path(quote["json_path"]) if quote.get("json_path") else QUOTE_DIR / f"{quote_id}.json"
+    if not pdf_path.is_file():
+        pdf_path = DATA_DIR / "quotes" / f"{quote_id}.pdf"
+    if not json_path.is_file():
+        json_path = DATA_DIR / "quotes" / f"{quote_id}.json"
+    return pdf_path, json_path
+
+
+def remove_document_files(paths: set[Path]) -> None:
+    roots = {QUOTE_DIR.resolve(), (DATA_DIR / "quotes").resolve()}
+    for path in paths:
+        try:
+            if path.suffix.lower() not in {".pdf", ".json"} or path.is_symlink():
+                continue
+            resolved = path.resolve(strict=False)
+            if not any(resolved.is_relative_to(root) for root in roots):
+                LOGGER.warning("Fichier de document hors des répertoires autorisés, ignoré: %s", path)
+                continue
+            resolved.unlink(missing_ok=True)
+        except OSError:
+            LOGGER.exception("Suppression du fichier de document impossible: %s", path)
+
+
+def quote_document_paths(record: dict[str, Any], quote_id: str) -> set[Path]:
+    quote = read_quote_file(record) or record
+    pdf, metadata = quote_file_paths(record, quote_id)
+    paths = {pdf, metadata}
+    for version in quote.get("versions", []):
+        if isinstance(version, dict):
+            for key in ("pdf_path", "json_path"):
+                if version.get(key):
+                    paths.add(Path(str(version[key])))
+    return paths
+
+
+@app.put("/api/quotes/{quote_id}")
+def update_quote(quote_id: str, payload: dict[str, Any], request: Request) -> dict[str, Any]:
+    if not quote_id.isalnum() or "inputs" not in payload or not isinstance(payload.get("inputs"), dict) or not isinstance(payload.get("client"), dict):
+        raise HTTPException(status_code=422, detail="Données de modification du devis invalides.")
+    client_input = payload["client"]
+    if len(str(client_input.get("name", ""))) > 200 or len(str(client_input.get("email", ""))) > 254 or len(str(client_input.get("validity", ""))) > 100 or len(str(payload.get("description", ""))) > 4000:
+        raise HTTPException(status_code=422, detail="Un champ du devis dépasse la longueur maximale autorisée.")
+    if client_input.get("email") and not valid_email(str(client_input["email"])):
+        raise HTTPException(status_code=422, detail="L’adresse e-mail du client est invalide.")
+    with LOCK:
+        state = read_state()
+        try:
+            inputs = prepare_calculation_inputs(payload["inputs"], state)
+            canonicalize_stock_materials(inputs, inputs["exchange_rate"])
+            calc = calculate(inputs)
+        except (TypeError, ValueError, ZeroDivisionError) as exc:
+            raise HTTPException(status_code=422, detail="Données de devis invalides.") from exc
+        quotes = state.get("quotes", [])
+        index = next((i for i, item in enumerate(quotes) if item.get("id") == quote_id), None)
+        if index is None:
+            raise HTTPException(status_code=404, detail="Devis introuvable.")
+        previous = dict(quotes[index])
+        old_pdf, old_json = quote_file_paths(previous, quote_id)
+        if not old_json.is_file():
+            raise HTTPException(status_code=404, detail="Le fichier du devis à modifier est introuvable.")
+        try:
+            previous = {**previous, **json.loads(old_json.read_text(encoding="utf-8"))}
+        except (OSError, json.JSONDecodeError):
+            pass
+        version = int(previous.get("version", 1))
+        if old_pdf.is_file():
+            archived_pdf = old_pdf.with_name(f"{quote_id}-v{version}.pdf")
+            archived_json = old_json.with_name(f"{quote_id}-v{version}.json")
+            old_pdf.replace(archived_pdf)
+            old_json.replace(archived_json)
+        else:
+            archived_pdf, archived_json = old_pdf, old_json
+        current_version = version + 1
+        settings = state["app_settings"]
+        local_now = datetime.now(app_timezone(settings))
+        client = {"name": str(client_input.get("name") or "").strip(), "email": str(client_input.get("email") or "").strip(),
+                  "validity": str(client_input.get("validity") or settings["default_validity"]).strip()}
+        currency = settings.get("currency", "EUR")
+        rate = float(state.get("currency_rates", {}).get("rates", {}).get(currency, 1))
+        quote = {**previous, "version": current_version, "date": local_now.strftime("%d/%m/%Y"), "client": client,
+                 "description": str(payload.get("description") or "").strip(), "inputs": inputs, "calculation": calc,
+                 "updated_at": now_iso(), "updated_by": request.state.user["username"], "app_settings": settings, "currency": currency, "exchange_rate": rate,
+                 "language": settings.get("language", "fr"), "quote_pdf_version": QUOTE_PDF_VERSION}
+        quote["versions"] = [*previous.get("versions", []), {"version": version, "pdf_path": str(archived_pdf), "json_path": str(archived_json), "updated_at": quote.get("updated_at")}]
+        pdf_path = old_pdf if not old_pdf.name.endswith(f"-v{version}.pdf") else old_pdf.with_name(f"{quote_id}.pdf")
+        json_path = old_json if not old_json.name.endswith(f"-v{version}.json") else old_json.with_name(f"{quote_id}.json")
+        pdf_path.write_bytes(make_pdf(quote))
+        json_path.write_text(json.dumps(quote, ensure_ascii=False, indent=2), encoding="utf-8")
+        quotes[index] = {k: quote[k] for k in ("id", "number", "version", "date", "created_at", "created_by", "updated_by", "client", "description", "inputs", "calculation", "currency", "exchange_rate", "language", "quote_pdf_version")} | {"pdf_path": str(pdf_path), "json_path": str(json_path), "updated_at": quote["updated_at"]}
+        write_state(state)
+    return {"id": quote_id, "number": quote["number"], "version": current_version, "pdf_url": f"/api/quotes/{quote_id}.pdf", "calculation": calc}
+
+
+@app.get("/api/quotes")
+def list_quotes(request: Request, mine: bool = False) -> list[dict[str, Any]]:
+    quotes = read_state().get("quotes", [])
+    safe_quotes: list[dict[str, Any]] = []
+    for quote in quotes:
+        if not quote.get("inputs"):
+            legacy = DATA_DIR / "quotes" / f"{quote.get('id')}.json"
+            try:
+                quote.update(json.loads(legacy.read_text(encoding="utf-8")))
+            except (OSError, json.JSONDecodeError):
+                pass
+        allowed = ("id", "number", "version", "date", "created_at", "updated_at", "client", "description",
+                   "inputs", "calculation", "currency", "exchange_rate", "language", "quote_pdf_version", "created_by", "updated_by")
+        if mine and str(quote.get("created_by") or "").casefold() != request.state.user["username"].casefold():
+            continue
+        safe = {key: quote[key] for key in allowed if key in quote}
+        raw_client = quote.get("client") if isinstance(quote.get("client"), dict) else {}
+        safe["client"] = {key: str(raw_client.get(key) or "") for key in ("name", "email", "validity")}
+        safe_quotes.append(safe)
+    return safe_quotes
+
+
+@app.get("/api/quotes/available-for-invoice")
+def available_quotes_for_invoice() -> list[dict[str, Any]]:
+    state = read_state()
+    active_quote_ids = {str(invoice.get("source_quote_id")) for invoice in state.get("invoices", []) if invoice.get("status") != "cancelled"}
+    return [{"id": quote.get("id"), "number": quote.get("number"), "date": quote.get("date"),
+             "client": {key: str((quote.get("client") if isinstance(quote.get("client"), dict) else {}).get(key) or "") for key in ("name", "email", "validity")},
+             "calculation": {"sale_ttc_total": (quote.get("calculation") or {}).get("sale_ttc_total")},
+             "currency": quote.get("currency", "EUR")}
+            for quote in state.get("quotes", []) if quote.get("id") and quote.get("id") not in active_quote_ids]
+
+
+@app.delete("/api/quotes/{quote_id}")
+def delete_quote(quote_id: str, request: Request) -> dict[str, Any]:
+    if not quote_id.isalnum():
+        raise HTTPException(status_code=404, detail="Devis introuvable.")
+    paths: set[Path] = set()
+    number = quote_id
+    with LOCK:
+        state = read_state()
+        quotes = state.get("quotes", [])
+        index = next((i for i, item in enumerate(quotes) if str(item.get("id")) == quote_id), None)
+        if index is None:
+            raise HTTPException(status_code=404, detail="Devis introuvable.")
+        record = quotes[index]
+        linked = [invoice for invoice in state.get("invoices", []) if str(invoice.get("source_quote_id") or "") == quote_id]
+        if linked:
+            raise HTTPException(status_code=409, detail="Ce devis est lié à une ou plusieurs factures. Supprimez d’abord ces factures.")
+        number = str(record.get("number") or quote_id)
+        paths = quote_document_paths(record, quote_id)
+        audit_event(request.state.user["username"], "quote_deleted", number, {"quote_id": quote_id})
+        quotes.pop(index)
+        write_state(state)
+    remove_document_files(paths)
+    return {"ok": True, "number": number}
+
+
+@app.get("/api/quotes/{quote_id}.pdf")
+def get_quote_pdf(quote_id: str) -> Response:
+    if not quote_id.isalnum():
+        raise HTTPException(status_code=404, detail="Devis introuvable.")
+    quote = read_persisted_document("quote", quote_id) or {}
+    path = Path(quote["pdf_path"]) if quote.get("pdf_path") else QUOTE_DIR / f"{quote_id}.pdf"
+    if not path.is_file():
+        path = DATA_DIR / "quotes" / f"{quote_id}.pdf"
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Devis introuvable.")
+    return FileResponse(path, media_type="application/pdf", filename=f"devis-{quote_id[:8]}.pdf")
+
+
+def invoice_paths(invoice: dict[str, Any], invoice_id: str) -> tuple[Path, Path]:
+    pdf = Path(invoice["pdf_path"]) if invoice.get("pdf_path") else QUOTE_DIR / "factures" / f"{invoice_id}.pdf"
+    data = Path(invoice["json_path"]) if invoice.get("json_path") else QUOTE_DIR / "factures" / f"{invoice_id}.json"
+    return pdf, data
+
+
+def invoice_summary(invoice: dict[str, Any]) -> dict[str, Any]:
+    return {key: invoice.get(key) for key in ("id", "invoice_number", "source_quote_id", "source_quote_number", "invoice_date", "due_date", "status", "bill_to", "currency", "language", "calculation", "created_at", "created_by", "paid_at", "updated_at", "events", "invoice_pdf_version")}
+
+
+def read_invoice_file(record: dict[str, Any]) -> dict[str, Any] | None:
+    invoice_id = str(record.get("id", ""))
+    if not invoice_id.isalnum():
+        return None
+    _, json_path = invoice_paths(record, invoice_id)
+    try:
+        invoice = json.loads(json_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(invoice, dict) or invoice.get("id") not in (None, invoice_id):
+        return None
+    invoice.setdefault("id", invoice_id)
+    return invoice
+
+
+def read_quote_file(record: dict[str, Any]) -> dict[str, Any] | None:
+    quote_id = str(record.get("id", ""))
+    if not quote_id.isalnum():
+        return None
+    _, json_path = quote_file_paths(record, quote_id)
+    try:
+        quote = json.loads(json_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(quote, dict) or quote.get("id") not in (None, quote_id):
+        return None
+    quote.setdefault("id", quote_id)
+    return quote
+
+
+def invoice_document_version(invoice: dict[str, Any]) -> int:
+    try:
+        return int(invoice.get("invoice_pdf_version", 1))
+    except (TypeError, ValueError):
+        return 1
+
+
+def quote_document_version(quote: dict[str, Any]) -> int:
+    try:
+        return int(quote.get("quote_pdf_version", 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def quote_needs_migration(quote: dict[str, Any]) -> bool:
+    version = quote_document_version(quote)
+    return version < QUOTE_PDF_VERSION
+
+
+def configured_logo_url(current_settings: dict[str, Any]) -> str:
+    logo_url = current_settings.get("logo_url", "/static/logo.svg")
+    if not isinstance(logo_url, str):
+        return "/static/logo.svg"
+    return logo_url if logo_url in {"/static/logo.svg", "/uploads/logo.webp"} else "/static/logo.svg"
+
+
+def migrate_quote_document(quote: dict[str, Any], current_settings: dict[str, Any]) -> dict[str, Any]:
+    version = quote_document_version(quote)
+    if version > QUOTE_PDF_VERSION:
+        return quote
+    if version < 1:
+        app_settings = quote.get("app_settings")
+        if not isinstance(app_settings, dict):
+            app_settings = {}
+        app_settings["logo_url"] = configured_logo_url(current_settings)
+        quote["app_settings"] = app_settings
+        version = 1
+        quote["quote_pdf_version"] = version
+    if version < 2:
+        version = 2
+        quote["quote_pdf_version"] = version
+    if version < 3:
+        # Version 3 added the author line to saved quote PDFs.
+        quote.setdefault("created_by", "")
+        version = 3
+        quote["quote_pdf_version"] = version
+    if version < 4:
+        # Version 4 refreshes archived PDFs with the current site logo.
+        app_settings = quote.get("app_settings")
+        if not isinstance(app_settings, dict):
+            app_settings = {}
+        app_settings["logo_url"] = configured_logo_url(current_settings)
+        quote["app_settings"] = app_settings
+        version = 4
+        quote["quote_pdf_version"] = version
+    if version != QUOTE_PDF_VERSION:
+        raise ValueError(f"Aucune migration de devis n’est définie depuis la version {version}.")
+    return quote
+
+
+def invoice_needs_migration(invoice: dict[str, Any]) -> bool:
+    version = invoice_document_version(invoice)
+    if version > INVOICE_PDF_VERSION:
+        return False
+    payment = invoice_payment_details(invoice)
+    return version < INVOICE_PDF_VERSION or not valid_iban(payment.get("iban")) or payment.get("reference") != invoice.get("invoice_number") or payment.get("reference_type") != "unstructured"
+
+
+def migrate_invoice_document(invoice: dict[str, Any], current_settings: dict[str, Any]) -> dict[str, Any]:
+    """Apply sequential, idempotent invoice PDF migrations for archived invoices."""
+    version = invoice_document_version(invoice)
+    while version < INVOICE_PDF_VERSION:
+        if version < 2:
+            version = 2
+            invoice["invoice_pdf_version"] = version
+        elif version < 3:
+            app_settings = invoice.get("app_settings")
+            if not isinstance(app_settings, dict):
+                app_settings = {}
+            app_settings["logo_url"] = configured_logo_url(current_settings)
+            invoice["app_settings"] = app_settings
+            version = 3
+            invoice["invoice_pdf_version"] = version
+        elif version < 4:
+            version = 4
+            invoice["invoice_pdf_version"] = version
+        elif version < 5:
+            # Version 5 added configurable contact details to invoice PDFs.
+            app_settings = invoice.get("app_settings")
+            if not isinstance(app_settings, dict):
+                app_settings = {}
+            for key in ("contact_email", "contact_phone", "contact_website"):
+                app_settings[key] = current_settings.get(key, "")
+            invoice["app_settings"] = app_settings
+            version = 5
+            invoice["invoice_pdf_version"] = version
+        elif version < 6:
+            # Version 6 refreshes archived PDFs with the current site logo.
+            app_settings = invoice.get("app_settings")
+            if not isinstance(app_settings, dict):
+                app_settings = {}
+            app_settings["logo_url"] = configured_logo_url(current_settings)
+            invoice["app_settings"] = app_settings
+            version = 6
+            invoice["invoice_pdf_version"] = version
+        else:
+            # Add the next explicit version step before raising INVOICE_PDF_VERSION.
+            raise ValueError(f"Aucune migration de facture n’est définie depuis la version {version}.")
+    payment = invoice_payment_details(invoice)
+    existing_iban = normalize_iban(payment.get("iban"))
+    current_iban = normalize_iban(current_settings.get("payment_iban"))
+    iban = existing_iban if valid_iban(existing_iban) else current_iban
+    if not valid_iban(iban):
+        raise ValueError("Un IBAN valide doit être enregistré dans les paramètres pour mettre à jour les factures.")
+    invoice["payment_details"] = {"iban": iban, "reference": str(invoice.get("invoice_number") or ""), "reference_type": "unstructured"}
+    invoice["invoice_pdf_version"] = INVOICE_PDF_VERSION
+    return invoice
+
+
+@app.get("/api/documents/maintenance")
+@app.get("/api/invoices/maintenance")
+def document_maintenance_status() -> dict[str, Any]:
+    state = read_state()
+    outdated_quotes: list[dict[str, str]] = []
+    outdated_invoices: list[dict[str, str]] = []
+    unreadable_quotes = unreadable_invoices = 0
+    newer_quote_versions = newer_invoice_versions = 0
+    needs_current_iban = False
+
+    for record in state.get("quotes", []):
+        quote = read_quote_file(record)
+        quote_id = str(record.get("id") or "")
+        if quote is None:
+            unreadable_quotes += 1
+            continue
+        if quote_document_version(quote) > QUOTE_PDF_VERSION:
+            newer_quote_versions += 1
+            continue
+        pdf_path, _ = quote_file_paths(record, quote_id)
+        if quote_needs_migration(quote) or not pdf_path.is_file():
+            outdated_quotes.append({"id": quote_id, "number": str(quote.get("number") or "Devis sans référence")})
+
+    for record in state.get("invoices", []):
+        invoice = read_invoice_file(record)
+        invoice_id = str(record.get("id") or "")
+        if invoice is None:
+            unreadable_invoices += 1
+            continue
+        if invoice_document_version(invoice) > INVOICE_PDF_VERSION:
+            newer_invoice_versions += 1
+            continue
+        pdf_path, _ = invoice_paths(record, invoice_id)
+        if invoice_needs_migration(invoice) or not pdf_path.is_file():
+            outdated_invoices.append({"id": invoice_id, "number": str(invoice.get("invoice_number") or "Facture sans numéro")})
+            payment = invoice_payment_details(invoice)
+            needs_current_iban = needs_current_iban or not valid_iban(payment.get("iban"))
+    configured_iban = normalize_iban(state.get("app_settings", {}).get("payment_iban"))
+    invoices_ready = bool(outdated_invoices) and (not needs_current_iban or valid_iban(configured_iban))
+    outdated_count = len(outdated_quotes) + len(outdated_invoices)
+    return {"quote_pdf_version": QUOTE_PDF_VERSION, "invoice_pdf_version": INVOICE_PDF_VERSION,
+            "outdated_quote_count": len(outdated_quotes), "outdated_invoice_count": len(outdated_invoices),
+            "outdated_count": outdated_count, "unreadable_quote_count": unreadable_quotes, "unreadable_invoice_count": unreadable_invoices,
+            "unreadable_count": unreadable_quotes + unreadable_invoices,
+            "newer_quote_version_count": newer_quote_versions, "newer_invoice_version_count": newer_invoice_versions,
+            "newer_version_count": newer_quote_versions + newer_invoice_versions,
+            "outdated_quotes": outdated_quotes, "outdated_invoices": outdated_invoices,
+            "needs_current_iban": needs_current_iban, "invoice_update_requires_iban": needs_current_iban and not valid_iban(configured_iban),
+            "can_update": bool(outdated_quotes) or invoices_ready,
+            "status": "outdated" if outdated_count else "current"}
+
+
+def migrate_existing_documents() -> dict[str, Any]:
+    with LOCK:
+        state = read_state()
+        current_settings = state.get("app_settings", {})
+        quote_records = state.get("quotes", [])
+        invoice_records = state.get("invoices", [])
+        pending_quotes: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
+        pending_invoices: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
+        unreadable_quote_count = 0
+        unreadable_invoice_count = 0
+
+        for index, record in enumerate(quote_records):
+            quote = read_quote_file(record)
+            if quote is None:
+                unreadable_quote_count += 1
+                continue
+            if quote is not None and quote_document_version(quote) > QUOTE_PDF_VERSION:
+                continue
+            quote_id = str(record.get("id", ""))
+            pdf_path, _ = quote_file_paths(record, quote_id) if quote_id.isalnum() else (None, None)
+            if quote is not None and (quote_needs_migration(quote) or pdf_path is None or not pdf_path.is_file()):
+                pending_quotes.append((index, record, quote))
+
+        for index, record in enumerate(invoice_records):
+            invoice = read_invoice_file(record)
+            if invoice is None:
+                unreadable_invoice_count += 1
+                continue
+            if invoice is not None and invoice_document_version(invoice) > INVOICE_PDF_VERSION:
+                continue
+            pdf_path, _ = invoice_paths(record, str(record.get("id", ""))) if str(record.get("id", "")).isalnum() else (None, None)
+            if invoice is not None and (invoice_needs_migration(invoice) or pdf_path is None or not pdf_path.is_file()):
+                pending_invoices.append((index, record, invoice))
+        needs_current_iban = any(not valid_iban(invoice_payment_details(invoice).get("iban")) for _, _, invoice in pending_invoices)
+        current_iban = normalize_iban(current_settings.get("payment_iban"))
+        blocked_invoice_count = len(pending_invoices) if needs_current_iban and not valid_iban(current_iban) else 0
+
+        updated_quotes: list[str] = []
+        updated_invoices: list[str] = []
+        failed_quotes: list[dict[str, str]] = []
+        failed_invoices: list[dict[str, str]] = []
+        for index, record, quote in pending_quotes:
+            quote_id = str(quote.get("id") or record.get("id") or "")
+            quote["id"] = quote_id
+            pdf_path, json_path = quote_file_paths(record, quote_id)
+            try:
+                previous_version = quote_document_version(quote)
+                quote = migrate_quote_document(quote, current_settings)
+                if pdf_path.is_file():
+                    archived_path = pdf_path.with_name(f"{pdf_path.stem}-before-v{QUOTE_PDF_VERSION}.pdf")
+                    if not archived_path.exists():
+                        shutil.copy2(pdf_path, archived_path)
+                    archived_pdfs = quote.get("archived_pdfs")
+                    if not isinstance(archived_pdfs, list):
+                        archived_pdfs = []
+                        quote["archived_pdfs"] = archived_pdfs
+                    if archived_path.name not in archived_pdfs:
+                        archived_pdfs.append(archived_path.name)
+                migrations = quote.get("pdf_migrations")
+                if not isinstance(migrations, list):
+                    migrations = []
+                    quote["pdf_migrations"] = migrations
+                migrations.append({"at": now_iso(), "from_version": previous_version, "to_version": QUOTE_PDF_VERSION,
+                                   "details": "Logo actuel du site appliqué au PDF; ancien PDF conservé."})
+                pdf_path.parent.mkdir(parents=True, exist_ok=True)
+                pdf_path.write_bytes(make_pdf(quote))
+                json_path.write_text(json.dumps(quote, ensure_ascii=False, indent=2), encoding="utf-8")
+                quote_records[index] = {**record, "quote_pdf_version": QUOTE_PDF_VERSION, "pdf_path": str(pdf_path), "json_path": str(json_path)}
+                updated_quotes.append(str(quote.get("number") or quote_id))
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                LOGGER.exception("Migration du devis %s (%s) impossible", quote_id, quote.get("number"))
+                failed_quotes.append({"number": str(quote.get("number") or quote_id), "error": str(exc)})
+
+        for index, record, invoice in ([] if blocked_invoice_count else pending_invoices):
+            invoice_id = str(invoice.get("id") or record.get("id") or "")
+            invoice["id"] = invoice_id
+            pdf_path, json_path = invoice_paths(record, invoice_id)
+            try:
+                previous_version = invoice_document_version(invoice)
+                invoice = migrate_invoice_document(invoice, current_settings)
+                if pdf_path.is_file():
+                    archived_path = pdf_path.with_name(f"{pdf_path.stem}-before-v{INVOICE_PDF_VERSION}.pdf")
+                    if not archived_path.exists():
+                        shutil.copy2(pdf_path, archived_path)
+                    archived_pdfs = invoice.get("archived_pdfs")
+                    if not isinstance(archived_pdfs, list):
+                        archived_pdfs = []
+                        invoice["archived_pdfs"] = archived_pdfs
+                    if archived_path.name not in archived_pdfs:
+                        archived_pdfs.append(archived_path.name)
+                now = now_iso()
+                invoice["updated_at"] = now
+                events = invoice.get("events")
+                if not isinstance(events, list):
+                    events = []
+                    invoice["events"] = events
+                events.append({"at": now, "type": "document_migrated",
+                               "details": f"PDF de facture mis à jour de la version {previous_version} à {INVOICE_PDF_VERSION}; logo actuel du site appliqué, ancien PDF conservé."})
+                pdf_path.parent.mkdir(parents=True, exist_ok=True)
+                pdf_path.write_bytes(make_pdf(invoice, "invoice"))
+                json_path.write_text(json.dumps(invoice, ensure_ascii=False, indent=2), encoding="utf-8")
+                invoice_records[index] = invoice_summary(invoice) | {"pdf_path": str(pdf_path), "json_path": str(json_path)}
+                updated_invoices.append(str(invoice.get("invoice_number") or invoice_id))
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                LOGGER.exception("Migration de la facture %s (%s) impossible", invoice_id, invoice.get("invoice_number"))
+                failed_invoices.append({"invoice_number": str(invoice.get("invoice_number") or invoice_id), "error": str(exc)})
+        if updated_quotes or updated_invoices:
+            write_state(state)
+        return {"updated_quote_count": len(updated_quotes), "updated_quotes": updated_quotes,
+                "updated_invoice_count": len(updated_invoices), "updated_invoices": updated_invoices,
+                "failed_quotes": failed_quotes, "failed_invoices": failed_invoices, "blocked_invoice_count": blocked_invoice_count,
+                "unreadable_count": unreadable_quote_count + unreadable_invoice_count,
+                "quote_pdf_version": QUOTE_PDF_VERSION, "invoice_pdf_version": INVOICE_PDF_VERSION}
+
+
+@app.post("/api/documents/maintenance", status_code=202)
+@app.post("/api/invoices/maintenance", status_code=202)
+def enqueue_document_maintenance() -> dict[str, Any]:
+    try:
+        job, already_active = enqueue_background_task("app.tasks.migrate_documents_task", "document-migration", 7200)
+    except Exception as exc:
+        LOGGER.exception("Mise en file de la migration documentaire impossible")
+        raise HTTPException(status_code=503, detail="La file Redis est indisponible; migration non lancée.") from exc
+    return {"job_id": job.id, "status": "started" if already_active else "queued", "already_active": already_active}
+
+
+@app.post("/api/quotes/{quote_id}/invoice")
+def create_invoice_from_quote(quote_id: str, payload: dict[str, Any], request: Request) -> dict[str, Any]:
+    if not quote_id.isalnum():
+        raise HTTPException(status_code=404, detail="Devis introuvable.")
+    bill_to = payload.get("bill_to")
+    if not isinstance(bill_to, dict):
+        raise HTTPException(status_code=422, detail="Les coordonnées de facturation sont requises.")
+    customer = {key: str(bill_to.get(key) or "").strip() for key in ("name", "email", "address", "vat_number")}
+    if not customer["name"] or not customer["address"]:
+        raise HTTPException(status_code=422, detail="Le nom légal et l’adresse de facturation du client sont obligatoires.")
+    if len(customer["name"]) > 200 or len(customer["email"]) > 254 or len(customer["address"]) > 600 or len(customer["vat_number"]) > 40:
+        raise HTTPException(status_code=422, detail="Un champ de facturation dépasse la longueur maximale autorisée.")
+    if customer["email"] and not valid_email(customer["email"]):
+        raise HTTPException(status_code=422, detail="L’adresse e-mail de facturation est invalide.")
+    due_date_raw = str(payload.get("due_date") or "").strip()
+    due_date = None
+    try:
+        due_date = date.fromisoformat(due_date_raw) if due_date_raw else None
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="La date d’échéance est invalide.") from exc
+    with LOCK:
+        state = read_state()
+        state_date = datetime.now(app_timezone(state.get("app_settings", {})))
+        invoice_date = state_date.date()
+        if due_date and (due_date < invoice_date or due_date > invoice_date + timedelta(days=3650)):
+            raise HTTPException(status_code=422, detail="La date d’échéance doit se situer dans les dix prochaines années.")
+        existing = next((item for item in state.get("invoices", []) if item.get("source_quote_id") == quote_id and item.get("status") != "cancelled"), None)
+        if existing:
+            return invoice_summary(existing) | {"pdf_url": f"/api/invoices/{existing['id']}.pdf", "already_exists": True}
+        quote_record = next((item for item in state.get("quotes", []) if item.get("id") == quote_id), None)
+        if quote_record is None:
+            raise HTTPException(status_code=404, detail="Devis introuvable.")
+        _, quote_json = quote_file_paths(quote_record, quote_id)
+        try:
+            quote = json.loads(quote_json.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=404, detail="Le fichier du devis est introuvable ou illisible.") from exc
+        if not quote.get("inputs") or not quote.get("calculation"):
+            raise HTTPException(status_code=422, detail="Ce devis ne contient pas les données nécessaires pour créer une facture.")
+        app_settings = {**seed_state()["app_settings"], **quote.get("app_settings", {})}
+        current_settings = state.get("app_settings", {})
+        if not str(current_settings.get("legal_name", "")).strip() or not str(current_settings.get("legal_address", "")).strip():
+            raise HTTPException(status_code=422, detail="Renseignez le nom légal et l’adresse de l’émetteur dans Paramètres avant d’émettre une facture.")
+        payment_iban = normalize_iban(current_settings.get("payment_iban", ""))
+        if not valid_iban(payment_iban):
+            raise HTTPException(status_code=422, detail="Renseignez un IBAN complet et valide dans Paramètres avant d’émettre une facture.")
+        if due_date is None:
+            try:
+                payment_days = max(0, min(365, int(current_settings.get("payment_terms_days", 30))))
+            except (TypeError, ValueError):
+                payment_days = 30
+            due_date = invoice_date + timedelta(days=payment_days)
+        if due_date > invoice_date + timedelta(days=3650):
+            raise HTTPException(status_code=422, detail="La date d’échéance doit se situer dans les dix prochaines années.")
+        for key in ("legal_name", "legal_address", "legal_vat_number", "invoice_title", "payment_iban", "logo_url", "contact_email", "contact_phone", "contact_website", "site_title", "page_title", "guest_link_days"):
+            app_settings[key] = current_settings.get(key, app_settings.get(key, ""))
+        try:
+            seq = max(1, int(state.get("next_invoice_sequence", 1)))
+        except (TypeError, ValueError):
+            seq = 1
+        for previous_invoice in state.get("invoices", []):
+            match = re.search(r"-(\d{6,})$", str(previous_invoice.get("invoice_number", "")))
+            if match:
+                seq = max(seq, int(match.group(1)) + 1)
+        invoice_prefix = str(current_settings.get("invoice_prefix", "RADIS-F"))
+        invoice_number = f"{invoice_prefix}-{invoice_date.year}-{seq:06d}"
+        invoice_id = uuid4().hex
+        invoice = {"id": invoice_id, "document_type": "invoice", "invoice_number": invoice_number,
+                   "source_quote_id": quote_id, "source_quote_number": quote["number"],
+                   "invoice_date": invoice_date.isoformat(), "due_date": due_date.isoformat(), "status": "unpaid",
+                   "bill_to": customer, "quote_snapshot": quote, "app_settings": app_settings,
+                   "currency": quote.get("currency", "EUR"), "exchange_rate": quote.get("exchange_rate", 1),
+                   "language": quote.get("language", app_settings.get("language", "fr")), "created_by": request.state.user["username"],
+                   "calculation": quote["calculation"], "created_at": now_iso(), "events": [],
+                   "invoice_pdf_version": INVOICE_PDF_VERSION,
+                   "payment_details": {"iban": payment_iban, "reference": invoice_number, "reference_type": "unstructured"}}
+        invoice["events"].append({"at": invoice["created_at"], "type": "issued", "details": f"Émise depuis le devis {quote['number']}"})
+        folder = QUOTE_DIR / "factures" / f"{invoice_date:%Y}" / f"{invoice_date:%m}" / f"{invoice_date:%d}"
+        folder.mkdir(parents=True, exist_ok=True)
+        pdf_path, json_path = folder / f"{invoice_id}.pdf", folder / f"{invoice_id}.json"
+        invoice["pdf_path"], invoice["json_path"] = str(pdf_path), str(json_path)
+        pdf_path.write_bytes(make_pdf(invoice, "invoice"))
+        json_path.write_text(json.dumps(invoice, ensure_ascii=False, indent=2), encoding="utf-8")
+        state.setdefault("invoices", []).insert(0, invoice_summary(invoice) | {"pdf_path": str(pdf_path), "json_path": str(json_path)})
+        state["next_invoice_sequence"] = seq + 1
+        write_state(state)
+    return invoice_summary(invoice) | {"pdf_url": f"/api/invoices/{invoice_id}.pdf", "already_exists": False}
+
+
+@app.get("/api/invoices")
+def list_invoices(request: Request, mine: bool = False) -> list[dict[str, Any]]:
+    invoices = read_state().get("invoices", [])
+    if mine:
+        username = request.state.user["username"].casefold()
+        invoices = [invoice for invoice in invoices if str(invoice.get("created_by") or "").casefold() == username]
+    return [invoice_summary(invoice) for invoice in invoices]
+
+
+@app.delete("/api/invoices/{invoice_id}")
+def delete_invoice(invoice_id: str, request: Request) -> dict[str, Any]:
+    if not invoice_id.isalnum():
+        raise HTTPException(status_code=404, detail="Facture introuvable.")
+    paths: set[Path] = set()
+    number = invoice_id
+    with LOCK:
+        state = read_state()
+        invoices = state.get("invoices", [])
+        index = next((i for i, item in enumerate(invoices) if str(item.get("id")) == invoice_id), None)
+        if index is None:
+            raise HTTPException(status_code=404, detail="Facture introuvable.")
+        record = invoices[index]
+        invoice = read_invoice_file(record) or record
+        if invoice.get("status") == "paid" and "admin" not in request.state.user.get("roles", []):
+            raise HTTPException(status_code=403, detail="Seul un administrateur peut supprimer une facture payée.")
+        number = str(invoice.get("invoice_number") or invoice_id)
+        paths = set(invoice_paths(record, invoice_id))
+        audit_event(request.state.user["username"], "invoice_deleted", number,
+                    {"invoice_id": invoice_id, "status": invoice.get("status", "unpaid")})
+        invoices.pop(index)
+        write_state(state)
+    remove_document_files(paths)
+    return {"ok": True, "invoice_number": number}
+
+
+@app.get("/api/invoices/{invoice_id}.pdf")
+def get_invoice_pdf(invoice_id: str) -> Response:
+    if not invoice_id.isalnum():
+        raise HTTPException(status_code=404, detail="Facture introuvable.")
+    invoice = read_persisted_document("invoice", invoice_id)
+    if invoice is None:
+        raise HTTPException(status_code=404, detail="Facture introuvable.")
+    pdf_path, _ = invoice_paths(invoice, invoice_id)
+    if not pdf_path.is_file():
+        raise HTTPException(status_code=404, detail="Le PDF de la facture est introuvable.")
+    file_number = re.sub(r"[^A-Za-z0-9_-]", "_", str(invoice.get("invoice_number", invoice_id)))[:80]
+    return FileResponse(pdf_path, media_type="application/pdf", filename=f"facture-{file_number}.pdf")
+
+
+@app.put("/api/invoices/{invoice_id}")
+def update_invoice(invoice_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    if not invoice_id.isalnum():
+        raise HTTPException(status_code=404, detail="Facture introuvable.")
+    with LOCK:
+        state = read_state()
+        invoices = state.get("invoices", [])
+        index = next((i for i, item in enumerate(invoices) if item.get("id") == invoice_id), None)
+        if index is None:
+            raise HTTPException(status_code=404, detail="Facture introuvable.")
+        record = invoices[index]
+        _, json_path = invoice_paths(record, invoice_id)
+        try:
+            invoice = json.loads(json_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=404, detail="Le fichier de la facture est introuvable ou illisible.") from exc
+        new_status = str(payload.get("status", invoice.get("status", "unpaid")))
+        if new_status not in {"unpaid", "paid", "cancelled"}:
+            raise HTTPException(status_code=422, detail="État de facture non pris en charge.")
+        if invoice.get("status") in {"paid", "cancelled"} and new_status != invoice["status"]:
+            raise HTTPException(status_code=409, detail="Une facture payée ou annulée ne peut plus changer d’état.")
+        if invoice.get("status") in {"paid", "cancelled"} and payload.get("due_date") and payload.get("due_date") != invoice.get("due_date"):
+            raise HTTPException(status_code=409, detail="Une facture payée ou annulée ne peut plus être modifiée.")
+        due_date_raw = str(payload.get("due_date", invoice.get("due_date", "")))
+        try:
+            due_date = date.fromisoformat(due_date_raw)
+            issued = date.fromisoformat(invoice["invoice_date"])
+        except (ValueError, KeyError) as exc:
+            raise HTTPException(status_code=422, detail="Date de facture invalide.") from exc
+        if due_date < issued or due_date > issued + timedelta(days=3650):
+            raise HTTPException(status_code=422, detail="La date d’échéance doit se situer après la date de facture.")
+        events = invoice.setdefault("events", [])
+        now = now_iso()
+        if due_date_raw != invoice.get("due_date"):
+            events.append({"at": now, "type": "due_date_changed", "details": f"Nouvelle échéance : {due_date_raw}"})
+        if new_status != invoice.get("status"):
+            event_type = "paid" if new_status == "paid" else "cancelled"
+            events.append({"at": now, "type": event_type, "details": "État mis à jour depuis l’interface"})
+        invoice["due_date"] = due_date_raw
+        invoice["status"] = new_status
+        invoice["paid_at"] = now if new_status == "paid" else invoice.get("paid_at")
+        invoice["updated_at"] = now
+        pdf_path, _ = invoice_paths(invoice, invoice_id)
+        pdf_path.write_bytes(make_pdf(invoice, "invoice"))
+        json_path.write_text(json.dumps(invoice, ensure_ascii=False, indent=2), encoding="utf-8")
+        invoices[index] = invoice_summary(invoice) | {"pdf_path": str(pdf_path), "json_path": str(json_path)}
+        write_state(state)
+    return invoice_summary(invoice) | {"pdf_url": f"/api/invoices/{invoice_id}.pdf"}
+
+
+def create_guest_link(document_type: str, document_id: str, reference: str) -> tuple[str, str, str, datetime, int]:
+    settings = read_state(include_documents=False).get("app_settings", {})
+    base_url = str(settings.get("public_base_url") or "").rstrip("/")
+    if not base_url:
+        raise HTTPException(status_code=409, detail="Configurez le domaine public HTTPS dans Paramètres > Identité du site avant d’envoyer des documents.")
+    days = max(1, min(365, int(settings.get("guest_link_days", 90))))
+    token = secrets.token_urlsafe(32)
+    token_digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    alphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+    with LOCK:
+        connection = current_connection()
+        connection.execute("UPDATE radis_guest_links SET revoked_at=now() WHERE document_type=%s AND document_id=%s AND revoked_at IS NULL", (document_type, document_id))
+        access_code = ""
+        expires_at = None
+        for _ in range(5):
+            access_code = "".join(secrets.choice(alphabet) for _ in range(12))
+            code_digest = hashlib.sha256(access_code.encode("ascii")).hexdigest()
+            inserted = connection.execute(
+                """INSERT INTO radis_guest_links(token_hash,access_code_hash,document_type,document_id,document_reference,expires_at)
+                   VALUES (%s,%s,%s,%s,%s,now()+(%s * interval '1 day'))
+                   ON CONFLICT (access_code_hash) WHERE access_code_hash IS NOT NULL DO NOTHING
+                   RETURNING expires_at""",
+                (token_digest, code_digest, document_type, document_id, reference[:80], days),
+            ).fetchone()
+            if inserted:
+                expires_at = inserted[0]
+                break
+        if expires_at is None:
+            raise HTTPException(status_code=503, detail="Impossible de générer un code invité unique. Réessayez.")
+    return token, f"{base_url}/guest#token={quote_plus(token)}", access_code, expires_at, days
+
+
+def guest_expiry_label(expires_at: datetime, settings: dict[str, Any], english: bool = False) -> str:
+    local_expiry = expires_at.astimezone(app_timezone(settings))
+    return local_expiry.strftime("%Y-%m-%d" if english else "%d/%m/%Y")
+
+
+def document_pdf_for_email(document: dict[str, Any], document_type: str, path: Path, retention_days: int) -> bytes:
+    pdf_document = dict(document)
+    app_settings = dict(pdf_document.get("app_settings") or {})
+    app_settings["guest_link_days"] = retention_days
+    pdf_document["app_settings"] = app_settings
+    try:
+        return make_pdf(pdf_document, document_type)
+    except Exception:
+        LOGGER.exception("Could not render %s PDF for email; using the saved PDF", document_type)
+        try:
+            return path.read_bytes()
+        except OSError as exc:
+            raise HTTPException(status_code=404, detail="Le PDF du document est introuvable.") from exc
+
+
+def revoke_guest_link(token: str) -> None:
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    with LOCK:
+        current_connection().execute("UPDATE radis_guest_links SET revoked_at=now() WHERE token_hash=%s AND revoked_at IS NULL", (digest,))
+
+
+@app.post("/api/invoices/{invoice_id}/email")
+def email_invoice(invoice_id: str, payload: dict[str, Any]) -> dict[str, str]:
+    if not invoice_id.isalnum():
+        raise HTTPException(status_code=404, detail="Facture introuvable.")
+    invoice = read_persisted_document("invoice", invoice_id)
+    if invoice is None:
+        raise HTTPException(status_code=404, detail="Facture introuvable.")
+    if invoice.get("status") == "cancelled":
+        raise HTTPException(status_code=409, detail="Une facture annulée ne peut pas être envoyée.")
+    path, json_path = invoice_paths(invoice, invoice_id)
+    try:
+        complete = json.loads(json_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=404, detail="Le fichier de la facture est introuvable ou illisible.") from exc
+    recipient = str(payload.get("recipient") or complete.get("bill_to", {}).get("email", "")).strip()
+    if not valid_email(recipient) or not path.is_file():
+        raise HTTPException(status_code=422, detail="Vérifiez l’adresse e-mail et le PDF de la facture.")
+    config = read_smtp_settings()
+    if not config.get("sender_email") or not valid_email(config["sender_email"]):
+        raise HTTPException(status_code=422, detail="Configurez une adresse d’expéditeur SMTP valide dans les paramètres.")
+    number = re.sub(r"[^A-Za-z0-9_-]", "_", str(complete.get("invoice_number", invoice_id)))[:80]
+    english = complete.get("language") == "en"
+    seller = re.sub(r"[\r\n]", " ", str(complete.get("app_settings", {}).get("legal_name") or "RADIS Laboratory"))[:120]
+    token, guest_url, access_code, expires_at, retention_days = create_guest_link("invoice", invoice_id, str(complete.get("invoice_number") or invoice_id))
+    pdf_content = document_pdf_for_email(complete, "invoice", path, retention_days)
+    expiry_date = guest_expiry_label(expires_at, read_state(include_documents=False).get("app_settings", {}), english)
+    message = EmailMessage()
+    message["Subject"] = f"{'Invoice' if english else 'Facture'} {number} — {seller}"
+    message["From"] = formataddr((config.get("sender_name", "RADIS Laboratory"), config["sender_email"]), charset="utf-8")
+    message["To"] = recipient
+    guest_text = (f"View your invoice: {guest_url}\nInvoice reference: {complete.get('invoice_number')}\nIdentification code: {access_code}\nOnline access: {retention_days} days, until {expiry_date}.\n" if english else f"Consultez votre facture : {guest_url}\nRéférence de facture : {complete.get('invoice_number')}\nCode d’identification : {access_code}\nAccès en ligne : {retention_days} jours, jusqu’au {expiry_date}.\n")
+    message.set_content((f"Hello,\n\nPlease find attached invoice {number}.\n{guest_text}\nRegards,\n{seller}" if english else f"Bonjour,\n\nVeuillez trouver ci-joint la facture {number}.\n{guest_text}\nCordialement,\n{seller}"))
+    message.add_attachment(pdf_content, maintype="application", subtype="pdf", filename=f"facture-{number}.pdf")
+    try:
+        smtp_send(message, config)
+    except (OSError, smtplib.SMTPException, ValueError) as exc:
+        revoke_guest_link(token)
+        raise HTTPException(status_code=502, detail=f"Échec de l’envoi de la facture : {exc}") from exc
+    try:
+        path.write_bytes(pdf_content)
+    except OSError:
+        LOGGER.exception("Could not refresh invoice PDF after email %s", invoice_id)
+    with LOCK:
+        current_state = read_state()
+        current = next((item for item in current_state.get("invoices", []) if item.get("id") == invoice_id), None)
+        if current:
+            event = {"at": now_iso(), "type": "emailed", "details": f"Envoyée à {recipient} avec lien invité"}
+            current.setdefault("events", []).append(event)
+            try:
+                complete = json.loads(json_path.read_text(encoding="utf-8"))
+                complete.setdefault("events", []).append(event)
+                complete["updated_at"] = event["at"]
+                json_path.write_text(json.dumps(complete, ensure_ascii=False, indent=2), encoding="utf-8")
+            except (OSError, json.JSONDecodeError):
+                LOGGER.exception("Could not persist invoice email event %s", invoice_id)
+            write_state(current_state)
+    return {"status": "sent", "message": f"{'Invoice' if english else 'Facture'} {number} {'sent to' if english else 'envoyée à'} {recipient}."}
+
+
+@app.post("/api/quotes/{quote_id}/email")
+def email_quote(quote_id: str, payload: dict[str, Any]) -> dict[str, str]:
+    if not quote_id.isalnum():
+        raise HTTPException(status_code=404, detail="Devis introuvable.")
+    quote = read_persisted_document("quote", quote_id)
+    if quote is None:
+        raise HTTPException(status_code=404, detail="Devis introuvable.")
+    legacy = DATA_DIR / "quotes" / f"{quote_id}.json"
+    if not quote.get("inputs") and legacy.is_file():
+        try:
+            quote.update(json.loads(legacy.read_text(encoding="utf-8")))
+        except (OSError, json.JSONDecodeError):
+            pass
+    recipient = str(payload.get("recipient") or quote.get("client", {}).get("email", "")).strip()
+    if not valid_email(recipient):
+        raise HTTPException(status_code=422, detail="Ajoutez une adresse e-mail valide au devis.")
+    path = Path(quote["pdf_path"]) if quote.get("pdf_path") else QUOTE_DIR / f"{quote_id}.pdf"
+    if not path.is_file():
+        path = DATA_DIR / "quotes" / f"{quote_id}.pdf"
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Le PDF de ce devis est introuvable.")
+    config = read_smtp_settings()
+    if not config.get("sender_email") or not valid_email(config["sender_email"]):
+        raise HTTPException(status_code=422, detail="Configurez une adresse d’expéditeur SMTP valide dans les paramètres.")
+    safe_number = re.sub(r"[^A-Za-z0-9_-]", "_", str(quote.get("number", quote_id)))[:80] or quote_id
+    english = quote.get("language") == "en"
+    site_name = re.sub(r"[\r\n]", " ", str(quote.get("app_settings", {}).get("site_title", "RADIS Laboratory")))[:120]
+    token, guest_url, access_code, expires_at, retention_days = create_guest_link("quote", quote_id, str(quote.get("number") or quote_id))
+    pdf_content = document_pdf_for_email(quote, "quote", path, retention_days)
+    expiry_date = guest_expiry_label(expires_at, read_state(include_documents=False).get("app_settings", {}), english)
+    message = EmailMessage()
+    message["Subject"] = f"{'Quote' if english else 'Devis'} {safe_number} v{quote.get('version', 1)} — {site_name}"
+    message["From"] = formataddr((config.get("sender_name", "RADIS Laboratory"), config["sender_email"]), charset="utf-8")
+    message["To"] = recipient
+    if english:
+        message.set_content(f"Hello,\n\nPlease find attached quote {safe_number}, version {quote.get('version', 1)}, prepared by {site_name}.\nView your quote: {guest_url}\nQuote reference: {quote.get('number')}\nIdentification code: {access_code}\nOnline access: {retention_days} days, until {expiry_date}.\n\nRegards,\n{config.get('sender_name', 'RADIS Laboratory')}")
+    else:
+        message.set_content(f"Bonjour,\n\nVeuillez trouver ci-joint le devis {safe_number} version {quote.get('version', 1)} établi par {site_name}.\nConsultez votre devis : {guest_url}\nRéférence du devis : {quote.get('number')}\nCode d’identification : {access_code}\nAccès en ligne : {retention_days} jours, jusqu’au {expiry_date}.\n\nCordialement,\n{config.get('sender_name', 'RADIS Laboratory')}")
+    message.add_attachment(pdf_content, maintype="application", subtype="pdf", filename=f"devis-{safe_number}-v{quote.get('version', 1)}.pdf")
+    try:
+        smtp_send(message, config)
+    except (OSError, smtplib.SMTPException, ValueError) as exc:
+        revoke_guest_link(token)
+        raise HTTPException(status_code=502, detail=f"Échec de l’envoi du devis : {exc}") from exc
+    try:
+        path.write_bytes(pdf_content)
+    except OSError:
+        LOGGER.exception("Could not refresh quote PDF after email %s", quote_id)
+    return {"status": "sent", "message": f"{'Quote' if english else 'Devis'} {safe_number} {'sent to' if english else 'envoyé à'} {recipient}."}
+
+
+def stock_text(value: Any, label: str, limit: int, required: bool = False) -> str:
+    text = str(value or "").strip()
+    if (required and not text) or len(text) > limit or any(ord(char) < 32 and char not in "\t" for char in text):
+        raise HTTPException(status_code=422, detail=f"Le champ {label} est invalide.")
+    return text
+
+
+def stock_number(value: Any, label: str, minimum: float = 0, maximum: float = 1_000_000_000) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=f"Le champ {label} doit être numérique.") from exc
+    if not math.isfinite(number) or not minimum <= number <= maximum:
+        raise HTTPException(status_code=422, detail=f"Le champ {label} est hors limites.")
+    return number
+
+
+def stock_lot_exists(connection: Any, lot_code: str, except_id: str = "") -> bool:
+    query = "SELECT 1 FROM radis_stock_filaments WHERE lower(btrim(lot_code))=lower(btrim(%s))"
+    params: tuple[Any, ...] = (lot_code,)
+    if except_id:
+        query += " AND id<>%s"
+        params += (except_id,)
+    return connection.execute(query, params).fetchone() is not None
+
+
+def generate_stock_lot(connection: Any) -> str:
+    for _ in range(20):
+        candidate = f"BOB-{uuid4().hex[:12].upper()}"
+        if not stock_lot_exists(connection, candidate):
+            return candidate
+    raise HTTPException(status_code=503, detail="Impossible de générer un identifiant de bobine unique.")
+
+
+def filament_stock_row(row: tuple[Any, ...]) -> dict[str, Any]:
+    return {"id": row[0], "brand": row[1], "material": row[2], "color": row[3], "product_key": row[4], "sku": row[5],
+            "initial_weight_g": float(row[6]), "remaining_weight_g": float(row[7]), "purchase_cost_eur": float(row[8]),
+            "location": row[9], "lot_code": row[10], "notes": row[11], "received_at": row[12].isoformat(), "created_by": row[13]}
+
+
+def material_stock_row(row: tuple[Any, ...]) -> dict[str, Any]:
+    return {"id": row[0], "name": row[1], "category": row[2], "quantity": float(row[3]), "unit": row[4],
+            "minimum_quantity": float(row[5]), "unit_cost_eur": float(row[6]), "location": row[7], "sku": row[8],
+            "notes": row[9], "created_by": row[10], "updated_at": row[11].isoformat()}
+
+
+def ensure_stock_category(connection: Any, name: str | None) -> str | None:
+    if not name:
+        return None
+    existing = connection.execute("SELECT name FROM radis_stock_categories WHERE lower(name)=lower(%s)", (name,)).fetchone()
+    if existing:
+        return existing[0]
+    connection.execute("INSERT INTO radis_stock_categories(id,name) VALUES (%s,%s) ON CONFLICT DO NOTHING", (uuid4().hex, name))
+    existing = connection.execute("SELECT name FROM radis_stock_categories WHERE lower(name)=lower(%s)", (name,)).fetchone()
+    return existing[0] if existing else name
+
+
+@app.get("/api/stock")
+def get_stock(history_limit: int = 1000) -> dict[str, Any]:
+    history_limit = min(max(history_limit, 1), 5000)
+    with connect_database() as connection:
+        filaments = connection.execute(
+            """SELECT id,brand,material,color,product_key,sku,initial_weight_g,remaining_weight_g,purchase_cost_eur,location,lot_code,notes,received_at,created_by
+               FROM radis_stock_filaments WHERE archived_at IS NULL ORDER BY lower(material),lower(color),received_at DESC"""
+        ).fetchall()
+        materials = connection.execute(
+            """SELECT id,name,category,quantity,unit,minimum_quantity,unit_cost_eur,location,sku,notes,created_by,updated_at
+               FROM radis_stock_materials WHERE archived_at IS NULL ORDER BY lower(category),lower(name)"""
+        ).fetchall()
+        movements = connection.execute(
+            """SELECT id,item_type,item_id,movement_type,quantity,unit,total_cost_eur,reference,details,actor,occurred_at,item_label
+               FROM radis_stock_movements ORDER BY occurred_at DESC,id DESC LIMIT %s""", (history_limit,)
+        ).fetchall()
+        categories = connection.execute("SELECT id,name FROM radis_stock_categories ORDER BY lower(name)").fetchall()
+    state = read_state(include_documents=False)
+    return {"filaments": [filament_stock_row(row) for row in filaments],
+            "materials": [material_stock_row(row) for row in materials],
+            "categories": [{"id": row[0], "name": row[1]} for row in categories],
+            "movements": [{"id": row[0], "item_type": row[1], "item_id": row[2], "type": row[3], "quantity": float(row[4]),
+                           "unit": row[5], "total_cost_eur": float(row[6]), "reference": row[7], "details": row[8],
+                           "actor": row[9], "occurred_at": row[10].isoformat(), "item_label": row[11]} for row in movements],
+            "catalog": state.get("catalog", []), "currency": state.get("app_settings", {}).get("currency", "EUR"),
+            "language": state.get("app_settings", {}).get("language", "fr")}
+
+
+@app.post("/api/stock/categories", status_code=201)
+def create_stock_category(payload: dict[str, Any], request: Request) -> dict[str, Any]:
+    name = stock_text(payload.get("name"), "catégorie", 100, True)
+    with LOCK:
+        connection = current_connection()
+        existing = connection.execute("SELECT id,name FROM radis_stock_categories WHERE lower(name)=lower(%s)", (name,)).fetchone()
+        if existing:
+            raise HTTPException(status_code=409, detail="Cette catégorie existe déjà.")
+        category_id = uuid4().hex
+        connection.execute("INSERT INTO radis_stock_categories(id,name) VALUES (%s,%s)", (category_id, name))
+        audit_event(request.state.user["username"], "stock_category_created", category_id, {"name": name})
+    return {"id": category_id, "name": name}
+
+
+@app.put("/api/stock/categories/{category_id}")
+def update_stock_category(category_id: str, payload: dict[str, Any], request: Request) -> dict[str, bool]:
+    if not re.fullmatch(r"[a-f0-9]{32}", category_id):
+        raise HTTPException(status_code=404, detail="Catégorie introuvable.")
+    name = stock_text(payload.get("name"), "catégorie", 100, True)
+    with LOCK:
+        connection = current_connection()
+        old = connection.execute("SELECT name FROM radis_stock_categories WHERE id=%s FOR UPDATE", (category_id,)).fetchone()
+        if not old:
+            raise HTTPException(status_code=404, detail="Catégorie introuvable.")
+        duplicate = connection.execute("SELECT 1 FROM radis_stock_categories WHERE lower(name)=lower(%s) AND id<>%s", (name, category_id)).fetchone()
+        if duplicate:
+            raise HTTPException(status_code=409, detail="Cette catégorie existe déjà.")
+        connection.execute("UPDATE radis_stock_categories SET name=%s,updated_at=now() WHERE id=%s", (name, category_id))
+        connection.execute("UPDATE radis_stock_materials SET category=%s,updated_at=now() WHERE lower(category)=lower(%s)", (name, old[0]))
+        audit_event(request.state.user["username"], "stock_category_updated", category_id, {"name": name})
+    return {"ok": True}
+
+
+@app.delete("/api/stock/categories/{category_id}")
+def delete_stock_category(category_id: str, request: Request) -> dict[str, bool]:
+    if not re.fullmatch(r"[a-f0-9]{32}", category_id):
+        raise HTTPException(status_code=404, detail="Catégorie introuvable.")
+    with LOCK:
+        connection = current_connection()
+        category = connection.execute("SELECT name FROM radis_stock_categories WHERE id=%s FOR UPDATE", (category_id,)).fetchone()
+        if not category:
+            raise HTTPException(status_code=404, detail="Catégorie introuvable.")
+        connection.execute("UPDATE radis_stock_materials SET category=NULL,updated_at=now() WHERE lower(category)=lower(%s)", (category[0],))
+        connection.execute("DELETE FROM radis_stock_categories WHERE id=%s", (category_id,))
+        audit_event(request.state.user["username"], "stock_category_deleted", category_id, {"name": category[0]})
+    return {"ok": True}
+
+
+@app.post("/api/stock/filaments/import")
+def import_stock_filaments(request: Request, file: UploadFile = File(...), default_weight_g: float = Form(1000), price_currency: str = Form("EUR"), commit: bool = Form(False)) -> dict[str, Any]:
+    if not file.filename or len(file.filename) > 255:
+        raise HTTPException(status_code=422, detail="Nom de fichier invalide.")
+    weight = stock_number(default_weight_g, "poids par défaut", .1, 100_000)
+    price_currency = price_currency.upper().strip()
+    if price_currency not in {"EUR", "USD", "GBP", "CHF", "CAD", "AUD", "JPY"}:
+        raise HTTPException(status_code=422, detail="Devise d’import non prise en charge.")
+    raw = file.file.read(MAX_STOCK_IMPORT_BYTES + 1)
+    file.file.close()
+    if len(raw) > MAX_STOCK_IMPORT_BYTES:
+        raise HTTPException(status_code=413, detail="Le fichier dépasse la limite de 10 Mo.")
+    try:
+        state = read_state(include_documents=False)
+        exchange_rates = state.get("currency_rates", {}).get("rates", {})
+        preview = parse_upload(file.filename, raw, weight, exchange_rates, price_currency)
+    except (ValueError, UnicodeDecodeError, csv.Error, zipfile.BadZipFile) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not commit:
+        return {key: value for key, value in preview.items() if key != "rows"}
+    imported = 0
+    duplicates = 0
+    renumbered_lots = 0
+    actor = request.state.user["username"]
+    with LOCK:
+        connection = current_connection()
+        for item in preview["rows"]:
+            exists = connection.execute(
+                "SELECT 1 FROM radis_stock_filaments WHERE external_source=%s AND external_id=%s",
+                (preview["source"], item["external_id"]),
+            ).fetchone()
+            if exists:
+                duplicates += 1
+                continue
+            lot_code = stock_text(item.get("lot_code"), "identification de la bobine", 120)
+            notes = str(item.get("notes") or "")
+            if not lot_code or stock_lot_exists(connection, lot_code):
+                if lot_code:
+                    notes = f"{notes}\nLot/ID source : {lot_code}".strip()
+                lot_code = generate_stock_lot(connection)
+                renumbered_lots += 1
+            item_id = uuid4().hex
+            connection.execute(
+                """INSERT INTO radis_stock_filaments
+                   (id,brand,material,color,product_key,sku,initial_weight_g,remaining_weight_g,purchase_cost_eur,location,lot_code,notes,created_by,external_source,external_id)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                (item_id, item["brand"], item["material"], item["color"], item["product_key"], item["sku"],
+                 item["initial_weight_g"], item["remaining_weight_g"], item["purchase_cost_eur"], item["location"],
+                 lot_code, notes, actor, preview["source"], item["external_id"]),
+            )
+            label = " · ".join(part for part in (item["brand"], item["material"], item["color"], item["sku"]) if part)
+            connection.execute(
+                """INSERT INTO radis_stock_movements(item_type,item_id,movement_type,quantity,unit,total_cost_eur,reference,details,actor,item_label)
+                   VALUES ('filament',%s,'purchase',%s,'g',%s,%s,%s,%s,%s)""",
+                (item_id, item["initial_weight_g"], item["purchase_cost_eur"], lot_code,
+                 f"Import {preview['source']}", actor, label),
+            )
+            audit_event(actor, "stock_filament_imported", item_id, {"source": preview["source"], "external_id": item["external_id"]})
+            imported += 1
+    return {"source": preview["source"], "imported": imported, "duplicates": duplicates, "renumbered_lots": renumbered_lots,
+            "skipped_unavailable": preview["skipped_unavailable"], "warnings": preview["warnings"]}
+
+
+@app.get("/api/stock/filaments/export")
+def export_stock_filaments(request: Request, format: str = "radis") -> Response:
+    export_format = format.lower()
+    if export_format not in {"radis", "spoolman", "inventree"}:
+        raise HTTPException(status_code=422, detail="Formats disponibles : radis, spoolman ou inventree.")
+    with connect_database() as connection:
+        rows = connection.execute(
+            """SELECT id,brand,material,color,sku,initial_weight_g,remaining_weight_g,purchase_cost_eur,location,lot_code,notes,external_source,external_id
+               FROM radis_stock_filaments WHERE archived_at IS NULL ORDER BY lower(material),lower(color),received_at,id"""
+        ).fetchall()
+    output = io.StringIO(newline="")
+    def safe_csv_row(values: dict[str, Any]) -> dict[str, Any]:
+        return {key: ("'" + value if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@", "\t", "\r")) else value) for key, value in values.items()}
+    if export_format == "radis":
+        headers = ["id", "external_source", "external_id", "brand", "material", "color", "sku", "initial_weight_g", "remaining_weight_g", "purchase_cost_eur", "location", "lot_code", "notes"]
+        writer = csv.DictWriter(output, fieldnames=headers)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow(safe_csv_row(dict(zip(headers, row))))
+        filename = "radis-filaments-stock.csv"
+    elif export_format == "spoolman":
+        headers = ["id", "filament_name", "material", "color_name", "vendor_name", "initial_weight", "remaining_weight", "price", "location", "lot_nr", "comment"]
+        writer = csv.DictWriter(output, fieldnames=headers)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow(safe_csv_row({"id": row[0], "filament_name": " ".join(part for part in (row[2], row[3]) if part),
+                             "material": row[2], "color_name": row[3], "vendor_name": row[1], "initial_weight": row[5],
+                             "remaining_weight": row[6], "price": row[7], "location": row[8], "lot_nr": row[9], "comment": row[10]}))
+        filename = "spoolman-spools.csv"
+    else:
+        headers = ["ID", "Pièce", "Quantity", "Numéro de série", "Code de lot", "Emplacement du stock", "En Stock", "Prix d'achat", "Devise", "Pièce.Nom", "Pièce.Description", "Pièce fournisseur.SKU", "Poids initial (g)", "Poids restant (g)", "Marque"]
+        writer = csv.DictWriter(output, fieldnames=headers)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow(safe_csv_row({"ID": row[12] or row[0], "Pièce": row[4] or row[2], "Quantity": "1", "Numéro de série": row[9], "Code de lot": row[9],
+                             "Emplacement du stock": row[8], "En Stock": "True", "Prix d'achat": row[7], "Devise": "EUR",
+                             "Pièce.Nom": " ".join(part for part in (row[2], row[3]) if part), "Pièce.Description": row[10],
+                             "Pièce fournisseur.SKU": row[4], "Poids initial (g)": row[5], "Poids restant (g)": row[6], "Marque": row[1]}))
+        filename = "inventree-stock-items.csv"
+    return Response("\ufeff" + output.getvalue(), media_type="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+
+
+@app.get("/api/stock/filament-options")
+def stock_filament_options() -> list[dict[str, Any]]:
+    with connect_database() as connection:
+        rows = connection.execute(
+            """SELECT id,brand,material,color,sku,initial_weight_g,remaining_weight_g,purchase_cost_eur,location
+               FROM radis_stock_filaments WHERE archived_at IS NULL AND remaining_weight_g>0 ORDER BY lower(material),lower(color),received_at DESC"""
+        ).fetchall()
+    return [{"id": row[0], "brand": row[1], "material": row[2], "color": row[3], "sku": row[4],
+             "initial_weight_g": float(row[5]), "remaining_weight_g": float(row[6]),
+             "purchase_cost_eur": float(row[7]), "location": row[8]} for row in rows]
+
+
+@app.post("/api/stock/filaments", status_code=201)
+def create_stock_filament(payload: dict[str, Any], request: Request) -> dict[str, Any]:
+    brand = stock_text(payload.get("brand"), "marque", 120)
+    material = stock_text(payload.get("material"), "matière", 160, True)
+    color = stock_text(payload.get("color"), "couleur", 120)
+    weight = stock_number(payload.get("initial_weight_g"), "poids de la bobine", .1, 100_000)
+    cost = stock_number(payload.get("purchase_cost_eur"), "prix d’achat", 0, 1_000_000)
+    location = stock_text(payload.get("location"), "emplacement", 120)
+    lot = stock_text(payload.get("lot_code"), "identification de la bobine", 120)
+    notes = stock_text(payload.get("notes"), "notes", 2000)
+    product_key = stock_text(payload.get("product_key"), "produit catalogue", 120)
+    sku = stock_text(payload.get("sku"), "référence", 120)
+    item_id = uuid4().hex
+    actor = request.state.user["username"]
+    try:
+        with LOCK:
+            connection = current_connection()
+            lot = lot or generate_stock_lot(connection)
+            if stock_lot_exists(connection, lot):
+                raise HTTPException(status_code=409, detail=f"Le Lot / ID « {lot} » est déjà utilisé. Choisissez-en un autre ou laissez le champ vide pour en générer un.")
+            connection.execute(
+                """INSERT INTO radis_stock_filaments(id,brand,material,color,product_key,sku,initial_weight_g,remaining_weight_g,purchase_cost_eur,location,lot_code,notes,created_by)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                (item_id, brand, material, color, product_key, sku, weight, weight, cost, location, lot, notes, actor),
+            )
+            connection.execute(
+                """INSERT INTO radis_stock_movements(item_type,item_id,movement_type,quantity,unit,total_cost_eur,reference,details,actor,item_label)
+                   VALUES ('filament',%s,'purchase',%s,'g',%s,%s,'Entrée initiale de bobine',%s,%s)""",
+                (item_id, weight, cost, lot, actor, " · ".join(value for value in (brand, material, color, sku or lot) if value)),
+            )
+            audit_event(actor, "stock_filament_created", item_id, {"brand": brand, "material": material, "location": location, "lot_code": lot})
+    except UniqueViolation as exc:
+        raise HTTPException(status_code=409, detail="Ce Lot / ID de bobine est déjà utilisé.") from exc
+    return {"id": item_id, "material": material, "lot_code": lot}
+
+
+@app.put("/api/stock/filaments/{item_id}")
+def update_stock_filament(item_id: str, payload: dict[str, Any], request: Request) -> dict[str, Any]:
+    if not re.fullmatch(r"[a-f0-9]{32}", item_id):
+        raise HTTPException(status_code=404, detail="Bobine introuvable.")
+    values = (stock_text(payload.get("brand"), "marque", 120), stock_text(payload.get("material"), "matière", 160, True),
+              stock_text(payload.get("color"), "couleur", 120), stock_text(payload.get("product_key"), "produit catalogue", 120),
+              stock_text(payload.get("sku"), "référence", 120), stock_number(payload.get("purchase_cost_eur"), "prix d’achat", 0, 1_000_000),
+              stock_text(payload.get("location"), "emplacement", 120), stock_text(payload.get("lot_code"), "identification de la bobine", 120),
+              stock_text(payload.get("notes"), "notes", 2000))
+    actor = request.state.user["username"]
+    try:
+        with LOCK:
+            connection = current_connection()
+            existing = connection.execute(
+                "SELECT initial_weight_g,remaining_weight_g,product_key FROM radis_stock_filaments WHERE id=%s AND archived_at IS NULL FOR UPDATE",
+                (item_id,),
+            ).fetchone()
+            if not existing:
+                raise HTTPException(status_code=404, detail="Bobine introuvable.")
+            initial = stock_number(payload.get("initial_weight_g", existing[0]), "poids initial", .1, 100_000)
+            remaining = stock_number(payload.get("remaining_weight_g", existing[1]), "poids restant", 0, 100_000)
+            product_key = stock_text(payload.get("product_key", existing[2]), "produit catalogue", 120)
+            if remaining > initial:
+                raise HTTPException(status_code=422, detail="Le poids restant ne peut pas dépasser le poids initial.")
+            lot = values[7] or generate_stock_lot(connection)
+            if stock_lot_exists(connection, lot, item_id):
+                raise HTTPException(status_code=409, detail=f"Le Lot / ID « {lot} » est déjà utilisé. Choisissez-en un autre ou laissez le champ vide pour en générer un.")
+            connection.execute(
+                """UPDATE radis_stock_filaments SET brand=%s,material=%s,color=%s,product_key=%s,sku=%s,
+                   initial_weight_g=%s,remaining_weight_g=%s,purchase_cost_eur=%s,location=%s,lot_code=%s,notes=%s,updated_at=now()
+                   WHERE id=%s AND archived_at IS NULL""",
+                (values[0], values[1], values[2], product_key, values[4], initial, remaining, values[5], values[6], lot, values[8], item_id),
+            )
+            delta = remaining - float(existing[1])
+            if delta:
+                connection.execute(
+                    """INSERT INTO radis_stock_movements(item_type,item_id,movement_type,quantity,unit,reference,details,actor,item_label)
+                       VALUES ('filament',%s,'adjustment',%s,'g',%s,'Correction depuis les détails de la bobine',%s,%s)""",
+                    (item_id, delta, lot, actor, " · ".join(value for value in (values[0], values[1], values[2], values[4]) if value)),
+                )
+            audit_event(actor, "stock_filament_updated", item_id, {"lot_code": lot, "remaining_delta_g": delta})
+    except UniqueViolation as exc:
+        raise HTTPException(status_code=409, detail="Ce Lot / ID de bobine est déjà utilisé.") from exc
+    return {"ok": True, "lot_code": lot}
+
+
+@app.delete("/api/stock/filaments/{item_id}")
+def delete_stock_filament(item_id: str, request: Request) -> dict[str, bool]:
+    with LOCK:
+        connection = current_connection()
+        has_history = connection.execute("SELECT 1 FROM radis_stock_movements WHERE item_type='filament' AND item_id=%s LIMIT 1", (item_id,)).fetchone()
+        result = (connection.execute("UPDATE radis_stock_filaments SET archived_at=now(),updated_at=now() WHERE id=%s AND archived_at IS NULL", (item_id,))
+                  if has_history else connection.execute("DELETE FROM radis_stock_filaments WHERE id=%s AND archived_at IS NULL", (item_id,)))
+        if result.rowcount != 1:
+            raise HTTPException(status_code=404, detail="Bobine introuvable.")
+        audit_event(request.state.user["username"], "stock_filament_deleted", item_id)
+    return {"ok": True}
+
+
+@app.post("/api/stock/materials", status_code=201)
+def create_stock_material(payload: dict[str, Any], request: Request) -> dict[str, Any]:
+    name = stock_text(payload.get("name"), "nom du matériel", 160, True)
+    category = stock_text(payload.get("category"), "catégorie", 100) or None
+    quantity = stock_number(payload.get("quantity"), "quantité", 0, 1_000_000_000)
+    unit = stock_text(payload.get("unit"), "unité", 32) or "pièce"
+    minimum = stock_number(payload.get("minimum_quantity"), "seuil minimum", 0, 1_000_000_000)
+    cost = stock_number(payload.get("unit_cost_eur"), "prix unitaire", 0, 1_000_000)
+    location = stock_text(payload.get("location"), "emplacement", 120)
+    sku = stock_text(payload.get("sku"), "référence", 120)
+    notes = stock_text(payload.get("notes"), "notes", 2000)
+    item_id, actor = uuid4().hex, request.state.user["username"]
+    with LOCK:
+        category = ensure_stock_category(current_connection(), category)
+        current_connection().execute(
+            """INSERT INTO radis_stock_materials(id,name,category,quantity,unit,minimum_quantity,unit_cost_eur,location,sku,notes,created_by)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+            (item_id, name, category, quantity, unit, minimum, cost, location, sku, notes, actor),
+        )
+        if quantity > 0:
+            current_connection().execute(
+                """INSERT INTO radis_stock_movements(item_type,item_id,movement_type,quantity,unit,total_cost_eur,details,actor,item_label)
+                   VALUES ('material',%s,'purchase',%s,%s,%s,'Entrée initiale de matériel',%s,%s)""",
+                (item_id, quantity, unit, quantity * cost, actor, name),
+            )
+        audit_event(actor, "stock_material_created", item_id, {"name": name, "location": location})
+    return {"id": item_id, "name": name}
+
+
+@app.put("/api/stock/materials/{item_id}")
+def update_stock_material(item_id: str, payload: dict[str, Any], request: Request) -> dict[str, bool]:
+    if not re.fullmatch(r"[a-f0-9]{32}", item_id):
+        raise HTTPException(status_code=404, detail="Matériel introuvable.")
+    category = stock_text(payload.get("category"), "catégorie", 100) or None
+    name = stock_text(payload.get("name"), "nom du matériel", 160, True)
+    unit = stock_text(payload.get("unit"), "unité", 32) or "pièce"
+    minimum = stock_number(payload.get("minimum_quantity"), "seuil minimum", 0, 1_000_000_000)
+    cost = stock_number(payload.get("unit_cost_eur"), "prix unitaire", 0, 1_000_000)
+    location = stock_text(payload.get("location"), "emplacement", 120)
+    sku = stock_text(payload.get("sku"), "référence", 120)
+    notes = stock_text(payload.get("notes"), "notes", 2000)
+    with LOCK:
+        connection = current_connection()
+        existing = connection.execute(
+            "SELECT quantity,unit FROM radis_stock_materials WHERE id=%s AND archived_at IS NULL FOR UPDATE", (item_id,)
+        ).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Matériel introuvable.")
+        quantity = stock_number(payload.get("quantity", existing[0]), "quantité", 0, 1_000_000_000)
+        previous_quantity, previous_unit = float(existing[0]), str(existing[1])
+        if quantity != previous_quantity and unit != previous_unit:
+            raise HTTPException(status_code=422, detail="Enregistrez d’abord le changement d’unité, puis corrigez la quantité séparément pour conserver un historique cohérent.")
+        category = ensure_stock_category(connection, category)
+        connection.execute(
+            """UPDATE radis_stock_materials SET name=%s,category=%s,quantity=%s,unit=%s,minimum_quantity=%s,
+               unit_cost_eur=%s,location=%s,sku=%s,notes=%s,updated_at=now() WHERE id=%s AND archived_at IS NULL""",
+            (name, category, quantity, unit, minimum, cost, location, sku, notes, item_id),
+        )
+        delta = quantity - previous_quantity
+        if delta:
+            connection.execute(
+                """INSERT INTO radis_stock_movements(item_type,item_id,movement_type,quantity,unit,details,actor,item_label)
+                   VALUES ('material',%s,'adjustment',%s,%s,'Correction depuis les détails du matériel',%s,%s)""",
+                (item_id, delta, unit, request.state.user["username"], name),
+            )
+        audit_event(request.state.user["username"], "stock_material_updated", item_id,
+                    {"quantity_delta": delta, "previous_unit": previous_unit, "unit": unit})
+    return {"ok": True}
+
+
+@app.delete("/api/stock/materials/{item_id}")
+def delete_stock_material(item_id: str, request: Request) -> dict[str, bool]:
+    with LOCK:
+        connection = current_connection()
+        has_history = connection.execute("SELECT 1 FROM radis_stock_movements WHERE item_type='material' AND item_id=%s LIMIT 1", (item_id,)).fetchone()
+        result = (connection.execute("UPDATE radis_stock_materials SET archived_at=now(),updated_at=now() WHERE id=%s AND archived_at IS NULL", (item_id,))
+                  if has_history else connection.execute("DELETE FROM radis_stock_materials WHERE id=%s AND archived_at IS NULL", (item_id,)))
+        if result.rowcount != 1:
+            raise HTTPException(status_code=404, detail="Matériel introuvable.")
+        audit_event(request.state.user["username"], "stock_material_deleted", item_id)
+    return {"ok": True}
+
+
+def change_stock(item_type: str, item_id: str, payload: dict[str, Any], actor: str, source_document_id: str = "") -> dict[str, Any]:
+    if item_type not in {"filament", "material"}:
+        raise HTTPException(status_code=404, detail="Type de stock inconnu.")
+    movement_type = str(payload.get("type") or "adjustment")
+    if movement_type not in {"purchase", "consume", "adjustment"}:
+        raise HTTPException(status_code=422, detail="Type de mouvement non pris en charge.")
+    if movement_type == "adjustment":
+        delta = stock_number(payload.get("adjustment"), "ajustement", -1_000_000_000, 1_000_000_000)
+        if delta == 0:
+            raise HTTPException(status_code=422, detail="L’ajustement doit être différent de zéro.")
+        quantity = abs(delta)
+    else:
+        quantity = stock_number(payload.get("quantity"), "quantité", 0.001, 1_000_000_000)
+        delta = quantity if movement_type == "purchase" else -quantity
+    total_cost = stock_number(payload.get("total_cost_eur", 0), "coût total", 0, 1_000_000_000)
+    reference = stock_text(payload.get("reference"), "référence", 120)
+    details = stock_text(payload.get("details"), "détails", 500)
+    with LOCK:
+        connection = current_connection()
+        if item_type == "filament":
+            row = connection.execute("SELECT remaining_weight_g,brand,material,color,sku FROM radis_stock_filaments WHERE id=%s AND archived_at IS NULL FOR UPDATE", (item_id,)).fetchone()
+            unit, table, field = "g", "radis_stock_filaments", "remaining_weight_g"
+            if movement_type == "purchase":
+                raise HTTPException(status_code=422, detail="Créez une ligne par bobine pour suivre séparément son lot, son poids et son prix d’achat.")
+        else:
+            row = connection.execute("SELECT quantity,unit,name FROM radis_stock_materials WHERE id=%s AND archived_at IS NULL FOR UPDATE", (item_id,)).fetchone()
+            unit, table, field = (row[1], "radis_stock_materials", "quantity") if row else ("pièce", "radis_stock_materials", "quantity")
+        if not row:
+            raise HTTPException(status_code=404, detail="Élément de stock introuvable.")
+        current_quantity = float(row[0])
+        item_label = row[2] if item_type == "material" else " · ".join(value for value in (row[1], row[2], row[3], row[4]) if value)
+        new_quantity = current_quantity + delta
+        if new_quantity < 0:
+            raise HTTPException(status_code=409, detail="Le stock disponible est insuffisant pour cette sortie.")
+        connection.execute(
+            pg_sql.SQL("UPDATE {} SET {}=%s,updated_at=now() WHERE id=%s AND archived_at IS NULL").format(
+                pg_sql.Identifier(table), pg_sql.Identifier(field)
+            ),
+            (new_quantity, item_id),
+        )
+        connection.execute(
+            """INSERT INTO radis_stock_movements(item_type,item_id,movement_type,quantity,unit,total_cost_eur,reference,details,actor,source_document_id,item_label)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+            (item_type, item_id, movement_type, delta, unit, total_cost, reference, details, actor, source_document_id, item_label),
+        )
+        audit_event(actor, f"stock_{item_type}_{movement_type}", item_id, {"quantity": delta, "reference": reference})
+    return {"ok": True, "remaining": new_quantity, "unit": unit}
+
+
+@app.post("/api/stock/{item_type}/{item_id}/movement")
+def create_stock_movement(item_type: str, item_id: str, payload: dict[str, Any], request: Request) -> dict[str, Any]:
+    if not re.fullmatch(r"[a-f0-9]{32}", item_id):
+        raise HTTPException(status_code=404, detail="Élément de stock introuvable.")
+    return change_stock(item_type, item_id, payload, request.state.user["username"])
+
+
+@app.get("/api/stock/documents")
+def stock_documents() -> list[dict[str, Any]]:
+    state = read_state(include_documents=True)
+    result: list[dict[str, Any]] = []
+    for kind, documents in (("quote", state.get("quotes", [])), ("invoice", state.get("invoices", []))):
+        for summary in documents:
+            full = read_quote_file(summary) if kind == "quote" else read_invoice_file(summary)
+            if not full:
+                continue
+            quote = full.get("quote_snapshot", {}) if kind == "invoice" else full
+            allocations = [line for line in (quote.get("inputs", {}).get("materials", []) or []) if line.get("stock_filament_id") and (float(line.get("model_g") or 0) + float(line.get("support_g") or 0)) > 0]
+            if allocations:
+                reference = full.get("number") if kind == "quote" else full.get("invoice_number")
+                source_id = f"quote:{full['id']}" if kind == "quote" else f"quote:{full.get('source_quote_id') or full['id']}"
+                with connect_database() as connection:
+                    consumed = connection.execute("SELECT count(*) FROM radis_stock_movements WHERE source_document_id=%s AND movement_type='consume'", (source_id,)).fetchone()[0] > 0
+                result.append({"type": kind, "id": full["id"], "reference": reference, "consumed": consumed})
+    return result
+
+
+@app.post("/api/stock/consume-document")
+def consume_stock_for_document(payload: dict[str, Any], request: Request) -> dict[str, Any]:
+    kind, document_id = str(payload.get("type") or ""), str(payload.get("id") or "")
+    if kind not in {"quote", "invoice"} or not re.fullmatch(r"[a-f0-9]{32}", document_id):
+        raise HTTPException(status_code=422, detail="Sélectionnez un devis ou une facture valide.")
+    document = read_persisted_document(kind, document_id)
+    if not document:
+        raise HTTPException(status_code=404, detail="Document introuvable.")
+    document = read_quote_file(document) if kind == "quote" else read_invoice_file(document)
+    if not document:
+        raise HTTPException(status_code=404, detail="Document introuvable.")
+    quote = document if kind == "quote" else document.get("quote_snapshot", {})
+    lines = quote.get("inputs", {}).get("materials", []) if isinstance(quote, dict) else []
+    allocations: dict[str, float] = {}
+    for line in lines or []:
+        item_id = str(line.get("stock_filament_id") or "")
+        grams = float(line.get("model_g") or 0) + float(line.get("support_g") or 0)
+        if re.fullmatch(r"[a-f0-9]{32}", item_id) and grams > 0:
+            allocations[item_id] = allocations.get(item_id, 0) + grams
+    if not allocations:
+        raise HTTPException(status_code=409, detail="Ce document ne réserve aucune bobine du stock.")
+    reference = str(document.get("number") if kind == "quote" else document.get("invoice_number"))
+    source_quote_id = document_id if kind == "quote" else str(document.get("source_quote_id") or "")
+    source_document_id = f"quote:{source_quote_id}" if re.fullmatch(r"[a-f0-9]{32}", source_quote_id) else f"{kind}:{document_id}"
+    with LOCK:
+        if current_connection().execute("SELECT 1 FROM radis_stock_movements WHERE source_document_id=%s AND movement_type='consume' LIMIT 1", (source_document_id,)).fetchone():
+            raise HTTPException(status_code=409, detail="La consommation de ce document a déjà été enregistrée.")
+        for item_id, grams in allocations.items():
+            change_stock("filament", item_id, {"type": "consume", "quantity": grams, "reference": reference, "details": f"Consommation liée au document {reference}"}, request.state.user["username"], source_document_id)
+    return {"ok": True, "reference": reference, "consumed_lots": len(allocations)}
+
+
+@app.get("/api/stock/filaments/{item_id}/label.pdf")
+def filament_label_pdf(item_id: str, request: Request, format: str = "qr") -> Response:
+    if not re.fullmatch(r"[a-f0-9]{32}", item_id) or format not in {"qr", "description"}:
+        raise HTTPException(status_code=404, detail="Étiquette introuvable.")
+    with connect_database() as connection:
+        row = connection.execute("SELECT id,brand,material,color,sku,remaining_weight_g,location,lot_code FROM radis_stock_filaments WHERE id=%s AND archived_at IS NULL", (item_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Bobine introuvable.")
+    settings = read_state(include_documents=False).get("app_settings", {})
+    output = BytesIO()
+    if format == "qr":
+        public_base = str(settings.get("public_base_url") or "").strip().rstrip("/")
+        if not public_base:
+            raise HTTPException(status_code=409, detail="Configurez d’abord le domaine HTTPS public dans Identité du site pour créer une étiquette QR utilisable.")
+        side = float(settings.get("stock_qr_label_mm", 24)) * mm
+        pdf = pdfcanvas.Canvas(output, pagesize=(side, side))
+        qr = QrCodeWidget(f"{public_base}/stock?filament={item_id}")
+        x1, y1, x2, y2 = qr.getBounds(); width, height = x2-x1, y2-y1
+        drawing = Drawing(side-4*mm, side-4*mm, transform=[(side-4*mm)/width,0,0,(side-4*mm)/height,0,0]);drawing.add(qr)
+        renderPDF.draw(drawing, pdf, 2*mm, 2*mm)
+        pdf.setStrokeColor(colors.HexColor("#33485d"));pdf.roundRect(1*mm,1*mm,side-2*mm,side-2*mm,side/2,stroke=1,fill=0)
+        pdf.showPage();pdf.save()
+    else:
+        width = float(settings.get("stock_label_width_mm",54))*mm;height=float(settings.get("stock_label_height_mm",17))*mm
+        pdf=pdfcanvas.Canvas(output,pagesize=(width,height));pdf.setFont("Helvetica-Bold",7)
+        label=f"{row[1]} · {row[2]} · {row[3]}" if row[1] else f"{row[2]} · {row[3]}"
+        pdf.drawString(1.5*mm,height-3.7*mm,label[:80]);pdf.setFont("Helvetica",6)
+        pdf.drawString(1.5*mm,height-7*mm,f"Lot {row[7] or row[0][:8]} · {float(row[5]):.0f} g restants")
+        pdf.drawString(1.5*mm,height-10.3*mm,f"Réf. {row[4] or '—'} · {row[6] or 'Sans emplacement'}")
+        pdf.setFont("Helvetica",5);pdf.drawString(1.5*mm,1.5*mm,f"ID {row[0]}")
+        pdf.showPage();pdf.save()
+    output.seek(0)
+    return Response(output.getvalue(), media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="bobine-{item_id[:8]}-{format}.pdf"'})
+
+
+@app.get("/api/budget")
+def get_budget(invoice_page: int = 1, invoice_search: str = "", invoice_status: str = "",
+               purchase_page: int = 1, purchase_search: str = "",
+               period_start: str = "", period_end: str = "") -> dict[str, Any]:
+    state = read_state(include_documents=False)
+    app_settings = state.get("app_settings", {})
+    timezone_name = str(app_settings.get("time_zone") or "Europe/Brussels")
+    timezone = app_timezone(app_settings)
+    language = app_settings.get("language", "fr")
+    today = datetime.now(timezone).date()
+    if not period_start:
+        period_start = f"{today.year:04d}-01"
+    if not period_end:
+        period_end = f"{today.year:04d}-12"
+    if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", period_start) or not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", period_end):
+        raise HTTPException(status_code=422, detail="La période doit être au format AAAA-MM.")
+    start_year, start_month = (int(part) for part in period_start.split("-"))
+    end_year, end_month = (int(part) for part in period_end.split("-"))
+    start_date, end_date = date(start_year, start_month, 1), date(end_year, end_month, 1)
+    month_count = (end_year - start_year) * 12 + end_month - start_month + 1
+    if month_count < 1 or month_count > 120:
+        raise HTTPException(status_code=422, detail="Choisissez une période comprise entre 1 et 120 mois.")
+    if end_month == 12:
+        end_exclusive_date = date(end_year + 1, 1, 1)
+    else:
+        end_exclusive_date = date(end_year, end_month + 1, 1)
+    start_at = datetime.combine(start_date, datetime.min.time(), tzinfo=timezone)
+    end_at = datetime.combine(end_exclusive_date, datetime.min.time(), tzinfo=timezone)
+    invoice_search = invoice_search.strip()[:160]
+    purchase_search = purchase_search.strip()[:160]
+    invoice_status = invoice_status if invoice_status in {"", "unpaid", "overdue", "paid", "cancelled"} else ""
+    page_size = 25
+    search_like = f"%{invoice_search}%"
+    purchase_like = f"%{purchase_search}%"
+    invoice_date_expr = pg_sql.SQL("CASE WHEN payload->>'invoice_date' ~ '^\\d{4}-\\d{2}-\\d{2}$' THEN (payload->>'invoice_date')::date END")
+    due_date_expr = pg_sql.SQL("CASE WHEN payload->>'due_date' ~ '^\\d{4}-\\d{2}-\\d{2}$' THEN (payload->>'due_date')::date END")
+    invoice_where = pg_sql.SQL(
+        "WHERE {} >= %s AND {} < %s AND (%s='' OR invoice_number ILIKE %s OR client_name ILIKE %s OR status ILIKE %s)"
+    ).format(invoice_date_expr, invoice_date_expr)
+    invoice_params: list[Any] = [start_date, end_exclusive_date, invoice_search, search_like, search_like, search_like]
+    if invoice_status == "overdue":
+        invoice_where += pg_sql.SQL(" AND status='unpaid' AND {} < (now() AT TIME ZONE %s)::date").format(due_date_expr)
+        invoice_params.append(timezone_name)
+    elif invoice_status == "unpaid":
+        invoice_where += pg_sql.SQL(" AND status='unpaid' AND ({} IS NULL OR {} >= (now() AT TIME ZONE %s)::date)").format(due_date_expr, due_date_expr)
+        invoice_params.append(timezone_name)
+    elif invoice_status:
+        invoice_where += pg_sql.SQL(" AND status=%s")
+        invoice_params.append(invoice_status)
+    purchase_where = pg_sql.SQL("WHERE movement_type='purchase' AND occurred_at >= %s AND occurred_at < %s AND (%s='' OR item_label ILIKE %s OR details ILIKE %s OR reference ILIKE %s OR actor ILIKE %s)")
+    purchase_params = [start_at, end_at, purchase_search, purchase_like, purchase_like, purchase_like, purchase_like]
+
+    number_pattern = r"^-?[0-9]+(\.[0-9]+)?$"
+    numeric_pattern = pg_sql.Literal(number_pattern)
+    calc_expr = pg_sql.SQL("payload->'calculation'")
+    inputs_expr = pg_sql.SQL("COALESCE(payload->'quote_snapshot'->'inputs', payload->'inputs', '{}'::jsonb)")
+    quantity_text = inputs_expr + pg_sql.SQL("->>'quantity'")
+    vat_text = inputs_expr + pg_sql.SQL("->>'vat_rate'")
+    quantity_expr = pg_sql.SQL("CASE WHEN ({}) ~ {} THEN ({})::numeric ELSE 1::numeric END").format(quantity_text, numeric_pattern, quantity_text)
+    vat_rate_expr = pg_sql.SQL("CASE WHEN ({}) ~ {} THEN ({})::numeric ELSE 0::numeric END").format(vat_text, numeric_pattern, vat_text)
+    gross_total_text = calc_expr + pg_sql.SQL("->>'sale_ttc_total'")
+    gross_each_text = calc_expr + pg_sql.SQL("->>'sale_ttc_each'")
+    ht_total_text = calc_expr + pg_sql.SQL("->>'sale_ht_total'")
+    ht_each_text = calc_expr + pg_sql.SQL("->>'sale_ht_each'")
+    gross_expr = pg_sql.SQL("COALESCE(CASE WHEN ({}) ~ {} THEN ({})::numeric END, CASE WHEN ({}) ~ {} THEN ({})::numeric * ({}) END, 0::numeric)").format(
+        gross_total_text, numeric_pattern, gross_total_text, gross_each_text, numeric_pattern, gross_each_text, quantity_expr
+    )
+    ht_total_expr = pg_sql.SQL("CASE WHEN ({}) ~ {} THEN ({})::numeric END").format(ht_total_text, numeric_pattern, ht_total_text)
+    ht_each_expr = pg_sql.SQL("CASE WHEN ({}) ~ {} THEN ({})::numeric END").format(ht_each_text, numeric_pattern, ht_each_text)
+    invoice_values_cte = pg_sql.SQL("""
+        WITH invoice_base AS (
+          SELECT {invoice_date_expr} AS invoice_date,
+                 COALESCE(NULLIF(payload->>'currency',''),'EUR') AS currency,
+                 COALESCE(NULLIF(status,''),'unpaid') AS status,
+                 {gross_expr} AS gross,
+                 {ht_total_expr} AS ht_total,
+                 {ht_each_expr} AS ht_each,
+                 {quantity_expr} AS quantity,
+                 {vat_rate_expr} AS vat_rate
+          FROM radis_invoices
+          WHERE {invoice_date_expr} >= %s AND {invoice_date_expr} < %s
+        ), invoice_net AS (
+          SELECT *, COALESCE(ht_total, ht_each * quantity,
+                    CASE WHEN gross > 0 AND vat_rate > 0 THEN gross / (1 + vat_rate) ELSE gross END) AS amount_ht
+          FROM invoice_base
+        ), invoice_values AS (
+          SELECT *, GREATEST(gross - amount_ht, 0) AS vat_amount FROM invoice_net
+        )
+    """).format(
+        invoice_date_expr=invoice_date_expr,
+        gross_expr=gross_expr,
+        ht_total_expr=ht_total_expr,
+        ht_each_expr=ht_each_expr,
+        quantity_expr=quantity_expr,
+        vat_rate_expr=vat_rate_expr,
+    )
+    with connect_database() as connection:
+        expense_total = connection.execute(
+            "SELECT COALESCE(SUM(total_cost_eur),0) FROM radis_stock_movements WHERE movement_type='purchase' AND occurred_at >= %s AND occurred_at < %s",
+            (start_at, end_at),
+        ).fetchone()[0]
+        invoice_total_rows = connection.execute(
+            invoice_values_cte + pg_sql.SQL("""SELECT currency,
+                SUM(CASE WHEN status='paid' THEN amount_ht ELSE 0 END),
+                SUM(CASE WHEN status IN ('unpaid','overdue') THEN amount_ht ELSE 0 END),
+                SUM(CASE WHEN status='cancelled' THEN amount_ht ELSE 0 END),
+                SUM(CASE WHEN status IN ('paid','unpaid','overdue') THEN vat_amount ELSE 0 END)
+                FROM invoice_values GROUP BY currency ORDER BY currency"""),
+            (start_date, end_exclusive_date),
+        ).fetchall()
+        invoice_totals = {row[0]: {"paid": float(row[1] or 0), "pending": float(row[2] or 0), "cancelled": float(row[3] or 0), "vat": float(row[4] or 0)} for row in invoice_total_rows}
+        invoice_trends = connection.execute(
+            invoice_values_cte + pg_sql.SQL("""SELECT to_char(invoice_date, 'YYYY-MM'), currency,
+                SUM(CASE WHEN status='paid' THEN amount_ht ELSE 0 END),
+                SUM(CASE WHEN status IN ('unpaid','overdue') THEN amount_ht ELSE 0 END)
+                FROM invoice_values GROUP BY 1,2 ORDER BY 1,2"""),
+            (start_date, end_exclusive_date),
+        ).fetchall()
+        months = []
+        cursor_month = start_date
+        for _ in range(month_count):
+            months.append(cursor_month.strftime("%Y-%m"))
+            year = cursor_month.year + (cursor_month.month // 12)
+            month = cursor_month.month % 12 + 1
+            cursor_month = date(year, month, 1)
+        expense_trends = connection.execute(
+            """SELECT to_char(date_trunc('month', occurred_at AT TIME ZONE %s), 'YYYY-MM'), COALESCE(SUM(total_cost_eur),0)
+               FROM radis_stock_movements
+               WHERE movement_type='purchase' AND occurred_at >= %s AND occurred_at < %s
+               GROUP BY 1 ORDER BY 1""", (timezone_name, start_at, end_at)
+        ).fetchall()
+        invoice_count = connection.execute(
+            pg_sql.SQL("SELECT count(*) FROM radis_invoices {}").format(invoice_where), invoice_params
+        ).fetchone()[0]
+        invoice_pages = max(1, math.ceil(int(invoice_count) / page_size))
+        invoice_page = min(max(1, invoice_page), invoice_pages)
+        invoice_rows = connection.execute(
+            pg_sql.SQL("SELECT invoice_number,client_name,status,payload FROM radis_invoices {} ORDER BY position ASC LIMIT %s OFFSET %s").format(invoice_where),
+            invoice_params + [page_size, (invoice_page - 1) * page_size],
+        ).fetchall()
+        purchase_count = connection.execute(
+            pg_sql.SQL("SELECT count(*) FROM radis_stock_movements {}").format(purchase_where), purchase_params
+        ).fetchone()[0]
+        purchase_pages = max(1, math.ceil(int(purchase_count) / page_size))
+        purchase_page = min(max(1, purchase_page), purchase_pages)
+        purchase_rows = connection.execute(
+            pg_sql.SQL("SELECT item_type,item_id,quantity,unit,total_cost_eur,reference,details,actor,occurred_at,item_label FROM radis_stock_movements {} ORDER BY occurred_at DESC,id DESC LIMIT %s OFFSET %s").format(purchase_where),
+            purchase_params + [page_size, (purchase_page - 1) * page_size],
+        ).fetchall()
+    invoice_trend_map: dict[str, dict[str, dict[str, float]]] = {}
+    for month, currency, paid, pending in invoice_trends:
+        invoice_trend_map.setdefault(str(currency), {})[month] = {"paid": float(paid or 0), "pending": float(pending or 0)}
+    expenses_by_month = {row[0]: float(row[1] or 0) for row in expense_trends}
+    invoices_json = []
+    for reference, client_name, status, payload in invoice_rows:
+        document = dict(payload or {})
+        currency = str(document.get("currency") or "EUR")
+        calculation = document.get("calculation") or {}
+        quote_snapshot = document.get("quote_snapshot") if isinstance(document.get("quote_snapshot"), dict) else {}
+        quote_inputs = quote_snapshot.get("inputs") if isinstance(quote_snapshot.get("inputs"), dict) else document.get("inputs", {})
+        quantity = max(1, float((quote_inputs or {}).get("quantity") or 1))
+        gross = float(calculation.get("sale_ttc_total") or 0)
+        if calculation.get("sale_ht_total") is not None:
+            amount_ht = float(calculation.get("sale_ht_total") or 0)
+        elif calculation.get("sale_ht_each") is not None:
+            amount_ht = float(calculation.get("sale_ht_each") or 0) * quantity
+        else:
+            vat_rate = max(0.0, float((quote_inputs or {}).get("vat_rate") or 0))
+            amount_ht = gross / (1 + vat_rate) if vat_rate else gross
+        invoice_vat = max(0.0, gross - amount_ht)
+        decimals = 0 if str(document.get("currency") or "EUR") == "JPY" else 2
+        amount_ht, invoice_vat = round(amount_ht, decimals), round(invoice_vat, decimals)
+        invoices_json.append({"number": reference, "client": client_name, "status": status or "unpaid",
+                              "amount_ht": amount_ht, "vat": invoice_vat,
+                              "currency": currency, "due_date": document.get("due_date"), "date": document.get("invoice_date")})
+    purchases_json = [{"item_type": row[0], "item_id": row[1], "quantity": float(row[2]), "unit": row[3], "cost_eur": float(row[4]),
+                       "reference": row[5], "details": row[6], "actor": row[7], "date": row[8].isoformat(), "item_label": row[9]} for row in purchase_rows]
+    machine_prices = []
+    configured_machines = state.get("machines")
+    if not isinstance(configured_machines, dict):
+        configured_machines = {}
+    for machine_name, configuration in configured_machines.items():
+        if not isinstance(configuration, dict):
+            continue
+        try:
+            purchase_eur = float(configuration.get("purchase_eur") or 0)
+            if not math.isfinite(purchase_eur):
+                purchase_eur = 0.0
+            purchase_eur = max(0.0, purchase_eur)
+        except (TypeError, ValueError):
+            purchase_eur = 0.0
+        machine_prices.append({"name": str(machine_name), "purchase_eur": purchase_eur})
+    machine_prices.sort(key=lambda machine: machine["name"].casefold())
+    return {"purchases": purchases_json, "invoices": invoices_json, "invoice_totals": invoice_totals,
+            "machines": machine_prices, "machine_purchase_total_eur": sum(machine["purchase_eur"] for machine in machine_prices),
+            "expense_total_eur": float(expense_total or 0), "currency_rates": state.get("currency_rates", {}).get("rates", {"EUR": 1}),
+            "language": language, "currency": app_settings.get("currency", "EUR"), "time_zone": timezone_name,
+            "invoice_page": invoice_page, "invoice_pages": invoice_pages, "invoice_count": int(invoice_count),
+            "purchase_page": purchase_page, "purchase_pages": purchase_pages, "purchase_count": int(purchase_count),
+            "period_start": period_start, "period_end": period_end,
+            "monthly": {"months": months, "expenses_eur": [expenses_by_month.get(month, 0.0) for month in months],
+                        "invoices": {currency: {"paid": [values.get(month, {}).get("paid", 0.0) for month in months],
+                                                "pending": [values.get(month, {}).get("pending", 0.0) for month in months]}
+                                     for currency, values in invoice_trend_map.items()},
+                        "available_currencies": sorted(set(invoice_totals) | set(invoice_trend_map))}}

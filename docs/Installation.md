@@ -1,0 +1,116 @@
+# Installation — RADIS 3D Cost
+
+Ce guide décrit une installation neuve avec Docker Compose ou Portainer, PostgreSQL, Redis et le worker. Toutes les données restent dans des dossiers locaux sous `DATA_ROOT`.
+
+## Prérequis
+
+- Un NAS ou serveur Linux avec Docker Engine et Docker Compose v2.
+- Un accès au package GHCR `ghcr.io/tk-ryuzaki/radis-3d-cost`.
+- Un nom de domaine et un proxy HTTPS Caddy.
+- Des dossiers persistants accessibles en écriture au NAS.
+
+Ce guide et le [Guide utilisateur](Userguide.md) sont publiés dans le dépôt GitHub public.
+
+## 1. Créer les dossiers persistants
+
+Sur l’hôte Docker, crée les dossiers suivants :
+
+```text
+/volume1/docker/radis-3d-cost/data
+/volume1/docker/radis-3d-cost/devis
+/volume1/docker/radis-3d-cost/postgres-data
+/volume1/docker/radis-3d-cost/redis-data
+```
+
+`data` contient les fichiers de configuration et la clé SMTP. `devis` contient les PDF/JSON des documents. PostgreSQL conserve les réglages, utilisateurs et archives structurées dans `postgres-data`. Redis conserve la file du worker dans `redis-data`.
+
+Les quatre chemins sont des bind mounts locaux définis dans `compose.yaml`; la stack ne crée pas de volumes de données Docker nommés. Le service d’initialisation Redis prépare automatiquement le propriétaire de `redis-data`. Les identifiants `PUID`/`PGID` doivent correspondre à un compte qui peut écrire dans les dossiers applicatifs sur votre NAS.
+
+## 2. Régler `.env`
+
+Dans le dossier de l’application, copiez le modèle :
+
+```sh
+cp .env.example .env
+```
+
+Configurez au minimum ces valeurs dans `.env` ou dans l’environnement de la stack Portainer :
+
+```dotenv
+POSTGRES_DB=radis
+POSTGRES_USER=radis
+POSTGRES_PASSWORD=REMPLACER_PAR_UN_SECRET_UNIQUE
+INITIAL_ADMIN_PASSWORD=REMPLACER_PAR_UN_SECRET_UNIQUE_DE_16_CARACTERES_MINIMUM
+DATA_ROOT=/volume1/docker/radis-3d-cost
+APP_BIND_IP=127.0.0.1
+APP_HOST_PORT=8084
+PUID=1001
+PGID=1001
+COOKIE_SECURE=true
+```
+
+Générez des secrets dédiés et uniques, par exemple avec `openssl rand -hex 32`; ne réutilisez pas le mot de passe GitHub, Portainer ou NAS. `INITIAL_ADMIN_PASSWORD` sert uniquement à créer l’Admin dans une base PostgreSQL neuve. La première connexion impose un nouveau mot de passe d’au moins 12 caractères. Après avoir vérifié que la connexion Admin fonctionne, retirez `INITIAL_ADMIN_PASSWORD` de l’environnement de Portainer ou videz-la dans `.env`.
+
+Pour une base existante contenant déjà un compte, ne changez pas les secrets PostgreSQL sans effectuer la procédure de rotation des identifiants de base. `INITIAL_ADMIN_PASSWORD` n’y réinitialise pas le compte.
+
+La clé de chiffrement SMTP est générée dans `data/.smtp-encryption.key` si elle n’est pas configurée séparément. Sauvegardez-la avec `data`; une sauvegarde du fichier SMTP sans la clé ne suffit pas à restaurer les identifiants chiffrés. Une clé montée dans Docker Secret peut être définie avec `SMTP_ENCRYPTION_KEY_FILE`.
+
+## 3. Accès à l’image GHCR
+
+L’image publiée est publique; Portainer peut la tirer sans compte GitHub ni jeton `read:packages`. Si le téléchargement retourne `unauthorized`, vérifiez la visibilité du package dans **GitHub → Packages** ou ajoutez un registre GHCR authentifié dans Portainer.
+
+Le contrôle de version de l’application lit les releases publiques sans `GITHUB_TOKEN`. Aucun jeton GitHub ne doit être ajouté au fichier `.env`.
+
+## 4. Déployer la stack
+
+Dans Portainer, créez une stack depuis le dépôt ou collez le `compose.yaml`, puis définissez les variables de `.env` dans **Environment variables**. Vérifiez que `DATA_ROOT` est le chemin hôte réel, puis déployez.
+
+Le Compose démarre l’application web, PostgreSQL, Redis, le worker RQ et le service qui prépare les permissions Redis. PostgreSQL et Redis n’ont aucun port publié. La web app écoute dans le container sur `8080`; par défaut le port hôte `8084` est lié à `127.0.0.1`.
+
+Avec Docker Compose en ligne de commande :
+
+```sh
+docker compose pull
+docker compose up -d
+docker compose ps
+```
+
+Attendez que PostgreSQL et Redis soient sains avant de diagnostiquer l’application. Consultez les logs du service web et du worker si l’interface ou l’actualisation ne démarre pas.
+
+## 5. Configurer Caddy et HTTPS
+
+Quand Caddy tourne sur le même hôte Docker, gardez `APP_BIND_IP=127.0.0.1` et faites le proxy vers le port hôte `8084`.
+
+Quand Caddy tourne sur un autre hôte, liez le port à l’adresse LAN de l’hôte Docker, par exemple :
+
+```dotenv
+APP_BIND_IP=192.168.1.50
+APP_HOST_PORT=8084
+```
+
+Pointez Caddy vers `192.168.1.50:8084` (remplacez cette adresse d’exemple par l’adresse LAN de votre hôte Docker). Dans le pare-feu, autorisez le port `8084` uniquement depuis l’adresse IP du serveur Caddy. Ne publiez pas ce port directement sur Internet. Conservez `COOKIE_SECURE=true` pour le domaine HTTPS.
+
+Dans les paramètres Caddy, configurez le nom de domaine public et le certificat TLS. Dans l’application, ouvrez **Paramètres → Identité du site** et indiquez cette origine publique en HTTPS, sans chemin, si les liens invités par e-mail ou les QR codes sont utilisés.
+
+## 6. Première connexion et vérifications
+
+Connectez-vous avec le compte `admin` et le secret `INITIAL_ADMIN_PASSWORD`, puis changez immédiatement ce secret. Dans **Paramètres → Utilisateurs**, créez des comptes dédiés et attribuez seulement les groupes nécessaires. Évitez les tâches quotidiennes avec le compte Admin.
+
+Vérifiez ensuite :
+
+- le cadenas HTTPS et le certificat sur le domaine public;
+- les statuts sains PostgreSQL et Redis et l’état actif du worker;
+- l’accès aux pages correspondant aux groupes créés;
+- l’actualisation des catalogues et des taux BCE;
+- la création d’un devis de test et l’ouverture de son PDF;
+- le chemin de stockage des fichiers sous `DATA_ROOT`.
+
+Configurez le SMTP dans **Paramètres → E-mail** et utilisez l’adresse de test avant d’envoyer des documents.
+
+## Mises à jour et sauvegardes
+
+Avant chaque mise à jour, sauvegardez PostgreSQL, `data`, `devis` et `redis-data`. La base contient les paramètres, les comptes et les données de l’application; les fichiers sous `devis` contiennent les PDF/JSON nécessaires à l’historique. Gardez une image versionnée `X.Y.Z` en production si vous souhaitez contrôler le moment des mises à jour; `latest` suit la dernière publication.
+
+Après sauvegarde, sélectionnez **Pull and redeploy** dans Portainer ou exécutez `docker compose pull && docker compose up -d`. Les mises à jour peuvent modifier le schéma de base. Pour revenir en arrière, restaurez une sauvegarde complète de la base et des fichiers prise ensemble et redéployez l’image correspondante; ne démarrez pas une ancienne image sur une base migrée sans restauration.
+
+Après le redémarrage, connectez-vous comme Admin et lancez **Paramètres → Système → Lancer le contrôle**. Confirmez que PostgreSQL, les réglages, les documents et Redis sont accessibles; un worker absent apparaît comme avertissement. Consultez aussi les erreurs ou tâches partielles dans l’historique de la même page avant de remettre l’application en service.

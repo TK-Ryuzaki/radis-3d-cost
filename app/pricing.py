@@ -1,0 +1,174 @@
+from __future__ import annotations
+
+import math
+from copy import deepcopy
+from typing import Any
+
+
+def prepare_calculation_inputs(payload: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+    """Replace client-controlled configuration with the saved server settings."""
+    if not isinstance(payload, dict):
+        raise ValueError("Données de calcul invalides.")
+
+    settings = state.get("app_settings", {})
+    machines = state.get("machines", {})
+    machine_name = str(payload.get("machine_name") or "").strip()
+    machine = machines.get(machine_name) if isinstance(machines, dict) else None
+    if not machine_name or not isinstance(machine, dict):
+        raise ValueError("Sélectionnez une machine configurée dans les paramètres.")
+
+    currency = str(settings.get("currency") or "EUR").upper()
+    rates = state.get("currency_rates", {}).get("rates", {"EUR": 1.0})
+    try:
+        exchange_rate = float(rates.get(currency, 1.0 if currency == "EUR" else 0))
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise ValueError("Le taux de change de la devise sélectionnée est invalide.") from exc
+    if not math.isfinite(exchange_rate) or exchange_rate <= 0:
+        raise ValueError("Le taux de change de la devise sélectionnée est indisponible.")
+
+    def configured_number(key: str, default: float = 0.0) -> float:
+        try:
+            value = float(machine.get(key, default))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Paramètre machine invalide : {key}.") from exc
+        if not math.isfinite(value) or value < 0 or value > 1_000_000_000:
+            raise ValueError(f"Paramètre machine invalide : {key}.")
+        return value
+
+    clean = deepcopy(payload)
+    clean["machine_name"] = machine_name
+    clean["machine"] = {
+        "power_w": configured_number("power_w"),
+        "purchase_eur": configured_number("purchase_eur") * exchange_rate,
+        "life_hours": max(1.0, configured_number("life_hours", 1.0)),
+        "maintenance_eur_h": configured_number("maintenance_eur_h") * exchange_rate,
+    }
+    clean["currency"] = currency
+    clean["exchange_rate"] = exchange_rate
+    clean["language"] = str(settings.get("language") or "fr")
+
+    labor_rate = settings.get("default_labor_eur_h", 15)
+    try:
+        labor_rate = float(labor_rate)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Le tarif de main-d’œuvre configuré est invalide.") from exc
+    if not math.isfinite(labor_rate) or labor_rate < 0 or labor_rate > 1_000_000:
+        raise ValueError("Le tarif de main-d’œuvre configuré est invalide.")
+    clean["labor_eur_h"] = labor_rate * exchange_rate
+
+    vat_choice = str(payload.get("vat_choice") or "default")
+    if vat_choice not in {"default", "zero"}:
+        raise ValueError("Choisissez la TVA configurée ou 0 %.")
+    try:
+        default_vat = float(settings.get("default_vat", 21))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Le taux de TVA configuré est invalide.") from exc
+    if not math.isfinite(default_vat) or not 0 <= default_vat <= 100:
+        raise ValueError("Le taux de TVA configuré est invalide.")
+    clean["vat_choice"] = vat_choice
+    clean["vat_rate"] = 0.0 if vat_choice == "zero" else default_vat / 100
+
+    region = str(payload.get("region") or "")
+    tariff_id = str(payload.get("tariff_id") or "")
+    if tariff_id:
+        tariff = next((item for item in state.get("manual_tariffs", [])
+                       if isinstance(item, dict) and str(item.get("id") or "") == tariff_id), None)
+        if not tariff:
+            raise ValueError("Le tarif électrique sélectionné n’existe plus.")
+        try:
+            electricity_rate = float(tariff["price_eur_kwh"]) * exchange_rate
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("Le tarif électrique configuré est invalide.") from exc
+    elif region in {"Personnel", "Personal", "Custom", "Custom rate"}:
+        try:
+            electricity_rate = float(payload.get("electricity_rate"))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Saisissez un tarif électrique personnel valide.") from exc
+    else:
+        regional_rates = state.get("electricity", {}).get("rates", {})
+        try:
+            electricity_rate = float(regional_rates[region]) * exchange_rate
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("Choisissez un tarif électrique configuré ou un tarif personnel.") from exc
+    if not math.isfinite(electricity_rate) or not 0 <= electricity_rate <= 1_000_000:
+        raise ValueError("Le tarif électrique doit être un nombre positif valide.")
+    clean["electricity_rate"] = electricity_rate
+
+    try:
+        failure_rate = float(payload.get("failure_rate", float(settings.get("default_failure_rate", 5)) / 100))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Le taux d’échec est invalide.") from exc
+    if not math.isfinite(failure_rate) or not 0 <= failure_rate <= 0.99:
+        raise ValueError("Le taux d’échec doit être compris entre 0 et 99 %.")
+    clean["failure_rate"] = failure_rate
+    return clean
+
+
+def calculate(payload: dict[str, Any]) -> dict[str, Any]:
+    def number(value: Any, default: float = 0) -> float:
+        result = float(default if value is None else value)
+        if not math.isfinite(result) or abs(result) > 1_000_000_000:
+            raise ValueError("Valeur numérique invalide ou trop grande.")
+        return result
+
+    machine = payload.get("machine", {})
+    if len(payload.get("materials", [])) > 64 or len(payload.get("other_fees", [])) > 100:
+        raise ValueError("Trop de lignes dans le devis.")
+    for line in payload.get("materials", []):
+        if any(len(str(line.get(key, ""))) > 300 for key in ("product", "brand", "color", "format", "sku")):
+            raise ValueError("Le libellé d’une matière est trop long.")
+    for fee in payload.get("other_fees", []):
+        if len(str(fee.get("name", ""))) > 200:
+            raise ValueError("Le nom d’un frais est trop long.")
+    quantity = max(1, int(number(payload.get("quantity", 1))))
+    hours = max(0.0, number(payload.get("hours", 0))) + max(0.0, number(payload.get("minutes", 0))) / 60
+    power_w = max(0.0, number(machine.get("power_w", 0)))
+    kwh_rate = max(0.0, number(payload.get("electricity_rate", 0)))
+    materials = []
+    material_cost = 0.0
+    material_grams = 0.0
+    for line in payload.get("materials", []):
+        grams = max(0.0, number(line.get("model_g", 0))) + max(0.0, number(line.get("support_g", 0)))
+        price_kg = max(0.0, number(line.get("price_eur_kg", 0)))
+        cost = grams * price_kg / 1000
+        material_grams += grams
+        material_cost += cost
+        if line.get("product") or grams:
+            materials.append({**line, "grams": grams, "cost": round(cost, 4)})
+
+    electricity = hours * power_w / 1000 * kwh_rate
+    depreciation = hours * max(0.0, number(machine.get("purchase_eur", 0))) / max(1.0, number(machine.get("life_hours", 1), 1))
+    maintenance = hours * max(0.0, number(machine.get("maintenance_eur_h", 0)))
+    labor = max(0.0, number(payload.get("labor_minutes", 0))) / 60 * max(0.0, number(payload.get("labor_eur_h", 0)))
+    other_fees = payload.get("other_fees", [])
+    other = max(0.0, number(payload.get("other_eur", 0)))
+    for fee in other_fees:
+        price = max(0.0, number(fee.get("price_eur", 0)))
+        quantity = max(0.0, number(fee.get("quantity", 1), 1))
+        other += price * quantity
+    failure_rate = min(0.999, max(0.0, number(payload.get("failure_rate", 0))))
+    failure = (material_cost + electricity + depreciation + maintenance) * failure_rate / (1 - failure_rate) if failure_rate else 0
+    total = material_cost + electricity + depreciation + maintenance + labor + other + failure
+    markup = max(0.0, number(payload.get("markup_rate", 0)))
+    vat = max(0.0, number(payload.get("vat_rate", 0)))
+    cost_each = total / quantity
+    sale_ht_each = cost_each * (1 + markup)
+    sale_ttc_each = sale_ht_each * (1 + vat)
+    decimals = 0 if payload.get("currency") == "JPY" else 2
+    return {
+        "materials": materials,
+        "material_grams": round(material_grams, 2),
+        "material": round(material_cost, decimals),
+        "electricity": round(electricity, decimals),
+        "depreciation": round(depreciation, decimals),
+        "maintenance": round(maintenance, decimals),
+        "labor": round(labor, decimals),
+        "other": round(other, decimals),
+        "failure": round(failure, decimals),
+        "total": round(total, decimals),
+        "cost_each": round(cost_each, decimals),
+        "sale_ht_each": round(sale_ht_each, decimals),
+        "sale_ttc_each": round(sale_ttc_each, decimals),
+        "sale_ttc_total": round(sale_ttc_each * quantity, decimals),
+        "hours": round(hours, 3),
+    }

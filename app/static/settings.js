@@ -1,0 +1,508 @@
+const $ = id => document.getElementById(id);
+let settings = {catalog_sources: [], manual_tariffs: [], machines: {}, app_settings: {}};
+let lastHealthCheck = null;
+let settingsLoaded = false;
+const fx = () => Number(settings.currency_rates?.rates?.[$('currency')?.value || settings.app_settings.currency || 'EUR'] || 1);
+const currencyRateMessage = () => { const rate=settings.currency_rates?.rates?.[$('currency').value]; return rate?`1 EUR = ${Number(rate).toFixed(4)} ${$('currency').value} · ECB ${settings.currency_rates.period||''}`:($('language').value==='en'?'Exchange rate unavailable. Refresh ECB sources first.':'Taux indisponible. Actualisez les sources BCE avant de choisir cette devise.'); };
+function localizedSettingsError(message, english=$('language')?.value==='en') {
+  if(!english)return message;
+  const translations={
+    'Impossible de charger les réglages.':'Could not load settings.','Enregistrement impossible.':'Could not save settings.',
+    'Contrôle des documents impossible.':'Could not check the saved documents.','Contrôle des documents impossible':'Could not check the saved documents.',
+    'Mise à jour des documents impossible.':'Could not update the documents.','Impossible de suivre la tâche en arrière-plan.':'Could not follow the background task.',
+    'Le test SMTP a échoué.':'The SMTP test failed.','Téléversement refusé.':'Upload rejected.',
+    'Le fichier dépasse la limite de 5 Mo.':'The file exceeds the 5 MB limit.',
+    'Saisissez une adresse e-mail valide pour recevoir le test.':'Enter a valid recipient email address.',
+    'Enregistrez une adresse d’expéditeur valide dans les paramètres SMTP.':'Save a valid sender address in the SMTP settings.',
+    'Téléversement impossible.':'Upload failed.','Formats acceptés : PNG, JPEG et WebP. Les fichiers SVG et GIF ne sont pas acceptés.':'Supported formats: PNG, JPEG and WebP. SVG and GIF files are not accepted.',
+    'La facture de machine ne peut pas dépasser 10 Mo.':'A machine invoice cannot exceed 10 MB.','Le fichier PDF est invalide.':'The PDF file is invalid.',
+    'Formats acceptés : PDF, JPEG, PNG ou WebP.':'Supported formats: PDF, JPEG, PNG or WebP.','La facture de machine est introuvable.':'Machine invoice not found.',
+    'Vérifiez les machines, catalogues et tarifs configurés.':'Check the configured printers, catalogues and rates.',
+    'Ajoutez au moins une machine.':'Add at least one printer.','Devise non prise en charge.':'Currency is not supported.',
+    'Aucun taux BCE disponible pour cette devise. Actualisez d’abord les sources.':'No ECB rate is available for this currency. Refresh the sources first.',
+    'Langue non prise en charge.':'Language is not supported.','Le fuseau horaire ne peut dépasser 80 caractères.':'The time zone cannot exceed 80 characters.',
+    'Fuseau horaire invalide; utilisez un identifiant IANA tel que Europe/Brussels ou UTC.':'Invalid time zone; use an IANA identifier such as Europe/Brussels or UTC.',
+    'Le délai de paiement doit être compris entre 0 et 365 jours.':'Payment terms must be between 0 and 365 days.',
+    'L’adresse e-mail de contact est invalide.':'The contact email address is invalid.','Le numéro de téléphone de contact est invalide.':'The contact phone number is invalid.',
+    'Le domaine public doit être une origine HTTPS sans chemin, identifiants, paramètres ou fragment.':'The public domain must be an HTTPS origin without a path, credentials, query or fragment.',
+    'L’IBAN doit être complet et valide (contrôle IBAN incorrect).':'The IBAN is incomplete or invalid (IBAN checksum failed).',
+    'La TVA par défaut doit être comprise entre 0 et 100 %.':'Default VAT must be between 0 and 100%.',
+    'Le taux d’échec par défaut doit être compris entre 0 et 99 %.':'The default failure rate must be between 0 and 99%.',
+    'Le préfixe de devis doit contenir au plus 24 caractères (lettres, chiffres, tiret ou souligné).':'The quote prefix can contain up to 24 letters, numbers, hyphens or underscores.',
+    'Le préfixe de facture doit contenir de 1 à 24 caractères (lettres, chiffres, tiret ou souligné).':'The invoice prefix must contain 1 to 24 letters, numbers, hyphens or underscores.',
+    'Le fournisseur d’authentification doit être local, Authentik ou OIDC.':'The authentication provider must be Local, Authentik or OIDC.',
+    'Ajoutez l’adresse ou le réseau du proxy Authentik avant d’activer ce mode.':'Add the Authentik proxy address or network before enabling this mode.',
+    'Ajoutez au moins un réseau IP avant d’activer la restriction de l’administrateur local.':'Add at least one IP network before restricting local Admin access.',
+    'Saisissez l’URL HTTPS du document OIDC well-known de Synology SSO.':'Enter the HTTPS well-known URL for Synology SSO OIDC.',
+    'Saisissez un Application ID OIDC valide.':'Enter a valid OIDC Application ID.',
+    'Enregistrez le secret client OIDC avant d’activer ce fournisseur.':'Save the OIDC client secret before enabling this provider.',
+    'Vérifiez le port et le mode de sécurité SMTP.':'Check the SMTP port and security mode.',
+    'L’adresse e-mail d’expédition est invalide.':'The sender email address is invalid.',
+    'Vérifiez l’adresse e-mail et le PDF de la facture.':'Check the email address and invoice PDF.',
+    'La file Redis est indisponible; migration non lancée.':'The Redis queue is unavailable; migration was not started.',
+    'La tâche a échoué. Consultez les journaux du worker.':'The task failed. Check the worker logs.',
+    'La tâche prend trop de temps. Elle continue en arrière-plan; consultez son état plus tard.':'The task is taking longer than expected. It continues in the background; check its status later.'
+  };
+  return translations[message]||window.radisTranslateAuthError?.(message,'en')||message;
+}
+const field = (label, value, type = 'text', step = '') => {
+  const wrapper = document.createElement('label'); wrapper.textContent = label;
+  const input = document.createElement('input'); input.type = type; input.value = value ?? '';
+  if (type === 'number') { input.min = '0'; input.step = step || '0.01'; }
+  wrapper.append(input); return {wrapper, input};
+};
+const removeButton = row => { const button = document.createElement('button'); button.type = 'button'; button.className = 'button button-light remove-setting'; button.textContent = 'Supprimer'; button.onclick = () => row.remove(); return button; };
+
+function renderCatalogs() {
+  const host = $('catalog-list'); host.replaceChildren();
+  for (const source of settings.catalog_sources) {
+    const row = document.createElement('div'); row.className = 'settings-row catalog-row'; row.dataset.id = source.id || '';
+    const name = field('Nom du catalogue', source.name); const url = field('URL du catalogue', source.url);
+    const enabled = field('Actif', '', 'checkbox'); enabled.input.checked = source.enabled !== false;
+    row.append(name.wrapper, url.wrapper, enabled.wrapper, removeButton(row)); host.append(row);
+  }
+}
+function renderTariffs() {
+  const host = $('tariff-list'); host.replaceChildren();
+  for (const tariff of settings.manual_tariffs) {
+    const row = document.createElement('div'); row.className = 'settings-row tariff-row'; row.dataset.id = tariff.id || '';
+    row.append(field('Pays', tariff.country).wrapper, field('Région', tariff.region).wrapper, field(`Prix ${$('currency')?.value || 'EUR'}/kWh`, Number(tariff.price_eur_kwh||0)*fx(), 'number', '0.001').wrapper, removeButton(row)); host.append(row);
+  }
+}
+function readDefaultFeeTemplates(rate=fx()) {
+  return [...document.querySelectorAll('.default-fee-row')].map(row => ({
+    name:row.querySelector('.default-fee-name').value.trim(),
+    price_eur:Number(row.querySelector('.default-fee-price').value||0)/rate
+  }));
+}
+function renderDefaultFees(rows=settings.app_settings.custom_fee_templates||[]) {
+  const host=$('default-fee-list');host.replaceChildren();
+  const en=$('language').value==='en',currency=$('currency').value||'EUR';
+  for(const fee of rows){
+    const row=document.createElement('div');row.className='settings-row default-fee-row';
+    const name=field(en?'Fee name':'Nom du frais',fee.name||'');name.input.className='default-fee-name';name.input.maxLength=200;
+    const price=field(`${en?'Price':'Prix'} (${currency})`,Number(fee.price_eur||0)*fx(),'number','0.01');price.input.className='default-fee-price';
+    row.append(name.wrapper,price.wrapper,removeButton(row));host.append(row);
+  }
+}
+function renderMachines() {
+  const host = $('machine-list'); host.replaceChildren();
+  for (const [name, machine] of Object.entries(settings.machines)) {
+    const row = document.createElement('div'); row.className = 'settings-row machine-row'; row.dataset.name = name;
+    const nameField = field('Nom', name); nameField.input.dataset.machineField = 'name';
+    const powerField = field('Puissance moyenne (W)', machine.power_w, 'number', '1'); powerField.input.dataset.machineField = 'power_w';
+    const purchaseField = field(`Prix achat (${$('currency')?.value || 'EUR'})`, Number(machine.purchase_eur||0)*fx(), 'number', '1'); purchaseField.input.dataset.machineField = 'purchase_eur';
+    const lifeField = field('Durée de vie (h)', machine.life_hours, 'number', '100'); lifeField.input.dataset.machineField = 'life_hours';
+    const maintenanceField = field(`Entretien (${$('currency')?.value || 'EUR'}/h)`, Number(machine.maintenance_eur_h||0)*fx(), 'number', '0.01'); maintenanceField.input.dataset.machineField = 'maintenance_eur_h';
+    const serial = field('N° de série', machine.serial_number || '');
+    serial.input.dataset.machineField = 'serial_number';
+    const invoice = document.createElement('div'); invoice.className = 'machine-invoice-setting';
+    const invoiceLabel = document.createElement('label'); invoiceLabel.textContent = 'Facture d’achat';
+    const invoiceInput = document.createElement('input'); invoiceInput.type = 'file'; invoiceInput.accept = 'application/pdf,image/jpeg,image/png,image/webp';
+    invoiceInput.addEventListener('change', async () => {
+      const file = invoiceInput.files?.[0]; if (!file) return;
+      if (file.size > 10*1024*1024) { invoiceLabel.append(document.createTextNode(' · 10 Mo maximum')); invoiceInput.value=''; return; }
+      const form = new FormData(); form.append('machine', row.dataset.name); form.append('file', file);
+      try {
+        const response = await fetch('/api/settings/machine-invoice', {method:'POST',body:form}); const result=await response.json();
+        if(!response.ok)throw new Error(localizedSettingsError(result.detail||'Téléversement impossible.',en));
+        settings.machines[name] = {...settings.machines[name], invoice_storage_key:result.storage_key, invoice_original_name:result.filename, invoice_url:result.url};
+        let link=invoice.querySelector('a'); if(!link){link=document.createElement('a');invoice.append(link);} link.href=result.url;link.textContent=result.filename;link.target='_blank';link.rel='noopener';
+      } catch(error) { invoiceLabel.append(document.createTextNode(` · ${localizedSettingsError(error.message,$('language').value==='en')}`)); }
+      finally { invoiceInput.value=''; }
+    });
+    invoice.append(invoiceLabel,invoiceInput);
+    if(machine.invoice_url){const link=document.createElement('a');link.href=machine.invoice_url;link.textContent=machine.invoice_original_name||'Voir la facture';link.target='_blank';link.rel='noopener';invoice.append(link);}
+    row.append(nameField.wrapper, powerField.wrapper, purchaseField.wrapper, lifeField.wrapper,
+      maintenanceField.wrapper, serial.wrapper, invoice, removeButton(row)); host.append(row);
+  }
+}
+function readRows(selector, type) {
+  return [...document.querySelectorAll(selector)].map(row => {
+    const inputs = [...row.querySelectorAll('input')];
+    if (type === 'catalog') return {id: row.dataset.id, name: inputs[0].value.trim(), url: inputs[1].value.trim(), enabled: inputs[2].checked};
+    if (type === 'tariff') return {id: row.dataset.id, country: inputs[0].value.trim(), region: inputs[1].value.trim(), price_eur_kwh: Number(inputs[2].value)/fx()};
+    const previous=settings.machines[row.dataset.name]||{};
+    const value=key=>row.querySelector(`[data-machine-field="${key}"]`)?.value||'';
+    return {name:value('name').trim(), machine: {power_w:Number(value('power_w')), purchase_eur:Number(value('purchase_eur'))/fx(), life_hours:Number(value('life_hours')), maintenance_eur_h:Number(value('maintenance_eur_h'))/fx(), serial_number:value('serial_number').trim(), invoice_storage_key:previous.invoice_storage_key||'', invoice_original_name:previous.invoice_original_name||''}};
+  });
+}
+function syncAuthControls() {
+  const provider=$('auth-provider').value,authentik=provider==='authentik',oidc=provider==='oidc',external=authentik||oidc;
+  $('local-admin-fallback-enabled').checked=true;$('local-admin-fallback-enabled').disabled=true;
+  $('authentik-config').classList.toggle('hidden',!authentik);
+  $('oidc-config').classList.toggle('hidden',!oidc);
+  $('local-admin-fallback-settings').classList.toggle('hidden',!external);
+  $('local-user-create-controls').classList.toggle('hidden',external&&!$('local-admin-fallback-enabled').checked);
+  const en=$('language').value==='en';
+  $('auth-provider-description').textContent=authentik?(en?'Authentik supplies identity and groups through the trusted reverse proxy.':'Authentik transmet l’identité et les groupes par le proxy inverse de confiance.'):oidc?(en?'Synology SSO or another OpenID Connect provider authenticates users and supplies group claims.':'Synology SSO ou un autre fournisseur OpenID Connect authentifie les utilisateurs et transmet leurs groupes.'):(en?'Users and passwords are managed in this application.':'Les utilisateurs et leurs mots de passe sont gérés dans cette application.');
+  $('local-user-description').textContent=external?(en?'Local Admin accounts remain available for recovery. Only local accounts with the Admin group may sign in while SSO is active.':'Les comptes Admin locaux restent disponibles en secours. Seuls les comptes locaux du groupe Admin peuvent se connecter quand le SSO est actif.'):(en?'There is no public registration. New accounts must change their temporary password at first sign-in.':'Il n’y a pas d’inscription publique. Les nouveaux comptes doivent changer leur mot de passe temporaire à la première connexion.');
+  document.querySelectorAll('[name="new-user-roles"]').forEach(input=>{input.disabled=external&&input.value!=='admin';if(external&&input.value!=='admin')input.checked=false;});
+  $('oidc-secret-status').textContent=settings.app_settings.oidc_client_secret_saved?(en?'An OIDC client secret is encrypted and saved.':'Un secret client OIDC est chiffré et enregistré.'):(en?'No OIDC client secret saved.':'Aucun secret client OIDC enregistré.');
+  loadUsers();
+}
+const roleLabel=role=>({admin:'Admin',quotes:$('language')?.value==='en'?'Quotes':'Devis',billing:$('language')?.value==='en'?'Billing':'Facturation',stock:$('language')?.value==='en'?'Stock management':'GestionStock',budget:'Budget'}[role]||role);
+function countryLabel(code,en){if(!code)return'';try{return `${new Intl.DisplayNames([en?'en':'fr'],{type:'region'}).of(code)} (${code})`;}catch{return code;}}
+const roleChoices=[['quotes','Devis'],['billing','Facturation'],['budget','Budget'],['admin','Admin'],['stock','GestionStock']];
+function roleCheckboxes(selected=[], disabledRoles=[], className='role-checkboxes'){
+  const fieldset=document.createElement('fieldset');fieldset.className=className;
+  const legend=document.createElement('legend');legend.textContent=$('language')?.value==='en'?'Groups':'Groupes';fieldset.append(legend);
+  for(const [value] of roleChoices){const label=document.createElement('label');const checkbox=document.createElement('input');checkbox.type='checkbox';checkbox.value=value;checkbox.checked=selected.includes(value);checkbox.disabled=disabledRoles.includes(value);label.append(checkbox,document.createTextNode(` ${roleLabel(value)}`));fieldset.append(label);}
+  return fieldset;
+}
+async function loadUsers() {
+  const host=$('local-user-list'); if(!host)return;
+  const en=$('language').value==='en';
+  try{
+    const response=await fetch('/api/auth/users'),users=await response.json();if(!response.ok)throw new Error(users.detail||'Impossible de charger les comptes.');
+    host.replaceChildren();
+    if(!users.length){host.textContent=en?'No local accounts.':'Aucun compte local.';return;}
+    for(const user of users){
+      const row=document.createElement('div');row.className='local-user-row';
+      const identity=document.createElement('div');identity.className='user-identity';const name=document.createElement('b');name.textContent=`${user.display_name} (${user.username})`;const state=document.createElement('small');state.textContent=user.enabled?(en?'Enabled':'Actif'):(en?'Disabled':'Désactivé');if(user.must_change_password)state.textContent+=en?' · password change required':' · changement de mot de passe requis';const activity=document.createElement('small');activity.textContent=user.last_login_at?`${en?'Last login':'Dernière connexion'}: ${(window.radisFormatDate?window.radisFormatDate(user.last_login_at,{dateStyle:'short',timeStyle:'short'}):new Date(user.last_login_at).toLocaleString(en?'en-GB':'fr-BE'))}${user.last_ip?` · IP ${user.last_ip}`:''}${user.country_code?` · ${countryLabel(user.country_code,en)}`:''}${user.provider&&user.provider!=='local'?` · ${user.provider}`:''}`:(en?'Never signed in':'Jamais connecté');identity.append(name,state,activity);
+      if(user.managed_by_sso){state.textContent=en?`Managed by ${user.provider}`:`Géré par ${user.provider}`;row.append(identity);host.append(row);continue;}
+      const display=document.createElement('input');display.value=user.display_name;display.maxLength=120;display.setAttribute('aria-label',en?'Display name':'Nom affiché');
+      const self=window.radisAuth?.user?.username===user.username;
+      const roles=roleCheckboxes(user.roles||[user.role],self&&user.roles?.includes('admin')?['admin']:[],'role-checkboxes user-role-checkboxes');roles.setAttribute('aria-label',en?'Groups':'Groupes');
+      const enabled=document.createElement('input');enabled.type='checkbox';enabled.checked=user.enabled;enabled.setAttribute('aria-label',en?'Active account':'Compte actif');
+      if(self)enabled.disabled=true;
+      const saveButton=document.createElement('button');saveButton.type='button';saveButton.className='button button-light';saveButton.textContent=en?'Save':'Enregistrer';saveButton.onclick=async()=>{saveButton.disabled=true;try{const selectedRoles=[...roles.querySelectorAll('input:checked')].map(input=>input.value);const result=await fetch(`/api/auth/users/${encodeURIComponent(user.username)}`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({display_name:display.value.trim(),roles:selectedRoles,enabled:enabled.checked})});const body=await result.json();if(!result.ok)throw new Error(body.detail||'Modification impossible.');$('users-status').textContent=en?'Account updated.':'Compte mis à jour.';await loadUsers();}catch(error){$('users-status').textContent=error.message;}finally{saveButton.disabled=false;}};
+      const resetButton=document.createElement('button');resetButton.type='button';resetButton.className='history-link';resetButton.textContent=en?'Reset password':'Réinitialiser le mot de passe';resetButton.disabled=self;resetButton.onclick=async()=>{const password=window.prompt(en?'Enter a temporary password with at least 12 characters.':'Saisissez un mot de passe temporaire d’au moins 12 caractères.');if(password===null)return;if(password.length<12){$('users-status').textContent=en?'Use at least 12 characters.':'Le mot de passe temporaire doit contenir au moins 12 caractères.';return;}try{const result=await fetch(`/api/auth/users/${encodeURIComponent(user.username)}/reset-password`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password})});const body=await result.json();if(!result.ok)throw new Error(body.detail||'Réinitialisation impossible.');$('users-status').textContent=en?'Temporary password set; the user must change it at next sign-in.':body.message;await loadUsers();}catch(error){$('users-status').textContent=error.message;}};
+      const deleteButton=document.createElement('button');deleteButton.type='button';deleteButton.className='history-link history-delete';deleteButton.textContent=en?'Delete':'Supprimer';deleteButton.disabled=self;deleteButton.onclick=async()=>{if(!window.confirm(en?`Delete account ${user.username}?`:`Supprimer le compte ${user.username} ?`))return;try{const result=await fetch(`/api/auth/users/${encodeURIComponent(user.username)}`,{method:'DELETE'});const body=await result.json();if(!result.ok)throw new Error(body.detail||'Suppression impossible.');$('users-status').textContent=en?'Account deleted.':'Compte supprimé.';await loadUsers();}catch(error){$('users-status').textContent=error.message;}};
+      row.append(identity,display,roles,enabled,saveButton,resetButton,deleteButton);host.append(row);
+    }
+  }catch(error){host.textContent=error.message;}
+}
+function selectSettingsTab(key, focus=false){
+  const buttons=[...document.querySelectorAll('[data-settings-tab]')];
+  if(!buttons.some(button=>button.dataset.settingsTab===key))key='quotes';
+  for(const button of buttons){const selected=button.dataset.settingsTab===key;button.setAttribute('aria-selected',String(selected));button.tabIndex=selected?0:-1;const panel=$(button.getAttribute('aria-controls'));panel.hidden=!selected;panel.classList.toggle('hidden',!selected);if(selected&&focus)button.focus();}
+  try{localStorage.setItem('radis-settings-tab',key);}catch{}
+  if(key==='system'&&settingsLoaded)loadBackgroundJobs();
+}
+function initSettingsTabs(){
+  const buttons=[...document.querySelectorAll('[data-settings-tab]')];
+  buttons.forEach((button,index)=>{button.addEventListener('click',()=>selectSettingsTab(button.dataset.settingsTab));button.addEventListener('keydown',event=>{if(!['ArrowLeft','ArrowRight','Home','End'].includes(event.key))return;event.preventDefault();const next=event.key==='Home'?0:event.key==='End'?buttons.length-1:(index+(event.key==='ArrowRight'?1:-1)+buttons.length)%buttons.length;selectSettingsTab(buttons[next].dataset.settingsTab,true);});});
+  let preferred='quotes';try{preferred=localStorage.getItem('radis-settings-tab')||preferred;}catch{}selectSettingsTab(preferred);
+}
+async function init() {
+  initSettingsTabs();
+  try {
+    await window.radisAuthReady;
+    settings = await (await fetch('/api/settings')).json();
+    settingsLoaded = true;
+    settings.catalog_sources ||= []; settings.manual_tariffs ||= [];
+    settings.app_settings ||= {};
+    const app = settings.app_settings;
+    $('auth-provider').value=app.auth_provider||'local';$('authentik-proxies').value=(app.authentik_trusted_proxy_cidrs||[]).join('\n');
+    $('authentik-username-header').value=app.authentik_username_header||'X-authentik-username';$('authentik-groups-header').value=app.authentik_groups_header||'X-authentik-groups';
+    $('authentik-admin-group').value=app.authentik_admin_group||'Admin';$('authentik-quotes-group').value=app.authentik_quotes_group||'Devis';$('authentik-billing-group').value=app.authentik_billing_group||'Facturation';
+    $('authentik-stock-group').value=app.authentik_stock_group||'GestionStock';$('authentik-budget-group').value=app.authentik_budget_group||'Budget';$('authentik-country-header').value=app.authentik_country_header||'X-GeoIP-Country-Code';
+    $('oidc-well-known-url').value=app.oidc_well_known_url||'';$('oidc-client-id').value=app.oidc_client_id||'';$('oidc-groups-claim').value=app.oidc_groups_claim||'groups';
+    $('oidc-admin-group').value=app.oidc_admin_group||'Admin';$('oidc-quotes-group').value=app.oidc_quotes_group||'Devis';$('oidc-billing-group').value=app.oidc_billing_group||'Facturation';$('oidc-stock-group').value=app.oidc_stock_group||'GestionStock';$('oidc-budget-group').value=app.oidc_budget_group||'Budget';$('oidc-scope').value=app.oidc_scope||'openid profile email groups';$('oidc-secret-status').textContent=app.oidc_client_secret_saved?'Un secret client OIDC est chiffré et enregistré.':'Aucun secret client OIDC enregistré.';
+    $('local-admin-fallback-enabled').checked=app.local_admin_fallback_enabled!==false;$('local-admin-ip-restriction-enabled').checked=Boolean(app.local_admin_ip_restriction_enabled);$('local-admin-allowed-cidrs').value=(app.local_admin_allowed_cidrs||[]).join('\n');
+    $('currency').value = app.currency || 'EUR'; $('language').value = app.language || 'fr';
+    for (const option of $('currency').options) option.disabled = option.value !== 'EUR' && !settings.currency_rates?.rates?.[option.value];
+    $('quote-title').value = app.quote_title || 'Devis — Impression 3D'; $('quote-prefix').value = app.quote_prefix ?? 'RADIS';
+    $('invoice-title').value = app.invoice_title || 'Facture — Impression 3D'; $('invoice-prefix').value = app.invoice_prefix || 'RADIS-F';
+    $('payment-terms-days').value = app.payment_terms_days ?? 30; $('legal-name').value = app.legal_name || app.site_title || 'RADIS Laboratory';
+    $('legal-address').value = app.legal_address || ''; $('legal-vat-number').value = app.legal_vat_number || '';
+    $('payment-iban').value = app.payment_iban || '';
+    $('default-vat').value = app.default_vat ?? 21; $('default-labor-rate').value=Number(app.default_labor_eur_h??15)*fx();$('default-failure-rate').value=app.default_failure_rate??5;$('default-validity').value = app.default_validity || '30 jours';
+    app.custom_fee_templates=Array.isArray(app.custom_fee_templates)?app.custom_fee_templates:[];
+    $('site-title').value = app.site_title || 'RADIS Laboratory'; $('page-title').value = app.page_title || 'Calculateur impression 3D';
+    $('time-zone').value=app.time_zone||'Europe/Brussels';$('public-base-url').value=app.public_base_url||'';$('guest-link-days').value=app.guest_link_days||90;
+    $('ui-font-body').value=app.ui_font_body_px??16;$('ui-font-small').value=app.ui_font_small_px??11;$('ui-font-table').value=app.ui_font_table_px??10;$('ui-font-title').value=app.ui_font_title_px??26;$('ui-content-width').value=app.ui_content_width_px??1460;$('ui-density').value=app.ui_density||'standard';
+    $('contact-email').value=app.contact_email||'';$('contact-phone').value=app.contact_phone||'';$('contact-website').value=app.contact_website||'';
+    $('stock-label-printer-name').value=app.stock_label_printer_name||'';$('stock-qr-label-mm').value=app.stock_qr_label_mm||24;$('stock-label-width-mm').value=app.stock_label_width_mm||54;$('stock-label-height-mm').value=app.stock_label_height_mm||17;
+    $('currency-rate-status').textContent = currencyRateMessage();
+    applyBranding(app);
+    renderCatalogs(); renderTariffs(); renderMachines(); renderDefaultFees(); applyLocale($('language').value);
+    const smtp = settings.smtp || {};
+    $('smtp-host').value = smtp.host || ''; $('smtp-port').value = smtp.port || 587; $('smtp-security').value = smtp.security || 'starttls';
+    $('smtp-username').value = smtp.username || ''; $('smtp-sender-email').value = smtp.sender_email || ''; $('smtp-sender-name').value = smtp.sender_name || 'RADIS Laboratory';
+    $('smtp-password-status').textContent = smtp.password_saved ? 'Un mot de passe SMTP est enregistré.' : 'Aucun mot de passe enregistré.';
+    syncAuthControls();
+    await loadUsers();
+    await refreshDocumentMaintenance();
+    await loadBackgroundJobs();
+  } catch { $('settings-status').textContent = 'Impossible de charger les réglages.'; }
+  $('add-catalog').onclick = () => { settings.catalog_sources = readRows('.catalog-row', 'catalog'); settings.catalog_sources.push({id: crypto.randomUUID(), name:'', url:'', enabled:true}); renderCatalogs(); applyLocale($('language').value||'fr'); };
+  $('add-tariff').onclick = () => { settings.manual_tariffs = readRows('.tariff-row', 'tariff'); settings.manual_tariffs.push({id:crypto.randomUUID(),country:'',region:'',price_eur_kwh:0}); renderTariffs(); applyLocale($('language').value||'fr'); };
+  $('add-default-fee').onclick = () => { settings.app_settings.custom_fee_templates=readDefaultFeeTemplates();settings.app_settings.custom_fee_templates.push({name:'',price_eur:0});renderDefaultFees();applyLocale($('language').value||'fr'); };
+  $('add-machine').onclick = () => { settings.machines = Object.fromEntries(readRows('.machine-row', 'machine').map(item => [item.name, item.machine])); const machine = Object.keys(settings.machines).length + 1; settings.machines[`Nouvelle machine ${machine}`] = {power_w:0,purchase_eur:0,life_hours:1,maintenance_eur_h:0}; renderMachines(); applyLocale($('language').value||'fr'); };
+  $('logo-file').addEventListener('change', () => uploadAsset('logo'));
+  $('favicon-file').addEventListener('change', () => uploadAsset('favicon'));
+  $('save-settings').onclick = save;
+  $('update-documents').onclick = migrateDocuments;
+  $('run-health-check').onclick = runSystemHealthCheck;
+  $('refresh-background-jobs').onclick = loadBackgroundJobs;
+  $('test-smtp').onclick = testSmtp;
+  $('auth-provider').onchange=syncAuthControls;
+  $('local-admin-fallback-enabled').onchange=syncAuthControls;
+  $('user-form').addEventListener('submit',async event=>{event.preventDefault();const button=event.currentTarget.querySelector('button[type=submit]');button.disabled=true;try{const roles=[...event.currentTarget.querySelectorAll('[name="new-user-roles"]:checked')].map(input=>input.value);const response=await fetch('/api/auth/users',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:$('new-username').value.trim(),display_name:$('new-display-name').value.trim(),roles,password:$('new-user-password').value})});const result=await response.json();if(!response.ok)throw new Error(result.detail||'Création impossible.');$('users-status').textContent=$('language').value==='en'?`Account ${result.username} created. A password change is required at first sign-in.`:`Compte ${result.username} créé. Changement du mot de passe requis à la première connexion.`;$('user-form').reset();await loadUsers();}catch(error){$('users-status').textContent=error.message;}finally{button.disabled=false;}});
+  $('currency').onchange = () => { const previousRate=Number(settings.currency_rates?.rates?.[settings.app_settings.currency||'EUR']||1);settings.app_settings.default_labor_eur_h=Number($('default-labor-rate').value||0)/previousRate;settings.app_settings.custom_fee_templates=readDefaultFeeTemplates(previousRate);settings.app_settings.currency=$('currency').value;$('default-labor-rate').value=Number(settings.app_settings.default_labor_eur_h||0)*fx();renderTariffs();renderMachines();renderDefaultFees();applyLocale($('language').value||'fr');$('currency-rate-status').textContent=currencyRateMessage(); };
+  $('language').onchange = () => {settings.app_settings.custom_fee_templates=readDefaultFeeTemplates();applyLocale($('language').value);renderDefaultFees(settings.app_settings.custom_fee_templates);$('currency-rate-status').textContent=currencyRateMessage();syncAuthControls();loadUsers();refreshDocumentMaintenance();loadBackgroundJobs();if(lastHealthCheck)runSystemHealthCheck();};
+  window.setInterval(()=>{if(document.visibilityState==='visible'&&!$('settings-panel-system').hidden)loadBackgroundJobs();},10000);
+}
+async function refreshDocumentMaintenance() {
+  const status=$('document-maintenance-status'), button=$('update-documents');
+  if(!status||!button)return null;
+  button.disabled=true;
+  try{
+    const response=await fetch('/api/documents/maintenance');const state=await response.json();
+    if(!response.ok)throw new Error(state.detail||'Contrôle des documents impossible.');
+    const en=$('language').value==='en';const quoteCount=Number(state.outdated_quote_count||0),invoiceCount=Number(state.outdated_invoice_count||0);
+    button.dataset.quotes=String(quoteCount);button.dataset.invoices=String(invoiceCount);
+    button.textContent=en?'Update existing quotes and invoices':'Mettre à jour les devis et factures existants';
+    if(!state.outdated_count)status.textContent=en?'All readable quotes and invoices already use the current PDF formats.':'Tous les devis et factures lisibles utilisent déjà le format PDF actuel.';
+    else status.textContent=en?`${quoteCount} quote PDF(s) and ${invoiceCount} invoice PDF(s) need an update. Previous PDFs will be archived.`:`${quoteCount} devis et ${invoiceCount} factures doivent être mis à jour. Les anciens PDF seront archivés.`;
+    if(state.invoice_update_requires_iban)status.textContent+=en?' Save a valid IBAN to update the invoices. Quote PDFs can still be updated.':' Enregistrez un IBAN valide pour mettre à jour les factures. Les devis peuvent tout de même être mis à jour.';
+    if(Number(state.unreadable_count||0))status.textContent+=en?` ${state.unreadable_count} document file(s) could not be read.`:` ${state.unreadable_count} fichier(s) de document sont illisibles.`;
+    if(Number(state.newer_version_count||0))status.textContent+=en?` ${state.newer_version_count} document(s) use a newer format and will be left unchanged.`:` ${state.newer_version_count} document(s) utilisent un format plus récent et ne seront pas modifiés.`;
+    button.disabled=!state.can_update;
+    return state;
+  }catch(error){status.textContent=error.message;button.disabled=true;button.dataset.quotes='0';button.dataset.invoices='0';return null;}
+}
+async function waitForBackgroundJob(jobId, onProgress) {
+  const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+  for(let attempt=0;attempt<1800;attempt++){
+    await pause(1000);
+    const response=await fetch(`/api/jobs/${encodeURIComponent(jobId)}`),job=await response.json();
+    if(!response.ok)throw new Error(job.detail||'Impossible de suivre la tâche en arrière-plan.');
+    if(job.status==='finished')return job.result||{};
+    if(job.status==='failed'||job.status==='stopped'||job.status==='canceled')throw new Error(job.error||($('language').value==='en'?'The task failed.':'La tâche a échoué.'));
+    onProgress?.(job.status);
+  }
+  throw new Error('La tâche prend trop de temps. Elle continue en arrière-plan; consultez son état plus tard.');
+}
+function renderSystemHealth(result) {
+  const host=$('health-check-results'),status=$('health-check-status'),en=$('language').value==='en';
+  host.replaceChildren();
+  if(!result){status.textContent=en?'No check has been run.':'Aucun contrôle lancé.';return;}
+  const checkedAt=window.radisFormatDate?window.radisFormatDate(result.checked_at,{dateStyle:'short',timeStyle:'short'}):new Date(result.checked_at).toLocaleString(en?'en-GB':'fr-BE');
+  status.textContent=en?`Checked at ${checkedAt} · application v${result.version}`:`Contrôlé le ${checkedAt} · application v${result.version}`;
+  const names=en?{database:'PostgreSQL database',settings:'Application settings',documents:'Saved documents',worker:'Background worker'}:{database:'Base PostgreSQL',settings:'Réglages applicatifs',documents:'Documents enregistrés',worker:'Worker en arrière-plan'};
+  const states=en?{ok:'OK',warning:'Warning',error:'Error',not_applicable:'Not applicable'}:{ok:'OK',warning:'Avertissement',error:'Erreur',not_applicable:'Sans objet'};
+  for(const [key,check] of Object.entries(result.checks||{})){
+    const row=document.createElement('div');row.className='system-check-row';row.dataset.status=check.status||'error';
+    const name=document.createElement('b');name.textContent=names[key]||key;
+    const badge=document.createElement('span');badge.className='job-status';badge.dataset.status=check.status||'error';badge.textContent=states[check.status]||check.status;
+    const detail=document.createElement('p');detail.textContent=check.detail||'';
+    row.append(name,badge,detail);host.append(row);
+  }
+  const conclusion=document.createElement('p');conclusion.className=result.status==='error'?'job-error':'job-summary';
+  conclusion.textContent=result.status==='error'?(en?'The check found one or more issues. Review the rows above.':'Le contrôle a relevé un ou plusieurs problèmes. Consultez les lignes ci-dessus.'):result.status==='warning'?(en?'The check completed with warnings. Review the worker status.':'Le contrôle est terminé avec des avertissements. Vérifiez le worker.'):(en?'No blocking issues were found.':'Aucun problème bloquant détecté.');
+  host.prepend(conclusion);
+}
+async function runSystemHealthCheck() {
+  const button=$('run-health-check'),en=$('language').value==='en';button.disabled=true;
+  $('health-check-status').textContent=en?'Checking database, documents and settings…':'Contrôle de la base, des documents et des réglages…';
+  try{
+    const response=await fetch(`/api/system/health-check?language=${en?'en':'fr'}`),result=await response.json();
+    if(!response.ok)throw new Error(result.detail||'Contrôle impossible.');
+    lastHealthCheck=result;
+    renderSystemHealth(result);
+  }catch(error){$('health-check-status').textContent=localizedSettingsError(error.message,en);$('health-check-results').replaceChildren();}
+  finally{button.disabled=false;}
+}
+function jobDate(value,en){if(!value)return en?'not started':'non démarrée';try{return window.radisFormatDate?window.radisFormatDate(value,{dateStyle:'short',timeStyle:'short'}):new Date(value).toLocaleString(en?'en-GB':'fr-BE');}catch{return String(value);}}
+function renderBackgroundJobs(jobs) {
+  const host=$('background-jobs-list'),en=$('language').value==='en';host.replaceChildren();
+  if(!jobs?.length){host.textContent=en?'No recent background tasks.':'Aucune tâche récente.';return;}
+  const statuses=en?{queued:'Queued',started:'Running',deferred:'Deferred',scheduled:'Scheduled',finished:'Finished',failed:'Failed',stopped:'Stopped',canceled:'Canceled'}:{queued:'En attente',started:'En cours',deferred:'Différée',scheduled:'Planifiée',finished:'Terminée',failed:'Échec',stopped:'Arrêtée',canceled:'Annulée'};
+  for(const job of jobs){
+    const card=document.createElement('article');card.className='background-job';
+    const heading=document.createElement('div');heading.className='background-job-heading';
+    const title=document.createElement('h4');title.textContent=en?(job.task_kind==='catalog-refresh'?'Refresh catalogues, rates and currency':'Migrate document PDFs'):(job.task_label||'Tâche en arrière-plan');
+    const badge=document.createElement('span');badge.className='job-status';badge.dataset.status=job.partial?'partial':job.status;badge.textContent=job.partial?(en?'Partial':'Partielle'):(statuses[job.status]||job.status);
+    heading.append(title,badge);card.append(heading);
+    const meta=document.createElement('div');meta.className='background-job-meta';meta.textContent=`${en?'Queued':'Mise en file'}: ${jobDate(job.enqueued_at,en)} · ${en?'Started':'Début'}: ${jobDate(job.started_at,en)}${job.ended_at?` · ${en?'Ended':'Fin'}: ${jobDate(job.ended_at,en)}`:''}${job.retry_of?` · ${en?'Retry of':'Relance de'} ${job.retry_of}`:''}`;card.append(meta);
+    if(job.error){const error=document.createElement('p');error.className='job-error';error.textContent=`${en?'Error':'Erreur'}: ${job.error}`;card.append(error);}
+    const summary=job.summary||{};const summaryBits=[];
+    if(summary.catalog_count!==undefined)summaryBits.push(`${summary.catalog_count} ${en?'filament references':'références filament'}`);
+    if(summary.updated_quote_count!==undefined)summaryBits.push(`${summary.updated_quote_count} ${en?'quotes updated':'devis mis à jour'}`);
+    if(summary.updated_invoice_count!==undefined)summaryBits.push(`${summary.updated_invoice_count} ${en?'invoices updated':'factures mises à jour'}`);
+    if(summary.blocked_invoice_count)summaryBits.push(`${summary.blocked_invoice_count} ${en?'invoice(s) blocked':'facture(s) bloquée(s)'}`);
+    const errors=[...(summary.errors||[]),...(summary.failed_quotes||[]),...(summary.failed_invoices||[])].filter(Boolean);
+    if(errors.length)summaryBits.push(`${errors.slice(0,3).join(' · ')}${errors.length>3?' …':''}`);
+    const additionalErrors=Number(summary.errors_count||0)+Number(summary.failed_quotes_count||0)+Number(summary.failed_invoices_count||0)-errors.length;
+    if(additionalErrors>0)summaryBits.push(en?`${additionalErrors} more error(s)`:`${additionalErrors} autre(s) erreur(s)`);
+    if(summary.electricity_error)summaryBits.push(`CREG: ${summary.electricity_error}`);
+    if(summary.currency_error)summaryBits.push(`ECB: ${summary.currency_error}`);
+    if(summaryBits.length){const detail=document.createElement('p');detail.className='job-summary';detail.textContent=summaryBits.join(' · ');card.append(detail);}
+    if(job.retryable){const actions=document.createElement('div');actions.className='background-job-actions';const retry=document.createElement('button');retry.type='button';retry.className='button button-light';retry.textContent=en?'Retry task':'Relancer la tâche';retry.onclick=async()=>{retry.disabled=true;try{const response=await fetch(`/api/jobs/${encodeURIComponent(job.job_id)}/retry`,{method:'POST'}),result=await response.json();if(!response.ok)throw new Error(result.detail||'Relance impossible.');$('background-jobs-status').textContent=en?'Task queued again.':'Tâche remise en file.';await loadBackgroundJobs();}catch(error){$('background-jobs-status').textContent=error.message;retry.disabled=false;}};actions.append(retry);card.append(actions);}
+    host.append(card);
+  }
+}
+async function loadBackgroundJobs() {
+  const host=$('background-jobs-list'),status=$('background-jobs-status'),en=$('language').value==='en';if(!host||!status)return;
+  try{const response=await fetch('/api/jobs'),result=await response.json();if(!response.ok)throw new Error(result.detail||'Impossible de charger les tâches.');renderBackgroundJobs(result.jobs||[]);status.textContent=en?`${(result.jobs||[]).length} recent task(s) · history stored in Redis.`:`${(result.jobs||[]).length} tâche(s) récente(s) · historique conservé dans Redis.`;}
+  catch(error){host.replaceChildren();status.textContent=error.message;}
+}
+async function migrateDocuments() {
+  const button=$('update-documents'),quoteCount=Number(button.dataset.quotes||0),invoiceCount=Number(button.dataset.invoices||0),en=$('language').value==='en';
+  const count=quoteCount+invoiceCount;
+  if(count<1||button.disabled)return;
+  const prompt=en?`Update ${quoteCount} quote PDF(s) and ${invoiceCount} invoice PDF(s)? Previous PDFs will be kept in the archive.`:`Mettre à jour ${quoteCount} devis et ${invoiceCount} factures ? Les anciens PDF seront conservés dans les archives.`;
+  if(!window.confirm(prompt))return;
+  button.disabled=true;$('document-maintenance-status').textContent=en?'Updating archived quotes and invoices…':'Mise à jour des devis et factures archivés…';
+  try{
+    const response=await fetch('/api/documents/maintenance',{method:'POST'});const queued=await response.json();
+    if(!response.ok)throw new Error(queued.detail||'Mise à jour des documents impossible.');
+    const result=await waitForBackgroundJob(queued.job_id,status=>{$('document-maintenance-status').textContent=en?`Updating saved PDFs (${status})…`:`Mise à jour des PDF enregistrés (${status})…`;});
+    const remaining=await refreshDocumentMaintenance();
+    const message=en?`${result.updated_quote_count} quote(s) and ${result.updated_invoice_count} invoice(s) updated.`:`${result.updated_quote_count} devis et ${result.updated_invoice_count} factures mis à jour.`;
+    let details='';
+    const failed=Number(result.failed_quotes?.length||0)+Number(result.failed_invoices?.length||0);
+    if(failed)details+=en?` ${failed} document(s) could not be updated.`:` ${failed} document(s) n’ont pas pu être mis à jour.`;
+    const failures=[
+      ...(Array.isArray(result.failed_quotes)?result.failed_quotes:[]).map(item=>`${en?'Quote':'Devis'} ${item.number||''}: ${String(item.error||'unknown error').slice(0,240)}`),
+      ...(Array.isArray(result.failed_invoices)?result.failed_invoices:[]).map(item=>`${en?'Invoice':'Facture'} ${item.invoice_number||''}: ${String(item.error||'unknown error').slice(0,240)}`)
+    ];
+    if(failures.length)details+=` ${failures.slice(0,4).join(' · ')}${failures.length>4?(en?' · more errors are in the container logs.':' · autres erreurs dans les journaux du conteneur.'):''}`;
+    if(result.blocked_invoice_count)details+=en?` ${result.blocked_invoice_count} invoice(s) still need a valid saved IBAN.`:` ${result.blocked_invoice_count} facture(s) attendent un IBAN valide enregistré.`;
+    if(remaining?.outdated_count)details+=en?` ${remaining.outdated_count} document(s) still need an update.`:` Il reste ${remaining.outdated_count} document(s) à mettre à jour.`;
+    if(remaining?.unreadable_count)details+=en?` ${remaining.unreadable_count} unreadable file(s) were skipped.`:` ${remaining.unreadable_count} fichier(s) illisible(s) ont été ignorés.`;
+    if(remaining?.newer_version_count)details+=en?` ${remaining.newer_version_count} newer-format document(s) were left unchanged.`:` ${remaining.newer_version_count} document(s) au format plus récent sont restés inchangés.`;
+    $('document-maintenance-status').textContent=message+details;
+    await loadBackgroundJobs();
+  }catch(error){$('document-maintenance-status').textContent=error.message;button.disabled=false;await loadBackgroundJobs();}
+}
+async function save() {
+  const previousAuthProvider=settings.app_settings.auth_provider||'local';
+  const machines = {};
+  for (const item of readRows('.machine-row', 'machine')) { if (item.name) machines[item.name] = item.machine; }
+  const smtp = {host:$('smtp-host').value.trim(), port:Number($('smtp-port').value), security:$('smtp-security').value,
+    username:$('smtp-username').value.trim(), sender_email:$('smtp-sender-email').value.trim(), sender_name:$('smtp-sender-name').value.trim(),
+    password:$('smtp-password').value, clear_password:$('smtp-clear-password').checked};
+  const app_settings = {...settings.app_settings,quote_title:$('quote-title').value.trim(), quote_prefix:$('quote-prefix').value.trim(), invoice_title:$('invoice-title').value.trim(), invoice_prefix:$('invoice-prefix').value.trim(), payment_terms_days:Number($('payment-terms-days').value), legal_name:$('legal-name').value.trim(), legal_address:$('legal-address').value.trim(), legal_vat_number:$('legal-vat-number').value.trim(), payment_iban:$('payment-iban').value.replace(/\s+/g,'').toUpperCase(), default_vat:Number($('default-vat').value), default_labor_eur_h:Number($('default-labor-rate').value||0)/fx(), default_failure_rate:Number($('default-failure-rate').value||0), custom_fee_templates:readDefaultFeeTemplates(), default_validity:$('default-validity').value.trim(), site_title:$('site-title').value.trim(), page_title:$('page-title').value.trim(), time_zone:$('time-zone').value.trim(), public_base_url:$('public-base-url').value.trim(),guest_link_days:Number($('guest-link-days').value),contact_email:$('contact-email').value.trim(),contact_phone:$('contact-phone').value.trim(),contact_website:$('contact-website').value.trim(), logo_url:settings.app_settings.logo_url||'/static/logo.svg', favicon_url:settings.app_settings.favicon_url||'/static/favicon.svg', currency:$('currency').value, language:$('language').value,
+    ui_font_body_px:Number($('ui-font-body').value),ui_font_small_px:Number($('ui-font-small').value),ui_font_table_px:Number($('ui-font-table').value),ui_font_title_px:Number($('ui-font-title').value),ui_content_width_px:Number($('ui-content-width').value),ui_density:$('ui-density').value,
+    auth_provider:$('auth-provider').value,authentik_trusted_proxy_cidrs:$('authentik-proxies').value.split(/\r?\n/).map(value=>value.trim()).filter(Boolean),authentik_username_header:$('authentik-username-header').value.trim(),authentik_groups_header:$('authentik-groups-header').value.trim(),authentik_admin_group:$('authentik-admin-group').value.trim(),authentik_quotes_group:$('authentik-quotes-group').value.trim(),authentik_billing_group:$('authentik-billing-group').value.trim(),authentik_stock_group:$('authentik-stock-group').value.trim(),authentik_budget_group:$('authentik-budget-group').value.trim(),authentik_country_header:$('authentik-country-header').value.trim(),oidc_well_known_url:$('oidc-well-known-url').value.trim(),oidc_client_id:$('oidc-client-id').value.trim(),oidc_client_secret:$('oidc-client-secret').value,clear_oidc_client_secret:$('oidc-secret-clear').checked,oidc_groups_claim:$('oidc-groups-claim').value.trim(),oidc_admin_group:$('oidc-admin-group').value.trim(),oidc_quotes_group:$('oidc-quotes-group').value.trim(),oidc_billing_group:$('oidc-billing-group').value.trim(),oidc_stock_group:$('oidc-stock-group').value.trim(),oidc_budget_group:$('oidc-budget-group').value.trim(),oidc_scope:$('oidc-scope').value.trim(),local_admin_fallback_enabled:$('local-admin-fallback-enabled').checked,local_admin_ip_restriction_enabled:$('local-admin-ip-restriction-enabled').checked,local_admin_allowed_cidrs:$('local-admin-allowed-cidrs').value.split(/\r?\n/).map(value=>value.trim()).filter(Boolean),stock_label_printer_name:$('stock-label-printer-name').value.trim(),stock_qr_label_mm:Number($('stock-qr-label-mm').value),stock_label_width_mm:Number($('stock-label-width-mm').value),stock_label_height_mm:Number($('stock-label-height-mm').value)};
+  const payload = {machines, catalog_sources:readRows('.catalog-row', 'catalog'), manual_tariffs:readRows('.tariff-row', 'tariff'), app_settings, smtp};
+  const en=$('language').value==='en';
+  const button = $('save-settings'); button.disabled = true; $('settings-status').textContent = en?'Saving…':'Enregistrement…';
+  try {
+    const response = await fetch('/api/settings', {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+    const result = await response.json(); if (!response.ok) throw new Error(result.detail || 'Enregistrement impossible.');
+    $('settings-status').textContent = $('language').value==='en'?'Settings saved.':'Réglages enregistrés.';
+    const secretWasSubmitted=Boolean(app_settings.oidc_client_secret),secretWasCleared=Boolean(app_settings.clear_oidc_client_secret);
+    const nextAppSettings={...app_settings};delete nextAppSettings.oidc_client_secret;delete nextAppSettings.clear_oidc_client_secret;
+    nextAppSettings.oidc_client_secret_saved=secretWasCleared?false:(secretWasSubmitted||Boolean(settings.app_settings.oidc_client_secret_saved));
+    settings.app_settings=nextAppSettings;settings.machines=machines;renderMachines();applyBranding(nextAppSettings);applyLocale(nextAppSettings.language); $('smtp-password').value = ''; $('smtp-clear-password').checked = false;$('oidc-client-secret').value='';$('oidc-secret-clear').checked=false;
+    $('smtp-password-status').textContent = smtp.clear_password ? (en?'Saved password removed.':'Mot de passe supprimé.') : (smtp.password ? (en?'SMTP password saved.':'Mot de passe SMTP enregistré.') : $('smtp-password-status').textContent);
+    if(previousAuthProvider!==app_settings.auth_provider){$('settings-status').textContent=$('language').value==='en'?'Authentication changed. Sign in again.':'Le système de connexion a changé. Reconnectez-vous.';setTimeout(()=>location.assign('/login'),700);return true;}
+    await refreshDocumentMaintenance();
+    return true;
+  } catch (error) { $('settings-status').textContent = localizedSettingsError(error.message,en); return false; }
+  finally { button.disabled = false; }
+}
+function applyBranding(app) {
+  window.applySiteBranding?.(app,app.language||'fr');
+  window.applySiteAppearance?.(app);
+  $('browser-title').textContent = document.title;
+  const favicon=app.favicon_url||'/static/favicon.svg'; $('site-favicon').href = `${favicon}?v=${Date.now()}`;
+  const logo = $('site-logo'); logo.src = `${app.logo_url||'/static/logo.svg'}?v=${Date.now()}`; logo.classList.remove('hidden');
+  $('logo-preview').src=`${app.logo_url||'/static/logo.svg'}?v=${Date.now()}`; $('favicon-preview').src=`${favicon}?v=${Date.now()}`;
+  $('brand-mark').classList.toggle('hidden', Boolean(app.logo_url));
+}
+function applyLocale(language) {
+  const en = language === 'en'; document.documentElement.lang = en ? 'en' : 'fr';
+  const enMap = {'Paramètres':'Settings','Retour au calculateur':'Back to calculator','CONFIGURATION':'CONFIGURATION','Sources, machines et e-mail':'Catalogues, printers and email','Ces réglages sont conservés dans le volume de données Docker.':'These settings are stored in the Docker data volume.','Devis et identité du site':'Quotes and site identity','Valeurs utilisées pour les nouveaux devis et l’en-tête des pages.':'Defaults for new quotes and page branding.','Titre des devis':'Quote title','Préfixe de référence':'Reference prefix','TVA par défaut (%)':'Default VAT (%)','Validité par défaut':'Default validity','Devise des devis':'Quote currency','Langue de l’application':'Application language','Titre du site (onglet navigateur)':'Site title (browser tab)','Titre affiché sur les pages':'Page heading','Logo du site':'Site logo','Favicon':'Favicon','Catalogues de filaments':'Filament catalogues','Sources de collections Shopify publiques compatibles.':'Compatible public Shopify collection sources.','Ajouter un catalogue':'Add catalogue','Tarifs électriques personnalisés':'Custom electricity rates','Ajoutez un tarif en €/kWh pour un pays ou une région.':'Add a rate per kWh for a country or region.','Ajouter un tarif':'Add rate','Machines':'Printers','Créez, modifiez ou supprimez des profils de machine.':'Create, edit or remove printer profiles.','Ajouter une machine':'Add printer','Envoi des devis par e-mail (SMTP)':'Send quotes by email (SMTP)','Enregistrer les réglages':'Save settings','Supprimer':'Remove','Nom du catalogue':'Catalogue name','URL du catalogue':'Catalogue URL','Actif':'Enabled','Pays':'Country','Région':'Region','Nom':'Name','Puissance moyenne (W)':'Average power (W)','Durée de vie (h)':'Lifespan (h)','Serveur SMTP':'SMTP server','Sécurité':'Security','Nom d’utilisateur':'Username','Mot de passe SMTP':'SMTP password','Adresse d’expédition':'Sender address','Nom d’expéditeur':'Sender name','Effacer le mot de passe enregistré':'Clear saved password','Adresse pour le test':'Test recipient','Enregistrer et envoyer un e-mail de test':'Save and send test email','Sources, machines et e-mail':'Catalogues, printers and email'};
+  Object.assign(enMap, {'Main-d’œuvre par heure':'Default labor rate','Main-d’œuvre par heure (EUR)':'Default labor rate (EUR/h)','Taux d’échec par défaut (%)':'Default failure rate (%)','Frais personnalisés prédéfinis':'Saved custom fees','Ces lignes seront disponibles dans la liste des frais du calculateur.':'These items will be available in the calculator fee list.','Ajouter un frais':'Add a fee','Nom du frais':'Fee name','Prix':'Price','Facture d’achat':'Purchase invoice','Voir la facture':'View invoice','Compte actif':'Active account'});
+  Object.assign(enMap, {'Devis, facturation et identité du site':'Quotes, invoicing and site identity','Les valeurs sont rangées par usage pour faciliter leur réglage.':'Settings are grouped by purpose.','Réglages des devis':'Quote settings','Facturation':'Invoicing','Coordonnées de l’émetteur affichées sur les nouvelles factures. Le nom légal et l’adresse sont requis pour émettre une facture.':'Seller details shown on new invoices. The legal name and address are required to issue an invoice.','Préfixe des devis':'Quote prefix','Titre des factures':'Invoice title','Préfixe des factures':'Invoice prefix','Délai de paiement (jours)':'Payment terms (days)','Nom légal de l’émetteur':'Seller legal name','N° TVA de l’émetteur':'Seller VAT number','Adresse de facturation de l’émetteur':'Seller billing address','IBAN du compte à créditer':'IBAN for payments','IBAN complet, vérifié avant enregistrement et imprimé sur les nouvelles factures.':'Full IBAN, validated when saved and printed on new invoices.','Contrôle des devis et factures enregistrés…':'Checking saved quotes and invoices…','Mettre à jour les devis et factures existants':'Update existing quotes and invoices','La mise à jour applique le logo actuellement configuré aux PDF concernés; les anciens PDF sont conservés dans les archives.':'The update applies the currently configured logo to affected PDFs; previous PDFs are kept in the archive.','Identité du site':'Site identity','Envoi des devis et factures par e-mail (SMTP)':'Send quotes and invoices by email (SMTP)'});
+  Object.assign(enMap, {'Connexion et utilisateurs':'Login and users','Choisissez les comptes locaux ou Authentik pour contrôler l’accès à l’application.':'Choose local users or Authentik to control application access.','Système de connexion':'Login system','Utilisateurs locaux':'Local users','Les utilisateurs et leurs mots de passe sont gérés dans cette application.':'Users and passwords are managed in this application.','Authentik':'Authentik','Authentik est vérifié côté serveur.':'Authentik is validated on the server.','Renseignez uniquement les réseaux IP de votre proxy inverse. Configurez ce proxy pour supprimer les en-têtes reçus du client puis définir ses propres en-têtes Authentik.':'Enter only the IP networks of your reverse proxy. Configure it to remove client supplied headers and set its own Authentik headers.','Réseaux IP de confiance du proxy (un CIDR par ligne)':'Trusted proxy IP networks (one CIDR per line)','En-tête utilisateur':'Username header','En-tête groupes':'Groups header','Groupe administrateurs':'Admin group','Groupe devis':'Quotes group','Groupe facturation':'Billing group','Comptes locaux':'Local accounts','Il n’y a pas d’inscription publique. Les nouveaux comptes reçoivent un mot de passe temporaire et doivent le changer à la connexion.':'There is no public registration. New accounts get a temporary password that must be changed at sign-in.','Nom d’utilisateur':'Username','Nom affiché':'Display name','Groupe':'Group','Mot de passe temporaire (12 caractères min.)':'Temporary password (12 characters minimum)','Créer le compte':'Create account','Déconnexion':'Sign out','Compte':'Account','Retour au calculateur':'Back to calculator'});
+  Object.assign(enMap, {'Paramètres de l’application':'Application settings','Devis':'Quotes','Facturation':'Invoicing','Identité du site':'Site identity','Sources et machines':'Catalogues and printers','E-mail':'Email','Utilisateurs':'Users','Groupes':'Groups','Mes documents':'My documents','Catalogues de filaments':'Filament catalogues','Réglages des devis':'Quote defaults','Facturation':'Invoicing','Identité du site':'Site identity'});
+  Object.assign(enMap, {'OIDC (Synology SSO)':'OIDC (Synology SSO)','Configurez ici les proxies de confiance utilisés devant cette application. Le proxy doit remplacer les en-têtes IP et pays transmis par le navigateur.':'Configure the trusted reverse proxies in front of this application. The proxy must replace browser supplied IP and country headers.','Réseaux IP des proxies inverses de confiance (un CIDR par ligne)':'Trusted reverse proxy IP networks (one CIDR per line)','En-tête pays GeoIP transmis par le proxy':'GeoIP country header provided by the proxy','Le compte Admin local reste disponible comme secours avec Authentik/OIDC':'The local Admin account remains available as a recovery option with Authentik/OIDC','Restreindre les connexions Admin locales à des IP/CIDR autorisés':'Restrict local Admin sign-ins to allowed IP/CIDR ranges','Réseaux IP autorisés pour le secours local':'Allowed IP networks for local recovery','Non configuré et désactivé par défaut. Si activé, un CIDR au moins est obligatoire.':'Not configured and disabled by default. At least one CIDR is required when enabled.','Groupe stock':'Stock group','OIDC (Synology SSO)':'OIDC (Synology SSO)','Le numéro de série et la facture d’achat sont accessibles aux administrateurs uniquement.':'Serial numbers and purchase invoices are visible to Admins only.','Contact':'Contact','Coordonnées de contact affichées sur les devis et factures.':'Contact details shown on quotes and invoices.','Imprimantes et étiquettes':'Printers and labels','Imprimante préférée (nom indicatif)':'Preferred printer (label only)','Diamètre étiquette QR (mm)':'QR label diameter (mm)','Étiquette descriptive largeur (mm)':'Descriptive label width (mm)','Étiquette descriptive hauteur (mm)':'Descriptive label height (mm)','Les étiquettes sont des PDF au format réel. Ouvrez-les sur le poste utilisateur et choisissez une Brother QL-810/820 ou toute imprimante PDF/étiquettes.':'Labels are generated as full-size PDFs. Open them on the user workstation and print to a Brother QL-810/820 or another label/PDF printer.','Aucun accès réseau direct à l’imprimante n’est requis.':'No direct network access to the printer is required.'});
+  Object.assign(enMap, {'Fuseau horaire de l’application':'Application time zone','L’heure vient de l’horloge du NAS/serveur Docker. Synchronisez-la avec un serveur NTP dans DSM; ce réglage choisit le fuseau des références et affichages.':'Time comes from the NAS/Docker host clock. Synchronize it with an NTP server in DSM; this setting selects the time zone for references and displays.'});
+  Object.assign(enMap, {'Rétention de l’accès en ligne (jours)':'Online document access retention (days)','Durée pendant laquelle le client peut consulter les devis et factures via le lien invité, à partir de l’envoi. L’historique interne reste conservé.':'How long customers can view quotes and invoices through the guest link after it is sent. Internal history is retained.','Groupe budget':'Budget group'});
+  Object.assign(enMap, {'Apparence / CSS':'Appearance / CSS','Apparence et CSS':'Appearance and CSS','Ajustez les tailles de texte, la largeur des pages et l’espacement de l’interface.':'Adjust text sizes, page width and interface spacing.','Taille du texte général (px)':'Main text size (px)','Texte courant et valeur de base.':'Body text and base size.','Taille du texte secondaire (px)':'Secondary text size (px)','Descriptions, notes et informations secondaires.':'Descriptions, notes and secondary information.','Taille du texte des tableaux (px)':'Table text size (px)','Taille des titres de page (px)':'Page title size (px)','Largeur maximale des pages (px)':'Maximum page width (px)','Espacement de l’interface':'Interface spacing','Compact':'Compact','Standard':'Standard','Confortable':'Comfortable','Ces réglages sont appliqués à toutes les pages après enregistrement. Aucun code CSS libre n’est exécuté.':'These settings apply across all pages after saving. Arbitrary CSS code is never executed.'});
+  Object.assign(enMap, {
+    'Sections des paramètres':'Settings sections','Devis — Impression 3D':'3D Printing Quote','Facture — Impression 3D':'3D Printing Invoice',
+    '30 jours':'30 days','Nom de l’entreprise':'Company name','Rue, code postal, ville, pays':'Street, postal code, city, country',
+    'Calculateur impression 3D':'3D Printing Cost Calculator','Aperçu du logo':'Logo preview','Aperçu du favicon':'Favicon preview',
+    'smtp.exemple.be':'smtp.example.be','Laisser vide pour conserver':'Leave blank to keep the saved value.',
+    'devis@exemple.be':'quotes@example.be','vous@exemple.be':'you@example.be',
+    'USD — Dollar américain':'USD — US dollar','GBP — Livre sterling':'GBP — Pound sterling','CHF — Franc suisse':'CHF — Swiss franc',
+    'CAD — Dollar canadien':'CAD — Canadian dollar','AUD — Dollar australien':'AUD — Australian dollar','JPY — Yen japonais':'JPY — Japanese yen',
+    'Valeurs utilisées par défaut pour les nouveaux devis et le calculateur.':'Defaults for new quotes and the calculator.',
+    'Coordonnées imprimées sur les nouvelles factures. Le nom légal et l’adresse sont requis pour émettre une facture.':'Details printed on new invoices. The legal name and address are required to issue an invoice.',
+    'Logo, titres et favicon affichés sur les pages et documents.':'Logo, titles and favicon displayed on pages and documents.',
+    'Domaine HTTPS public':'Public HTTPS domain','Base des liens invités envoyés avec les devis et factures.':'Base URL for guest links sent with quotes and invoices.',
+    'Validité des liens invités (jours)':'Guest link validity (days)',
+    'PNG, JPEG ou WebP · 5 Mo max · redimensionné à 1200 × 360 max.':'PNG, JPEG or WebP · 5 MB maximum · resized to 1200 × 360 maximum.',
+    'PNG, JPEG ou WebP · 5 Mo max · converti en icône 128 × 128.':'PNG, JPEG or WebP · 5 MB maximum · converted to a 128 × 128 icon.',
+    'Ces réglages sont appliqués à toutes les pages après enregistrement. Ils utilisent des options contrôlées; aucun code CSS libre n’est exécuté.':'These settings apply across all pages after saving. They use controlled options; arbitrary CSS code is never executed.',
+    'Le mot de passe SMTP est chiffré dans le stockage du container et n’est jamais réaffiché.':'The SMTP password is encrypted in container storage and is never shown again.',
+    'Aucune (réseau de confiance)':'None (trusted network)','Coordonnées de contact':'Contact details',
+    'Ces informations apparaissent sur les devis et factures, en complément des coordonnées légales.':'These details appear on quotes and invoices alongside the legal information.',
+    'E-mail de contact':'Contact email','Téléphone':'Phone','Site web':'Website',
+    'Imprimantes et étiquettes de stock':'Printers and stock labels',
+    'Format initial : QR rond 24 mm et étiquette descriptive 54 × 17 mm. Aucun accès réseau direct à l’imprimante n’est requis.':'Default sizes: 24 mm round QR and 54 × 17 mm descriptive label. The printer does not need direct network access.',
+    'Authentik (proxy de confiance)':'Authentik (trusted proxy)',
+    'Configurez le proxy pour supprimer les en-têtes reçus du client puis définir ses propres en-têtes Authentik.':'Configure the proxy to remove headers supplied by the client and then set its own Authentik headers.',
+    'Pour Synology SSO, activez OIDC dans SSO Server, créez une application et utilisez son Well-known URL, son Application ID et son secret. Déclarez l’URL de retour exacte :':'For Synology SSO, enable OIDC in SSO Server, create an application and use its well-known URL, Application ID and secret. Register this exact callback URL:',
+    'sur votre domaine public HTTPS.':'on your public HTTPS domain.',
+    'URL OIDC Well-known':'OIDC well-known URL','Application ID / Client ID':'Application ID / Client ID',
+    'Secret client':'Client secret','Effacer le secret enregistré':'Clear saved secret','Nom de la claim groupes':'Groups claim name','Scopes OIDC':'OIDC scopes',
+    'Chargement des comptes…':'Loading accounts…','Projet par RADIS Laboratory':'Project by RADIS Laboratory',
+    'Les tarifs catalogues restent des estimations; vérifiez le prix final auprès du fournisseur.':'Catalogue prices are estimates; verify the final price with the supplier.'
+  });
+  Object.assign(enMap, {
+    'Système':'System','Contrôle après mise à jour':'Post-update check',
+    'Vérifiez que PostgreSQL, les réglages, les documents et la file de tâches restent accessibles après une nouvelle version.':'Check that PostgreSQL, settings, documents and the task queue remain accessible after an update.',
+    'Lancer le contrôle':'Run check','Aucun contrôle lancé.':'No check has been run.',
+    'Tâches en arrière-plan':'Background tasks','Consultez les actualisations et migrations lancées par le worker. Les tâches en échec ou partielles peuvent être relancées.':'Review worker refreshes and migrations. Failed or partial tasks can be retried.',
+    'Actualiser':'Refresh','Contrôle de la base, des documents et des réglages…':'Checking database, documents and settings…',
+    'Base PostgreSQL':'PostgreSQL database','Réglages applicatifs':'Application settings','Documents enregistrés':'Saved documents','Worker en arrière-plan':'Background worker',
+    'Relancer la tâche':'Retry task','Aucune tâche récente.':'No recent background tasks.','Erreur':'Error','Avertissement':'Warning','Sans objet':'Not applicable','OK':'OK'
+  });
+  const map = en ? enMap : Object.fromEntries(Object.entries(enMap).map(([fr,english])=>[english,fr]));
+  const walker=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);
+  while(walker.nextNode()){const node=walker.currentNode;if(node.__frText===undefined)node.__frText=node.nodeValue;const source=node.__frText.trim();let translated=map[source];if(en&&!translated){translated=source.replace(/^Prix achat/, 'Purchase price').replace(/^Entretien \(/, 'Maintenance (').replace(/^Prix (EUR|USD|GBP|CHF|CAD|AUD|JPY)\/kWh/, 'Rate $1/kWh').replace(/^Prix \((EUR|USD|GBP|CHF|CAD|AUD|JPY)\)$/, 'Price ($1)');}if(translated)node.nodeValue=node.__frText.replace(source,translated);else if(!en)node.nodeValue=node.__frText;}
+  for(const node of document.querySelectorAll('[placeholder],[title],[aria-label],[alt]')){
+    node.__radisFrAttributes ||= {};
+    for(const attribute of ['placeholder','title','aria-label','alt']){
+      if(!node.hasAttribute(attribute))continue;
+      if(node.__radisFrAttributes[attribute]===undefined)node.__radisFrAttributes[attribute]=node.getAttribute(attribute);
+      const original=node.__radisFrAttributes[attribute];
+      const translated=en?map[original]:original;
+      if(translated)node.setAttribute(attribute,translated);
+    }
+  }
+  const laborLabel=$('default-labor-rate-label');if(laborLabel?.firstChild)laborLabel.firstChild.nodeValue=`${en?'Default labor rate':'Main-d’œuvre par heure'} (${$('currency').value||'EUR'}/h)`;
+  if($('default-validity').value==='30 jours')$('default-validity').value=en?'30 days':'30 jours';
+  if($('quote-title').value==='Devis — Impression 3D'||$('quote-title').value==='3D Printing Quote')$('quote-title').value=en?'3D Printing Quote':'Devis — Impression 3D';
+  if($('invoice-title').value==='Facture — Impression 3D'||$('invoice-title').value==='3D Printing Invoice')$('invoice-title').value=en?'3D Printing Invoice':'Facture — Impression 3D';
+  if($('page-title').value==='Calculateur impression 3D'||$('page-title').value==='3D Printing Cost Calculator')$('page-title').value=en?'3D Printing Cost Calculator':'Calculateur impression 3D';
+  $('time-zone').placeholder=en?'Europe/Brussels or UTC':'Europe/Brussels ou UTC';
+}
+async function uploadAsset(kind) {
+  const input=$(kind==='logo'?'logo-file':'favicon-file'); const file=input.files?.[0];
+  if(!file)return;
+  const en=$('language').value==='en';
+  if(file.size>5*1024*1024){$('asset-upload-status').textContent=en?'The file exceeds the 5 MB limit.':'Le fichier dépasse la limite de 5 Mo.';input.value='';return;}
+  const body=new FormData();body.append('file',file);
+  $('asset-upload-status').textContent=en?`Uploading and resizing the ${kind}…`:`Envoi et redimensionnement du ${kind==='logo'?'logo':'favicon'}…`;
+  try{
+    const response=await fetch(`/api/settings/assets/${kind}`,{method:'POST',body});const result=await response.json();
+    if(!response.ok)throw new Error(result.detail||(en?'Upload rejected.':'Téléversement refusé.'));
+    const key=kind==='logo'?'logo_url':'favicon_url';settings.app_settings[key]=result.url;applyBranding(settings.app_settings);
+    $('asset-upload-status').textContent=en?`Image saved (${result.width} × ${result.height} px, ${Math.ceil(result.size_bytes/1024)} KB after resizing).`:`Image enregistrée (${result.width} × ${result.height} px, ${Math.ceil(result.size_bytes/1024)} Ko après redimensionnement).`;
+  }catch(error){$('asset-upload-status').textContent=localizedSettingsError(error.message,en);}
+  finally{input.value='';}
+}
+async function testSmtp() {
+  const en=$('language').value==='en';
+  const recipient = $('smtp-test-recipient').value.trim();
+  if (!recipient) { $('smtp-test-status').textContent = en?'Enter the email address that should receive the test.':'Saisissez l’adresse qui doit recevoir le test.'; return; }
+  const button = $('test-smtp'); button.disabled = true; $('smtp-test-status').textContent = en?'Saving settings and sending the test…':'Enregistrement et envoi du test…';
+  try {
+    if (!await save()) throw new Error($('settings-status').textContent);
+    const response = await fetch('/api/settings/test-smtp', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({recipient})});
+    const result = await response.json(); if (!response.ok) throw new Error(result.detail || (en?'SMTP test failed.':'Le test SMTP a échoué.'));
+    $('smtp-test-status').textContent = en?'Test email sent successfully.':result.message;
+  } catch (error) { $('smtp-test-status').textContent = localizedSettingsError(error.message,en); }
+  finally { button.disabled = false; }
+}
+document.addEventListener('DOMContentLoaded', init);
