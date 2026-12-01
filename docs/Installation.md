@@ -5,7 +5,7 @@ Ce guide décrit une installation neuve avec Docker Compose ou Portainer, Postgr
 ## Prérequis
 
 - Un NAS ou serveur Linux avec Docker Engine et Docker Compose v2.
-- Un accès au package GHCR `ghcr.io/tk-ryuzaki/radis-3d-cost`.
+- Un accès au package GHCR public `ghcr.io/tk-ryuzaki/3dcost`.
 - Un nom de domaine et un proxy HTTPS Caddy.
 - Des dossiers persistants accessibles en écriture au NAS.
 
@@ -57,7 +57,7 @@ La clé de chiffrement SMTP est générée dans `data/.smtp-encryption.key` si e
 
 ## 3. Accès à l’image GHCR
 
-L’image publiée est publique; Portainer peut la tirer sans compte GitHub ni jeton `read:packages`. Si le téléchargement retourne `unauthorized`, vérifiez la visibilité du package dans **GitHub → Packages** ou ajoutez un registre GHCR authentifié dans Portainer.
+L’image `ghcr.io/tk-ryuzaki/3dcost` est publiée séparément du package historique associé à MARA. Après la première publication depuis `Release`, vérifiez que sa visibilité est **Public** dans **GitHub → Packages**. Portainer peut alors la tirer sans compte GitHub ni jeton `read:packages`.
 
 Le contrôle de version de l’application lit les releases publiques sans `GITHUB_TOKEN`. Aucun jeton GitHub ne doit être ajouté au fichier `.env`.
 

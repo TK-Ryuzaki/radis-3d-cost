@@ -84,7 +84,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/tk-ryuzaki/radis-3d-cost
+          images: ghcr.io/tk-ryuzaki/3dcost
           labels: |
             org.opencontainers.image.version=${{ steps.version.outputs.value }}
             org.opencontainers.image.licenses=PolyForm-Noncommercial-1.0.0

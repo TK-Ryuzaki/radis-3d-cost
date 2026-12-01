@@ -1,6 +1,6 @@
 services:
   radis-3d-cost:
-    image: ghcr.io/tk-ryuzaki/radis-3d-cost:latest
+    image: ghcr.io/tk-ryuzaki/3dcost:latest
     pull_policy: always
     container_name: radis-3d-cost
     restart: unless-stopped
@@ -31,7 +31,7 @@ services:
         condition: service_healthy
 
   radis-3d-worker:
-    image: ghcr.io/tk-ryuzaki/radis-3d-cost:latest
+    image: ghcr.io/tk-ryuzaki/3dcost:latest
     pull_policy: always
     container_name: radis-3d-worker
     restart: unless-stopped

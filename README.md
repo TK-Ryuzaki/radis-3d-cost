@@ -12,7 +12,7 @@ Le code du projet est distribué sous **PolyForm Noncommercial License 1.0.0**. 
 - **Release** contient le code validé à distribuer. Après validation, les mainteneurs y fusionnent `Dev`, incrémentent `VERSION` et ajoutent les notes dans `CHANGELOG.md`.
 - Le workflow GitHub relance les contrôles sur `Release`, construit l’image et la publie dans GHCR. Une release GitHub est créée depuis le changelog.
 
-L’image est stockée dans le registre `ghcr.io/tk-ryuzaki/radis-3d-cost`; une branche Git contient le code source qui la construit, pas les couches Docker elles-mêmes. `latest` suit la dernière publication et les tags versionnés permettent d’épingler une version précise.
+L’image publique est publiée séparément sous `ghcr.io/tk-ryuzaki/3dcost`, depuis la branche `Release` de ce dépôt. Ce package GHCR est indépendant de l’ancien package associé à MARA. `latest` suit la dernière publication et les tags versionnés permettent d’épingler une version précise.
 
 ## Démarrage avec Docker Compose
 
