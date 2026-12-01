@@ -90,9 +90,6 @@
         host.append(document.createTextNode(' · '),link);host.classList.add('app-version-update');
       }else if(check.status==='current'){
         host.append(document.createTextNode(language==='en'?' · Up to date':' · À jour'));host.classList.remove('app-version-update');
-      }else if(check.status==='token_missing'){
-        host.append(document.createTextNode(language==='en'?' · Update check not configured':' · Vérification inactive'));
-        host.title=language==='en'?'Set GITHUB_TOKEN to check private repository releases.':'Configurez GITHUB_TOKEN pour consulter les versions du dépôt privé.';host.classList.remove('app-version-update');
       }else if(check.status==='unavailable'){
         host.append(document.createTextNode(language==='en'?' · Update check unavailable':' · Vérification indisponible'));
         host.title=language==='en'?'GitHub release check unavailable.':'Vérification des versions GitHub indisponible.';host.classList.remove('app-version-update');

@@ -2,6 +2,15 @@
 
 Les images suivent le versionnage sémantique. Les notes de chaque version sont reprises dans une Release GitHub et restent consignées ici.
 
+## [0.4.2] - 2026-12-01
+
+### Modifié
+
+- Les nouvelles installations commencent sans imprimante, filament, prix, tarif électrique, identité légale ou coordonnées de démonstration. Les données de calcul doivent être actualisées ou saisies dans les paramètres.
+- Les taux par défaut de TVA, main-d’œuvre et échec commencent à zéro, et l’interface signale clairement les tarifs manquants.
+- Le contrôle de version valide et relie exclusivement les releases publiques de `TK-Ryuzaki/radis-3d-cost`; aucun jeton GitHub n’est requis.
+- Le modèle `.env.example` ne contient plus de valeur de remplacement pouvant être confondue avec un vrai mot de passe.
+
 ## [0.4.1] - 2026-12-01
 
 ### Publication

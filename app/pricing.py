@@ -47,7 +47,7 @@ def prepare_calculation_inputs(payload: dict[str, Any], state: dict[str, Any]) -
     clean["exchange_rate"] = exchange_rate
     clean["language"] = str(settings.get("language") or "fr")
 
-    labor_rate = settings.get("default_labor_eur_h", 15)
+    labor_rate = settings.get("default_labor_eur_h", 0)
     try:
         labor_rate = float(labor_rate)
     except (TypeError, ValueError) as exc:
@@ -60,7 +60,7 @@ def prepare_calculation_inputs(payload: dict[str, Any], state: dict[str, Any]) -
     if vat_choice not in {"default", "zero"}:
         raise ValueError("Choisissez la TVA configurée ou 0 %.")
     try:
-        default_vat = float(settings.get("default_vat", 21))
+        default_vat = float(settings.get("default_vat", 0))
     except (TypeError, ValueError) as exc:
         raise ValueError("Le taux de TVA configuré est invalide.") from exc
     if not math.isfinite(default_vat) or not 0 <= default_vat <= 100:
@@ -95,7 +95,7 @@ def prepare_calculation_inputs(payload: dict[str, Any], state: dict[str, Any]) -
     clean["electricity_rate"] = electricity_rate
 
     try:
-        failure_rate = float(payload.get("failure_rate", float(settings.get("default_failure_rate", 5)) / 100))
+        failure_rate = float(payload.get("failure_rate", float(settings.get("default_failure_rate", 0)) / 100))
     except (TypeError, ValueError) as exc:
         raise ValueError("Le taux d’échec est invalide.") from exc
     if not math.isfinite(failure_rate) or not 0 <= failure_rate <= 0.99:

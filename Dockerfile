@@ -1,6 +1,6 @@
 FROM python:3.12-slim
 
-ARG APP_VERSION=0.4.1
+ARG APP_VERSION=0.4.2
 LABEL org.opencontainers.image.version="${APP_VERSION}" \
       org.opencontainers.image.source="https://github.com/TK-Ryuzaki/radis-3d-cost" \
       org.opencontainers.image.licenses="PolyForm-Noncommercial-1.0.0"

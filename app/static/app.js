@@ -64,7 +64,7 @@ function setQuoteStatus(text, bad = false) {
 function applyLocale(language) {
   const en = language === 'en'; document.documentElement.lang = en ? 'en' : 'fr';
   const map = en ? {'Paramètres':'Settings','Actualiser les tarifs':'Refresh rates','NOUVEAU CALCUL':'NEW QUOTE','Votre estimation':'Your estimate','Les champs bleus sont modifiables. Le total se recalcule automatiquement.':'Blue fields can be edited. Totals update automatically.','État des catalogues':'Catalogue status','Progression et résultat de la dernière actualisation.':'Progress and latest refresh results.','Journal d’actualisation':'Refresh log','Paramètres de l’impression':'Print settings','Choisissez la machine et les caractéristiques du lot.':'Choose a printer and the job details.','Imprimante':'Printer','Nombre de pièces':'Quantity','Durée — heures':'Duration — hours','Minutes en plus':'Extra minutes','Paramètres machine · réglés dans Paramètres':'Printer settings · managed in Settings','Puissance moyenne':'Average power','Prix d’achat':'Purchase price','Durée de vie':'Lifespan','Entretien':'Maintenance','Matières utilisées':'Materials','Marque / catalogue':'Brand / catalogue','Filament / couleur / format':'Filament / color / format','Modèle (g)':'Model (g)','Supports + purge (g)':'Supports + purge (g)','Prix forcé €/kg':'Override price per kg','Tarif €/kg':'Price per kg','Coût':'Cost','Ajouter une matière':'Add material','Choisissez la marque par ligne. Les sources non actualisées gardent leur dernier catalogue valide.':'Choose a brand per row. Unrefreshed sources keep the last valid catalogue.','Électricité et frais':'Electricity and fees','Les paramètres de coût peuvent être ajustés pour chaque estimation.':'Cost settings can be adjusted for each quote.','Région':'Region','Tarif personnel €/kWh':'Custom rate /kWh','Main-d’œuvre (min)':'Labor (min)','Taux d’échec (%)':'Failure rate (%)','Majoration sur coût (%)':'Markup (%)','Autres frais':'Other costs','Nom du frais':'Cost name','Prix (€)':'Price','Quantité':'Quantity','Ajouter un frais':'Add cost','Créer un devis PDF':'Create PDF quote','Les tarifs et les paramètres du calcul seront conservés avec le devis.':'Rates and calculation settings will be saved with the quote.','Nom du client':'Customer name','Validité':'Validity','Description du projet (facultatif)':'Project description (optional)','RÉCAPITULATIF':'SUMMARY','Coût de production':'Production cost','Filament':'Filament','Électricité':'Electricity','Amortissement':'Depreciation','Main-d’œuvre':'Labor','Provision pour échecs':'Failure allowance','Coût total du lot':'Total job cost','Coût par pièce':'Cost per item','Prix de vente HT / pièce':'Sale price excl. VAT / item','Prix de vente TTC / pièce':'Sale price incl. VAT / item','Total TTC du lot':'Job total incl. VAT','Devis enregistrés':'Saved quotes','Historique conservé dans le volume Docker.':'History is stored in the Docker volume.','Rechercher par référence ou nom du client':'Search by reference or customer name','Mes documents':'My documents','Aucun devis enregistré.':'No saved quotes.','Factures':'Invoices','Factures émises à partir des devis, avec suivi des échéances et paiements.':'Invoices issued from quotes, with due date and payment tracking.','Rechercher une facture':'Search invoices','État':'Status','Tous les états':'All statuses','À payer':'Unpaid','En retard':'Overdue','Payées':'Paid','Annulées':'Cancelled','Créer une facture':'Create invoice','La facture reprend les montants du devis sélectionné et reçoit son propre numéro.':'The invoice uses the selected quote amounts and receives its own number.','Nom légal du client':'Customer legal name','E-mail de facturation':'Billing email','N° TVA du client':'Customer VAT number','Date d’échéance':'Due date','Adresse de facturation':'Billing address','Annuler':'Cancel','Émettre la facture':'Issue invoice','Projet par RADIS Laboratory':'Project by RADIS Laboratory','Les tarifs catalogues restent des estimations; vérifiez le prix final auprès du fournisseur.':'Catalogue prices are estimates; verify the final price with the supplier.','Paramètres':'Settings','Actualisation des catalogues':'Refreshing catalogues','Nouveau devis':'New quote','Générer le devis PDF':'Generate PDF quote','Créer et envoyer par e-mail':'Create and email quote','Ajouter un catalogue':'Add catalogue','Vider':'Clear','Tous':'All','Wallonie':'Wallonia','Flandre':'Flanders','Bruxelles':'Brussels','Belgique':'Belgium','Personnel':'Custom','Calculateur impression 3D':'3D Printing Cost Calculator','Compte':'Account','Déconnexion':'Sign out','ARCHIVES':'ARCHIVE','Recherchez, téléchargez, envoyez ou modifiez les devis sauvegardés.':'Search, download, email or edit saved quotes.','SUIVI CLIENT':'CUSTOMER BILLING','Émettez une facture à partir d’un devis, suivez les échéances et les paiements.':'Issue an invoice from a quote and track due dates and payments.','Factures enregistrées':'Saved invoices','Historique, échéances et état des paiements.':'History, due dates and payment status.','Devis à facturer':'Quote to invoice','Créer la facture':'Create invoice'} : {};
-  Object.assign(map, {'TVA appliquée':'Applied VAT','TVA par défaut (21 %)':'Default VAT (21%)','Frais enregistrés':'Saved fees','Choisir un frais enregistré…':'Choose a saved fee…','Ajouter le frais':'Add fee','Ajouter un frais personnalisé':'Add custom fee','Main-d’œuvre (min)':'Labor (min)','Tarif défini dans les paramètres.':'Rate managed in Settings.'});
+  Object.assign(map, {'TVA appliquée':'Applied VAT','TVA par défaut (0 %)':'Default VAT (0%)','Frais enregistrés':'Saved fees','Choisir un frais enregistré…':'Choose a saved fee…','Ajouter le frais':'Add fee','Ajouter un frais personnalisé':'Add custom fee','Main-d’œuvre (min)':'Labor (min)','Tarif défini dans les paramètres.':'Rate managed in Settings.'});
   Object.assign(map, {
     'Bobine du stock':'Stock spool','Tarif électrique':'Electricity rate','Chargement de la source…':'Loading source…','1 pièce':'1 item',
     'Envoyer la facture et le lien invité par e-mail après émission':'Email the invoice and guest link after issuing it',
@@ -91,7 +91,7 @@ function applyLocale(language) {
       if(translated)node.setAttribute(attribute,translated);
     }
   }
-  document.querySelectorAll('input,textarea').forEach(node=>{if(node.placeholder==='Nom ou société')node.placeholder=en?'Name or company':'Nom ou société';if(node.placeholder==='client@exemple.be')node.placeholder=en?'customer@example.com':'client@exemple.be';});
+  document.querySelectorAll('input,textarea').forEach(node=>{if(node.placeholder==='Nom ou société')node.placeholder=en?'Name or company':'Nom ou société';});
   const manualRateLabel=$('manual-rate')?.closest('label');if(manualRateLabel?.firstChild)manualRateLabel.firstChild.nodeValue=`${en?'Custom rate':'Tarif personnel'} (${currencyCode()}/kWh)`;
   const materialHeaders=document.querySelectorAll('.material-card thead th');
   if(materialHeaders[5]?.firstChild)materialHeaders[5].firstChild.nodeValue=`${en?'Override price':'Prix forcé'} (${currencyCode()}/kg) `;
@@ -112,7 +112,7 @@ function updateLaborRateLabel(){
 function updateVatSelector(){
   const select=$('vat');if(!select)return;
   const en=data?.app_settings?.language==='en';
-  const percent=Number(data?.app_settings?.default_vat??21).toLocaleString(localeCode(),{maximumFractionDigits:2});
+  const percent=Number(data?.app_settings?.default_vat??0).toLocaleString(localeCode(),{maximumFractionDigits:2});
   const defaultOption=select.querySelector('option[value="default"]');if(defaultOption)defaultOption.textContent=en?`Default VAT (${percent}%)`:`TVA par défaut (${percent} %)`;
   const zeroOption=select.querySelector('option[value="zero"]');if(zeroOption)zeroOption.textContent=en?'0%':'0 %';
   const savedOption=select.querySelector('option[data-saved-vat]');
@@ -130,15 +130,15 @@ function refreshFeeTemplateOptions(){
 }
 function applyQuoteDefaults(){
   if(!data)return;
-  $('labor-rate').value=Number(data.app_settings?.default_labor_eur_h??15)*fxRate();
-  $('failure').value=data.app_settings?.default_failure_rate??5;
+  $('labor-rate').value=Number(data.app_settings?.default_labor_eur_h??0)*fxRate();
+  $('failure').value=data.app_settings?.default_failure_rate??0;
   $('vat').value='default';
   updateVatSelector();updateLaborRateLabel();
 }
 function setVatFromSavedQuote(inputs){
   const select=$('vat');if(!select)return;
   select.querySelector('option[data-saved-vat]')?.remove();
-  const defaultPercent=Number(data?.app_settings?.default_vat??21);
+  const defaultPercent=Number(data?.app_settings?.default_vat??0);
   const savedRate=inputs.vat_rate==null?defaultPercent/100:Number(inputs.vat_rate);
   const rate=Number.isFinite(savedRate)?savedRate:defaultPercent/100,ratePercent=rate*100;
   if(inputs.vat_choice==='zero'||rate===0){select.value='zero';return;}
@@ -151,13 +151,17 @@ function selectedVatRate(){
   const select=$('vat');
   if(select.value==='zero')return 0;
   if(select.value==='saved')return Number(select.selectedOptions[0]?.dataset.rate||0)/100;
-  return Number(data?.app_settings?.default_vat??21)/100;
+  return Number(data?.app_settings?.default_vat??0)/100;
 }
 
 function fillMachines() {
   const select = $('machine');
   select.replaceChildren();
-  for (const [name] of Object.entries(data.machines)) {
+  const machines = data.machines || {};
+  if (!Object.keys(machines).length) {
+    select.add(new Option(data.app_settings?.language === 'en' ? 'Configure a printer in Settings first' : 'Configurez une machine dans Paramètres', ''));
+  }
+  for (const [name] of Object.entries(machines)) {
     const option = document.createElement('option'); option.value = name; option.textContent = name; select.append(option);
   }
   setMachineValues();
@@ -172,16 +176,21 @@ function setMachineValues() {
 }
 
 function fillRegions() {
-  const select = $('region'); const current = select.value || 'Wallonie'; select.replaceChildren();
+  const select = $('region'); const current = select.value; select.replaceChildren();
   const english = data.app_settings?.language === 'en';
   const translated = {Wallonie:'Wallonia', Belgique:'Belgium', Flandre:'Flanders', Bruxelles:'Brussels', Personnel:'Custom'};
-  for (const name of ['Wallonie', 'Belgique', 'Flandre', 'Bruxelles', 'Personnel']) {
+  const rates = data.electricity?.rates || {};
+  const regions = Object.keys(rates).filter(name => Number.isFinite(Number(rates[name])) && Number(rates[name]) >= 0);
+  for (const name of regions) {
     const option = document.createElement('option'); option.value = name; option.textContent = english ? translated[name] : name; select.append(option);
   }
   for (const tariff of data.manual_tariffs || []) {
     const option = document.createElement('option'); option.value = `tariff:${tariff.id}`; option.textContent = `${tariff.country} — ${tariff.region}`; select.append(option);
   }
-  select.value = current; if (!select.value) select.value = 'Wallonie';
+  select.add(new Option(english ? 'Custom' : 'Personnel', 'Personnel'));
+  const keepCurrent = current && !(current === 'Personnel' && regions.length && !$('manual-rate')?.value);
+  select.value = keepCurrent ? current : '';
+  if (!select.value) select.value = regions[0] || (data.manual_tariffs?.length ? `tariff:${data.manual_tariffs[0].id}` : 'Personnel');
 }
 
 function sortedCatalog() {
@@ -362,7 +371,7 @@ function payload() {
   const rates = data.electricity?.rates || {};
   const manual = Number($('manual-rate').value);
   const tariff = selectedRegion.startsWith('tariff:') ? (data.manual_tariffs || []).find(item => `tariff:${item.id}` === selectedRegion) : null;
-  const rate = selectedRegion === 'Personnel' ? ($('manual-rate').value === '' ? null : manual) : tariff ? Number(tariff.price_eur_kwh) * fxRate() : (rates[selectedRegion] || rates.Wallonie || 0) * fxRate();
+  const rate = selectedRegion === 'Personnel' ? ($('manual-rate').value === '' ? null : manual) : tariff ? Number(tariff.price_eur_kwh) * fxRate() : (Object.hasOwn(rates, selectedRegion) ? Number(rates[selectedRegion]) * fxRate() : null);
   const materials = [];
   for (const row of document.querySelectorAll('#materials-body tr')) {
     const label = row.querySelector('.product-select').value;
@@ -401,11 +410,17 @@ function paintCalculation(result, inputs) {
   const region = inputs.region === 'Personnel' ? (english ? 'Custom rate' : 'Tarif personnel') : english ? ({Wallonie:'Wallonia',Belgique:'Belgium',Flandre:'Flanders',Bruxelles:'Brussels'}[inputs.region] || inputs.region) : inputs.region;
   $('rate-note').textContent = `${region} · ${Number(inputs.electricity_rate).toFixed(3)} ${currencyCode()}/kWh`;
   const electricity = data.electricity || {};
-  $('rate-source').textContent = `${electricity.period || (english ? 'Rate needs refresh' : 'Tarif à actualiser')} · ${electricity.status === 'ok' ? (english ? 'CREG incl. tax' : 'CREG TTC') : (english ? 'V4 example value' : 'valeur illustrative V4')}`;
+  $('rate-source').textContent = electricity.status === 'ok'
+    ? `${electricity.period || ''} · ${english ? 'CREG incl. tax' : 'CREG TTC'}`
+    : (english ? 'No electricity rate configured' : 'Aucun tarif électrique configuré');
 }
 
 async function calculateNow() {
   if (!data) return;
+  if (!Object.keys(data.machines || {}).length) {
+    setQuoteStatus(data.app_settings.language === 'en' ? 'Add a printer in Settings before calculating.' : 'Ajoutez une machine dans Paramètres avant de calculer.', true);
+    return;
+  }
   if (currencyCode() !== 'EUR' && !data.currency_rates?.rates?.[currencyCode()]) { setQuoteStatus('Taux de change indisponible : actualisez les sources BCE avant ce devis.', true); return; }
   const inputs = payload();
   if (inputs.region === 'Personnel' && inputs.electricity_rate === null) { setQuoteStatus('Saisissez le tarif personnel', true); return; }
@@ -421,10 +436,10 @@ function paintFreshness() {
   const english = data.app_settings.language === 'en';
   const cat = data.catalog_sync || {}; const elec = data.electricity || {};
   const dates = [cat.fetched_at && `${english?'Catalogues':'Catalogues'} ${window.radisFormatDate?window.radisFormatDate(cat.fetched_at,{dateStyle:'short'}):new Date(cat.fetched_at).toLocaleDateString(localeCode())}`, elec.fetched_at && `CREG ${window.radisFormatDate?window.radisFormatDate(elec.fetched_at,{dateStyle:'short'}):new Date(elec.fetched_at).toLocaleDateString(localeCode())}`].filter(Boolean);
-  $('freshness').textContent = dates.length ? dates.join(' · ') : (english?'V4 workbook values · refresh required':'Données du classeur V4 · actualisation requise');
+  $('freshness').textContent = dates.length ? dates.join(' · ') : (english?'No price data loaded':'Aucun tarif chargé');
   const warnings = [];
-  if (!['ok','partial'].includes(cat.status)) warnings.push(english?'The displayed catalogue contains V4 example prices. Refresh sources before creating a final quote.':'Le catalogue affiché contient les prix illustratifs du classeur V4. Actualisez les sources avant de créer un devis définitif.');
-  if (elec.status !== 'ok') warnings.push(english?'The electricity rate is an example from the V4 workbook.':'Le tarif électrique affiché est une valeur d’exemple reprise du classeur V4.');
+  if (!(data.catalog || []).length) warnings.push(english?'No filament prices are loaded. Refresh a catalogue or enter a custom price.':'Aucun prix de filament n’est chargé. Actualisez un catalogue ou saisissez un prix personnalisé.');
+  if (elec.status !== 'ok' || !Object.keys(elec.rates || {}).length) warnings.push(english?'No electricity price is loaded. Refresh the source or enter a custom rate.':'Aucun tarif électrique n’est chargé. Actualisez la source ou saisissez un tarif personnel.');
   if (cat.last_error) warnings.push(`${english?'Latest catalogue refresh failed':'Échec de la dernière actualisation des catalogues'} : ${cat.last_error}`);
   if (elec.last_error) warnings.push(`${english?'Latest CREG refresh failed':'Échec de la dernière actualisation CREG'} : ${elec.last_error}`);
   const warn = $('data-warning'); warn.classList.toggle('hidden', !warnings.length); warn.textContent = warnings.join(' ');
@@ -661,7 +676,7 @@ function editQuote(quote) {
 function resetNewQuote() {
   editingQuoteId=null;
   for (const id of ['client-name','client-email','project-description','hours','minutes','labor-minutes','failure','markup','manual-rate']) $(id).value='';
-  $('quantity').value='1'; $('region').value='Wallonie'; $('quote-validity').value=data.app_settings.language==='en'&&data.app_settings.default_validity==='30 jours'?'30 days':(data.app_settings.default_validity||'30 jours');
+  $('quantity').value='1'; $('region').value=''; $('manual-rate').value=''; fillRegions(); $('quote-validity').value=data.app_settings.language==='en'&&data.app_settings.default_validity==='30 jours'?'30 days':(data.app_settings.default_validity||'30 jours');
   applyQuoteDefaults();
   if (!data.machines[$('machine').value]) $('machine').value=Object.keys(data.machines)[0]||'';
   setMachineValues(); fillMaterials([{}]); renderFees([{name:'',price:'',quantity:'1'}]);

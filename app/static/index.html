@@ -37,13 +37,13 @@
         <article class="card">
           <div class="section-title"><div class="section-number">03</div><div><h3>Électricité et frais</h3><p>Les paramètres de coût peuvent être ajustés pour chaque estimation.</p></div></div>
           <div class="field-grid four">
-            <label>Région<select id="region"><option>Wallonie</option><option>Belgique</option><option>Flandre</option><option>Bruxelles</option><option>Personnel</option></select></label>
+            <label>Région<select id="region"><option value="">Tarif à choisir</option></select></label>
             <label>Tarif personnel €/kWh<input id="manual-rate" type="number" min="0" step="0.001" placeholder="facultatif"></label>
             <label>Main-d’œuvre (min)<input id="labor-minutes" type="number" min="0" step="1"></label>
             <label id="labor-rate-label">Main-d’œuvre (€/h)<input id="labor-rate" type="number" min="0" step="0.5" readonly aria-readonly="true"><small>Tarif défini dans les paramètres.</small></label>
             <label>Taux d’échec (%) <span class="help" title="Part des impressions qui échouent. Cette provision couvre la matière, l’électricité, l’amortissement et l’entretien consommés par les essais ratés.">?</span><input id="failure" type="number" min="0" max="99" step="0.5"></label>
             <label>Majoration sur coût (%) <span class="help" title="Marge appliquée au coût de production pour calculer le prix de vente hors TVA.">?</span><input id="markup" type="number" min="0" step="1"></label>
-            <label>TVA appliquée<select id="vat"><option value="default">TVA par défaut (21 %)</option><option value="zero">0 %</option></select></label>
+            <label>TVA appliquée<select id="vat"><option value="default">TVA par défaut (0 %)</option><option value="zero">0 %</option></select></label>
           </div>
           <div class="fee-editor"><div class="section-subtitle">Autres frais</div><div class="fee-template-tools"><label>Frais enregistrés<select id="fee-template-select"><option value="">Choisir un frais enregistré…</option></select></label><button id="add-fee-template" class="button button-light" type="button" disabled>Ajouter le frais</button><button id="add-fee" class="button button-light" type="button">Ajouter un frais personnalisé</button></div><div class="table-scroll"><table class="fee-table"><thead><tr><th>Nom du frais</th><th id="fee-price-header">Prix (EUR)</th><th>Quantité</th><th></th></tr></thead><tbody id="fees-body"></tbody></table></div></div>
         </article>
@@ -51,7 +51,7 @@
           <div class="section-title"><div class="section-number">04</div><div><h3 id="quote-title-text">Créer un devis PDF</h3><p>Les tarifs et les paramètres du calcul seront conservés avec le devis.</p></div></div>
           <div class="field-grid three">
             <label>Nom du client<input id="client-name" autocomplete="name" placeholder="Nom ou société"></label>
-            <label>E-mail<input id="client-email" type="email" autocomplete="email" placeholder="client@exemple.be"><small>Facultatif. Sans adresse, le devis sera créé sans envoi par e-mail.</small></label>
+            <label>E-mail<input id="client-email" type="email" autocomplete="email"><small>Facultatif. Sans adresse, le devis sera créé sans envoi par e-mail.</small></label>
             <label>Validité<input id="quote-validity"></label>
           </div>
           <label class="project-description-label">Description du projet (facultatif)<textarea id="project-description" rows="3" placeholder="Description qui figurera sur le devis"></textarea></label>

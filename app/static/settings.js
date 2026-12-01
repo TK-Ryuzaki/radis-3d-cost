@@ -205,10 +205,10 @@ async function init() {
     for (const option of $('currency').options) option.disabled = option.value !== 'EUR' && !settings.currency_rates?.rates?.[option.value];
     $('quote-title').value = app.quote_title || 'Devis — Impression 3D'; $('quote-prefix').value = app.quote_prefix ?? 'RADIS';
     $('invoice-title').value = app.invoice_title || 'Facture — Impression 3D'; $('invoice-prefix').value = app.invoice_prefix || 'RADIS-F';
-    $('payment-terms-days').value = app.payment_terms_days ?? 30; $('legal-name').value = app.legal_name || app.site_title || 'RADIS Laboratory';
+    $('payment-terms-days').value = app.payment_terms_days ?? 30; $('legal-name').value = app.legal_name || '';
     $('legal-address').value = app.legal_address || ''; $('legal-vat-number').value = app.legal_vat_number || '';
     $('payment-iban').value = app.payment_iban || '';
-    $('default-vat').value = app.default_vat ?? 21; $('default-labor-rate').value=Number(app.default_labor_eur_h??15)*fx();$('default-failure-rate').value=app.default_failure_rate??5;$('default-validity').value = app.default_validity || '30 jours';
+    $('default-vat').value = app.default_vat ?? 0; $('default-labor-rate').value=Number(app.default_labor_eur_h??0)*fx();$('default-failure-rate').value=app.default_failure_rate??0;$('default-validity').value = app.default_validity || '30 jours';
     app.custom_fee_templates=Array.isArray(app.custom_fee_templates)?app.custom_fee_templates:[];
     $('site-title').value = app.site_title || 'RADIS Laboratory'; $('page-title').value = app.page_title || 'Calculateur impression 3D';
     $('time-zone').value=app.time_zone||'Europe/Brussels';$('public-base-url').value=app.public_base_url||'';$('guest-link-days').value=app.guest_link_days||90;
@@ -220,7 +220,7 @@ async function init() {
     renderCatalogs(); renderTariffs(); renderMachines(); renderDefaultFees(); applyLocale($('language').value);
     const smtp = settings.smtp || {};
     $('smtp-host').value = smtp.host || ''; $('smtp-port').value = smtp.port || 587; $('smtp-security').value = smtp.security || 'starttls';
-    $('smtp-username').value = smtp.username || ''; $('smtp-sender-email').value = smtp.sender_email || ''; $('smtp-sender-name').value = smtp.sender_name || 'RADIS Laboratory';
+    $('smtp-username').value = smtp.username || ''; $('smtp-sender-email').value = smtp.sender_email || ''; $('smtp-sender-name').value = smtp.sender_name || '';
     $('smtp-password-status').textContent = smtp.password_saved ? 'Un mot de passe SMTP est enregistré.' : 'Aucun mot de passe enregistré.';
     syncAuthControls();
     await loadUsers();
@@ -421,8 +421,7 @@ function applyLocale(language) {
     'Sections des paramètres':'Settings sections','Devis — Impression 3D':'3D Printing Quote','Facture — Impression 3D':'3D Printing Invoice',
     '30 jours':'30 days','Nom de l’entreprise':'Company name','Rue, code postal, ville, pays':'Street, postal code, city, country',
     'Calculateur impression 3D':'3D Printing Cost Calculator','Aperçu du logo':'Logo preview','Aperçu du favicon':'Favicon preview',
-    'smtp.exemple.be':'smtp.example.be','Laisser vide pour conserver':'Leave blank to keep the saved value.',
-    'devis@exemple.be':'quotes@example.be','vous@exemple.be':'you@example.be',
+    'Laisser vide pour conserver':'Leave blank to keep the saved value.',
     'USD — Dollar américain':'USD — US dollar','GBP — Livre sterling':'GBP — Pound sterling','CHF — Franc suisse':'CHF — Swiss franc',
     'CAD — Dollar canadien':'CAD — Canadian dollar','AUD — Dollar australien':'AUD — Australian dollar','JPY — Yen japonais':'JPY — Japanese yen',
     'Valeurs utilisées par défaut pour les nouveaux devis et le calculateur.':'Defaults for new quotes and the calculator.',

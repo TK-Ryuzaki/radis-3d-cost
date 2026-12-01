@@ -39,8 +39,8 @@ Configurez au minimum ces valeurs dans `.env` ou dans l’environnement de la st
 ```dotenv
 POSTGRES_DB=radis
 POSTGRES_USER=radis
-POSTGRES_PASSWORD=REMPLACER_PAR_UN_SECRET_UNIQUE
-INITIAL_ADMIN_PASSWORD=REMPLACER_PAR_UN_SECRET_UNIQUE_DE_16_CARACTERES_MINIMUM
+POSTGRES_PASSWORD=
+INITIAL_ADMIN_PASSWORD=
 DATA_ROOT=/volume1/docker/radis-3d-cost
 APP_BIND_IP=127.0.0.1
 APP_HOST_PORT=8084
@@ -49,7 +49,7 @@ PGID=1001
 COOKIE_SECURE=true
 ```
 
-Générez des secrets dédiés et uniques, par exemple avec `openssl rand -hex 32`; ne réutilisez pas le mot de passe GitHub, Portainer ou NAS. `INITIAL_ADMIN_PASSWORD` sert uniquement à créer l’Admin dans une base PostgreSQL neuve. La première connexion impose un nouveau mot de passe d’au moins 12 caractères. Après avoir vérifié que la connexion Admin fonctionne, retirez `INITIAL_ADMIN_PASSWORD` de l’environnement de Portainer ou videz-la dans `.env`.
+Remplacez les deux valeurs vides par des secrets dédiés et uniques, par exemple avec `openssl rand -hex 32`; ne réutilisez pas le mot de passe GitHub, Portainer ou NAS. `POSTGRES_PASSWORD` est requis par Compose. `INITIAL_ADMIN_PASSWORD` sert uniquement à créer l’Admin dans une base PostgreSQL neuve. La première connexion impose un nouveau mot de passe d’au moins 12 caractères. Après avoir vérifié que la connexion Admin fonctionne, retirez `INITIAL_ADMIN_PASSWORD` de l’environnement de Portainer ou videz-la dans `.env`.
 
 Pour une base existante contenant déjà un compte, ne changez pas les secrets PostgreSQL sans effectuer la procédure de rotation des identifiants de base. `INITIAL_ADMIN_PASSWORD` n’y réinitialise pas le compte.
 
@@ -57,7 +57,7 @@ La clé de chiffrement SMTP est générée dans `data/.smtp-encryption.key` si e
 
 ## 3. Accès à l’image GHCR
 
-L’image `ghcr.io/tk-ryuzaki/3dcost` est publiée séparément du package historique associé à MARA. Après la première publication depuis `Release`, vérifiez que sa visibilité est **Public** dans **GitHub → Packages**. Portainer peut alors la tirer sans compte GitHub ni jeton `read:packages`.
+L’image `ghcr.io/tk-ryuzaki/3dcost` est construite depuis le dépôt public `TK-Ryuzaki/radis-3d-cost`. Après la publication, vérifiez que sa visibilité est **Public** dans **GitHub → Packages**. Portainer peut alors la tirer sans compte GitHub ni jeton `read:packages`.
 
 Le contrôle de version de l’application lit les releases publiques sans `GITHUB_TOKEN`. Aucun jeton GitHub ne doit être ajouté au fichier `.env`.
 
@@ -95,6 +95,8 @@ Dans les paramètres Caddy, configurez le nom de domaine public et le certificat
 ## 6. Première connexion et vérifications
 
 Connectez-vous avec le compte `admin` et le secret `INITIAL_ADMIN_PASSWORD`, puis changez immédiatement ce secret. Dans **Paramètres → Utilisateurs**, créez des comptes dédiés et attribuez seulement les groupes nécessaires. Évitez les tâches quotidiennes avec le compte Admin.
+
+Une base neuve ne contient pas de machine, prix filament, tarif électrique ou coordonnées d’entreprise préremplis. Configurez vos machines et paramètres de calcul dans **Paramètres**, puis actualisez les catalogues et les sources électriques avant de produire un devis.
 
 Vérifiez ensuite :
 

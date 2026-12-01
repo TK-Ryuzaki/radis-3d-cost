@@ -40,6 +40,8 @@ L’onglet **Apparence / CSS** ajuste les tailles des textes, la largeur maximal
 
 ## Catalogues, tarifs électriques et machines
 
+Une installation neuve ne contient aucun profil de machine, prix de filament, tarif électrique, nom légal ou coordonnée personnelle. Ajoutez vos machines, actualisez ou saisissez les tarifs, puis définissez vos paramètres de calcul avant le premier devis. Les valeurs par défaut de TVA, main-d’œuvre et taux d’échec sont à 0; vérifiez-les selon votre situation.
+
 Dans **Sources et machines**, ajoutez ou modifiez les catalogues publics compatibles, activez les sources souhaitées et configurez les prix électriques par pays ou région. Le calculateur peut utiliser un de ces tarifs ou un tarif personnel pour un devis précis. Les statuts et le journal montrent le résultat des actualisations.
 
 Chaque profil de machine contient son nom, sa puissance moyenne, son prix d’achat, sa durée de vie et le tarif d’entretien horaire. Le calculateur affiche ces valeurs en lecture seule. La facture d’achat et le numéro de série d’une machine ne sont visibles que par les administrateurs.

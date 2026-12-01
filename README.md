@@ -12,7 +12,7 @@ Le code du projet est distribué sous **PolyForm Noncommercial License 1.0.0**. 
 - **Release** contient le code validé à distribuer. Après validation, les mainteneurs y fusionnent `Dev`, incrémentent `VERSION` et ajoutent les notes dans `CHANGELOG.md`.
 - Le workflow GitHub relance les contrôles sur `Release`, construit l’image et la publie dans GHCR. Une release GitHub est créée depuis le changelog.
 
-L’image publique est publiée séparément sous `ghcr.io/tk-ryuzaki/3dcost`, depuis la branche `Release` de ce dépôt. Ce package GHCR est indépendant de l’ancien package associé à MARA. `latest` suit la dernière publication et les tags versionnés permettent d’épingler une version précise.
+L’image publique est publiée sous `ghcr.io/tk-ryuzaki/3dcost`, depuis la branche `Release` de ce dépôt. `latest` suit la dernière publication et les tags versionnés permettent d’épingler une version précise.
 
 ## Démarrage avec Docker Compose
 
@@ -78,7 +78,7 @@ Le logo et le favicon n'acceptent plus d'URL distante. La page **Paramètres** a
 
 ## Sources et conservation des valeurs
 
-Le catalogue Bambu est chargé depuis la page de collection officielle configurée dans `BAMBU_COLLECTION_URL` (domaine Shopify EU `bambulab-eu.myshopify.com`). L'application retire les antislashs accidentels et le préfixe de langue Shopify (`/en-be/`), puis utilise d'abord le flux public Shopify groupé (jusqu'à 250 produits par requête). Si une boutique refuse ce flux ou renvoie une limitation `429`, l'import récupère les fiches produit publiques avec au plus quatre requêtes simultanées. Les anciennes URL `/products.json` sont converties en page de collection; l'ancien hôte `eu.store.bambulab.com` est remplacé par le domaine Shopify EU. Les variantes tarifées comprennent matière, couleur/option, SKU, format, poids, prix courant, prix catalogue éventuel, disponibilité, lien et date de collecte. Les références qui disparaissent du flux sont conservées comme indisponibles. Les valeurs V4 présentes au premier lancement sont marquées comme exemples et le bandeau le signale.
+Le catalogue Bambu est chargé depuis la page de collection officielle configurée dans `BAMBU_COLLECTION_URL` (domaine Shopify EU `bambulab-eu.myshopify.com`). L'application retire les antislashs accidentels et le préfixe de langue Shopify (`/en-be/`), puis utilise d'abord le flux public Shopify groupé (jusqu'à 250 produits par requête). Si une boutique refuse ce flux ou renvoie une limitation `429`, l'import récupère les fiches produit publiques avec au plus quatre requêtes simultanées. Les anciennes URL `/products.json` sont converties en page de collection; l'ancien hôte `eu.store.bambulab.com` est remplacé par le domaine Shopify EU. Les variantes tarifées comprennent matière, couleur/option, SKU, format, poids, prix courant, prix catalogue éventuel, disponibilité, lien et date de collecte. Les références qui disparaissent du flux sont conservées comme indisponibles. Une installation neuve démarre sans références de filament; l'actualisation charge les tarifs depuis les sources configurées.
 
 La source CREG est le tableau de bord mensuel PDF. L'import retient la ligne résidentielle « prix moyen commercial de l'électricité (all in) » à 3 500 kWh/an et divise les factures annuelles des quatre zones par 3 500. L'import valide les valeurs avant remplacement; sur erreur, le dernier tarif reste enregistré et l'erreur est montrée dans l'interface.
 
@@ -114,7 +114,7 @@ Le mode **OIDC (Synology SSO)** utilise l'URL Well-known, l'Application ID et le
 
 ## Limites de cette version
 
-- Les valeurs machine et tarifs de départ sont les valeurs illustratives de V4. Le bandeau les identifie jusqu'à une actualisation réussie.
+- Une installation neuve ne contient aucune machine, bobine de filament, prix catalogue ni tarif électrique. Ajoutez une machine et actualisez les sources ou saisissez vos propres tarifs avant de créer un devis.
 - Les pages publiques Bambu, eSUN et le PDF CREG peuvent évoluer. Toute extraction échouée conserve les données valides déjà présentes; le statut et le journal indiquent l'échec par source.
 - Les coordonnées et mentions TVA de l'émetteur et du client doivent être vérifiées avant usage commercial. Tous les utilisateurs partagent les mêmes réglages et archives; les documents ne sont pas cloisonnés par utilisateur.
 - Les liens invités et QR nécessitent une origine HTTPS publique configurée. Les étiquettes sont envoyées au navigateur en PDF; l'impression réseau Brother n'est pas pilotée par le serveur.

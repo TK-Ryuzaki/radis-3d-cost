@@ -134,17 +134,10 @@ class UploadSizeLimitMiddleware:
             await JSONResponse(status_code=413, content={"detail": message})(scope, receive, send)
 LOCK = DatabaseLock()
 LOGGER = logging.getLogger(__name__)
-MACHINES = {
-    "Bambu Lab X1C": {"power_w": 150, "purchase_eur": 1200, "life_hours": 5000, "maintenance_eur_h": 0.10},
-    "Bambu Lab A1": {"power_w": 100, "purchase_eur": 400, "life_hours": 5000, "maintenance_eur_h": 0.08},
-}
-SEED_FILAMENTS = [
-    ("PLA Basic", "PLA Basic - Recharge", "Recharge", 22.99), ("PLA Basic", "PLA Basic - Bobine", "Bobine", 25.99),
-    ("PLA Matte", "PLA Matte - Recharge", "Recharge", 22.99), ("PLA Matte", "PLA Matte - Bobine", "Bobine", 25.99),
-    ("PETG HF", "PETG HF - Recharge", "Recharge", 22.99), ("PETG HF", "PETG HF - Bobine", "Bobine", 25.99),
-    ("PETG Translucent", "PETG Translucent - Recharge", "Recharge", 22.99), ("PETG Translucent", "PETG Translucent - Bobine", "Bobine", 25.99),
-    ("ABS", "ABS - Recharge", "Recharge", 22.99), ("ABS", "ABS - Bobine", "Bobine", 25.99), ("PLA Silk+", "PLA Silk+ - Bobine", "Bobine", 25.99),
-]
+MACHINES: dict[str, dict[str, float]] = {}
+PUBLIC_REPOSITORY = "TK-Ryuzaki/radis-3d-cost"
+PUBLIC_RELEASES_API_URL = f"https://api.github.com/repos/{PUBLIC_REPOSITORY}/releases/latest"
+PUBLIC_RELEASES_TAG_PREFIX = f"/{PUBLIC_REPOSITORY}/releases/tag/"
 
 
 def app_timezone(app_settings: dict[str, Any] | None = None) -> ZoneInfo:
@@ -158,17 +151,52 @@ def app_timezone(app_settings: dict[str, Any] | None = None) -> ZoneInfo:
 
 
 def seed_state() -> dict[str, Any]:
-    catalog = [{"key": f"example-{i}", "brand": "Bambu Lab", "material": material, "product": name, "sku": "", "color": "À sélectionner", "format": fmt,
-                "weight_g": 1000, "price_eur": price, "compare_at_price_eur": None, "available": True, "source": "Valeur illustrative du classeur V4",
-                "url": "https://eu.store.bambulab.com/", "fetched_at": "", "example": True}
-               for i, (material, name, fmt, price) in enumerate(SEED_FILAMENTS)]
-    bills = {"Wallonie": 1606.05, "Belgique": 1542.84, "Flandre": 1475.05, "Bruxelles": 1655.42}
-    return {"machines": MACHINES, "app_settings": {"quote_title": "Devis — Impression 3D", "quote_prefix": "RADIS", "invoice_title": "Facture — Impression 3D", "invoice_prefix": "RADIS-F", "payment_terms_days": 30, "payment_iban": "", "legal_name": "RADIS Laboratory", "legal_address": "", "legal_vat_number": "", "contact_email": "", "contact_phone": "", "contact_website": "", "public_base_url": "", "guest_link_days": 90, "default_vat": 21, "default_labor_eur_h": 15, "default_failure_rate": 5, "custom_fee_templates": [], "default_validity": "30 jours", "site_title": "RADIS Laboratory", "page_title": "Calculateur impression 3D", "logo_url": "/static/logo.svg", "favicon_url": "/static/favicon.svg", "currency": "EUR", "language": "fr", "time_zone": "Europe/Brussels", "ui_font_body_px": 16, "ui_font_small_px": 11, "ui_font_table_px": 10, "ui_font_title_px": 26, "ui_content_width_px": 1460, "ui_density": "standard", "auth_provider": "local", "authentik_trusted_proxy_cidrs": [], "authentik_username_header": "X-authentik-username", "authentik_groups_header": "X-authentik-groups", "authentik_admin_group": "Admin", "authentik_quotes_group": "Devis", "authentik_billing_group": "Facturation", "authentik_stock_group": "GestionStock", "authentik_budget_group": "Budget", "oidc_well_known_url": "", "oidc_client_id": "", "oidc_client_secret_encrypted": "", "oidc_groups_claim": "groups", "oidc_admin_group": "Admin", "oidc_quotes_group": "Devis", "oidc_billing_group": "Facturation", "oidc_stock_group": "GestionStock", "oidc_budget_group": "Budget", "oidc_scope": "openid profile email groups", "local_admin_fallback_enabled": True, "local_admin_ip_restriction_enabled": False, "local_admin_allowed_cidrs": [], "stock_qr_label_mm": 24, "stock_label_width_mm": 54, "stock_label_height_mm": 17, "stock_label_printer_name": ""}, "currency_rates": {"base": "EUR", "rates": {"EUR": 1.0}, "status": "pending", "source": "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml"}, "catalog_sources": [{"id": "bambu-eu", "name": "Bambu Lab EU", "url": os.getenv("BAMBU_COLLECTION_URL", "https://bambulab-eu.myshopify.com/en-be/collections/bambu-lab-3d-printer-filament"), "enabled": True}],
-            "manual_tariffs": [], "catalog": catalog,
-            "catalog_sync": {"status": "exemples", "message": "Valeurs illustratives V4; actualiser pour obtenir les prix courants.", "fetched_at": None},
-            "electricity": {"rates": {r: round(v / 3500, 5) for r, v in bills.items()}, "annual_bill_eur": bills,
-                            "period": "2026-10 (exemple du classeur)", "source": "https://www.creg.be/fr/professionnels/fonctionnement-et-monitoring-du-marche/tableau-de-bord",
-            "fetched_at": None, "status": "exemple"}, "refresh_log": [], "quotes": [], "invoices": [], "quote_sequences": {}, "next_invoice_sequence": 1}
+    return {
+        "machines": {},
+        "app_settings": {
+            "quote_title": "Devis — Impression 3D", "quote_prefix": "RADIS",
+            "invoice_title": "Facture — Impression 3D", "invoice_prefix": "RADIS-F",
+            "payment_terms_days": 30, "payment_iban": "", "legal_name": "",
+            "legal_address": "", "legal_vat_number": "", "contact_email": "",
+            "contact_phone": "", "contact_website": "", "public_base_url": "",
+            "guest_link_days": 90, "default_vat": 0, "default_labor_eur_h": 0,
+            "default_failure_rate": 0, "custom_fee_templates": [], "default_validity": "30 jours",
+            "site_title": "RADIS Laboratory", "page_title": "Calculateur impression 3D",
+            "logo_url": "/static/logo.svg", "favicon_url": "/static/favicon.svg",
+            "currency": "EUR", "language": "fr", "time_zone": "Europe/Brussels",
+            "ui_font_body_px": 16, "ui_font_small_px": 11, "ui_font_table_px": 10,
+            "ui_font_title_px": 26, "ui_content_width_px": 1460, "ui_density": "standard",
+            "auth_provider": "local", "authentik_trusted_proxy_cidrs": [],
+            "authentik_username_header": "X-authentik-username", "authentik_groups_header": "X-authentik-groups",
+            "authentik_admin_group": "Admin", "authentik_quotes_group": "Devis",
+            "authentik_billing_group": "Facturation", "authentik_stock_group": "GestionStock",
+            "authentik_budget_group": "Budget", "oidc_well_known_url": "", "oidc_client_id": "",
+            "oidc_client_secret_encrypted": "", "oidc_groups_claim": "groups", "oidc_admin_group": "Admin",
+            "oidc_quotes_group": "Devis", "oidc_billing_group": "Facturation",
+            "oidc_stock_group": "GestionStock", "oidc_budget_group": "Budget",
+            "oidc_scope": "openid profile email groups", "local_admin_fallback_enabled": True,
+            "local_admin_ip_restriction_enabled": False, "local_admin_allowed_cidrs": [],
+            "stock_qr_label_mm": 24, "stock_label_width_mm": 54, "stock_label_height_mm": 17,
+            "stock_label_printer_name": "",
+        },
+        "currency_rates": {
+            "base": "EUR", "rates": {"EUR": 1.0}, "status": "pending",
+            "source": "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml",
+        },
+        "catalog_sources": [{
+            "id": "bambu-eu", "name": "Bambu Lab EU",
+            "url": os.getenv("BAMBU_COLLECTION_URL", "https://bambulab-eu.myshopify.com/en-be/collections/bambu-lab-3d-printer-filament"),
+            "enabled": True,
+        }],
+        "manual_tariffs": [], "catalog": [],
+        "catalog_sync": {"status": "pending", "message": "Aucun prix de filament chargé. Actualisez les catalogues pour récupérer les tarifs courants.", "fetched_at": None},
+        "electricity": {
+            "rates": {}, "annual_bill_eur": {}, "period": "",
+            "source": "https://www.creg.be/fr/professionnels/fonctionnement-et-monitoring-du-marche/tableau-de-bord",
+            "fetched_at": None, "status": "pending",
+        },
+        "refresh_log": [], "quotes": [], "invoices": [], "quote_sequences": {}, "next_invoice_sequence": 1,
+    }
 
 
 def write_state(state: dict[str, Any]) -> None:
@@ -241,7 +269,7 @@ def write_smtp_settings(config: dict[str, Any]) -> None:
 
 
 def read_smtp_settings() -> dict[str, Any]:
-    defaults = {"host": "", "port": 587, "security": "starttls", "username": "", "sender_email": "", "sender_name": "RADIS Laboratory", "password": ""}
+    defaults = {"host": "", "port": 587, "security": "starttls", "username": "", "sender_email": "", "sender_name": "", "password": ""}
     try:
         saved = json.loads(SMTP_SETTINGS_FILE.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -562,7 +590,7 @@ async def lifespan(_: FastAPI):
     yield
 
 
-app = FastAPI(title="RADIS Laboratory — Calculateur impression 3D", version=os.getenv("APP_VERSION", "0.4.1"), lifespan=lifespan,
+app = FastAPI(title="RADIS Laboratory — Calculateur impression 3D", version=os.getenv("APP_VERSION", "0.4.2"), lifespan=lifespan,
               docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(UploadSizeLimitMiddleware)
 
@@ -589,22 +617,22 @@ def latest_app_release() -> dict[str, Any]:
     with VERSION_CHECK_LOCK:
         if now < float(VERSION_CHECK_CACHE.get("expires_at", 0)):
             return {key: value for key, value in VERSION_CHECK_CACHE.items() if key != "expires_at"}
-        token = os.getenv("GITHUB_TOKEN", "").strip()
         headers = {"Accept": "application/vnd.github+json",
                    "X-GitHub-Api-Version": "2022-11-28",
                    "User-Agent": "RADIS-3D-Cost-version-check"}
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
         try:
             response = requests.get(
-                "https://api.github.com/repos/TK-Ryuzaki/radis-3d-cost/releases/latest",
+                PUBLIC_RELEASES_API_URL,
                 headers=headers, timeout=(2, 4), allow_redirects=False,
             )
             response.raise_for_status()
             release = response.json()
             latest = str(release.get("tag_name") or "").strip()
             release_url = str(release.get("html_url") or "")
-            if not _version_tuple(latest) or urlsplit(release_url).hostname != "github.com":
+            parsed_release_url = urlsplit(release_url)
+            if (not _version_tuple(latest) or parsed_release_url.scheme != "https"
+                    or parsed_release_url.hostname != "github.com" or parsed_release_url.username
+                    or parsed_release_url.password or parsed_release_url.path != f"{PUBLIC_RELEASES_TAG_PREFIX}{latest}"):
                 raise ValueError("Réponse GitHub invalide")
             current = _version_tuple(app.version)
             newer = bool(current and _version_tuple(latest) > current)
@@ -1596,14 +1624,14 @@ def save_settings(payload: dict[str, Any]) -> dict[str, str]:
         if payment_iban and not valid_iban(payment_iban):
             raise ValueError("L’IBAN doit être complet et valide (contrôle IBAN incorrect).")
         app_settings["payment_iban"] = payment_iban
-        vat = float(app_settings.get("default_vat", 21))
+        vat = float(app_settings.get("default_vat", 0))
         if not math.isfinite(vat) or vat < 0 or vat > 100:
             raise ValueError("La TVA par défaut doit être comprise entre 0 et 100 %.")
-        default_labor = float(app_settings.get("default_labor_eur_h", 15))
+        default_labor = float(app_settings.get("default_labor_eur_h", 0))
         if not math.isfinite(default_labor) or default_labor < 0 or default_labor > 1_000_000:
             raise ValueError("Le tarif de main-d’œuvre doit être compris entre 0 et 1 000 000 EUR/h.")
         app_settings["default_labor_eur_h"] = default_labor
-        default_failure = float(app_settings.get("default_failure_rate", 5))
+        default_failure = float(app_settings.get("default_failure_rate", 0))
         if not math.isfinite(default_failure) or default_failure < 0 or default_failure > 99:
             raise ValueError("Le taux d’échec par défaut doit être compris entre 0 et 99 %.")
         app_settings["default_failure_rate"] = default_failure
@@ -1748,7 +1776,7 @@ def test_smtp(payload: dict[str, Any]) -> dict[str, str]:
         raise HTTPException(status_code=422, detail="Enregistrez une adresse d’expéditeur valide dans les paramètres SMTP.")
     message = EmailMessage()
     message["Subject"] = "Test de configuration SMTP — RADIS Laboratory"
-    message["From"] = formataddr((config.get("sender_name", "RADIS Laboratory"), config["sender_email"]), charset="utf-8")
+    message["From"] = formataddr((config.get("sender_name", ""), config["sender_email"]), charset="utf-8")
     message["To"] = recipient
     message.set_content("Cet e-mail confirme que la configuration SMTP de RADIS Laboratory fonctionne.")
     try:
@@ -2037,7 +2065,10 @@ def make_pdf(quote: dict[str, Any], document_type: str = "quote") -> bytes:
         return en if language == "en" else fr
     def amount(value: Any) -> str:
         return f"{currency} {float(value or 0):.{currency_decimals}f}"
-    story = [site_logo_flowable(app_settings), Spacer(1, 3 * mm), Paragraph(escape(str(app_settings.get("legal_name") or app_settings.get("site_title", "RADIS Laboratory"))), styles["Title"]), Paragraph(escape(quote_title), styles["Heading2"]), Spacer(1, 5 * mm)]
+    story = [site_logo_flowable(app_settings), Spacer(1, 3 * mm)]
+    if str(app_settings.get("legal_name") or "").strip():
+        story.append(Paragraph(escape(str(app_settings["legal_name"]).strip()), styles["Title"]))
+    story.extend([Paragraph(escape(quote_title), styles["Heading2"]), Spacer(1, 5 * mm)])
     client = invoice.get("bill_to", {}) if invoice else quote.get("client", {})
     doc_number = invoice.get("invoice_number") if invoice else quote["number"]
     doc_date = invoice.get("invoice_date") if invoice else quote["date"]
@@ -3025,7 +3056,7 @@ def email_invoice(invoice_id: str, payload: dict[str, Any]) -> dict[str, str]:
     expiry_date = guest_expiry_label(expires_at, read_state(include_documents=False).get("app_settings", {}), english)
     message = EmailMessage()
     message["Subject"] = f"{'Invoice' if english else 'Facture'} {number} — {seller}"
-    message["From"] = formataddr((config.get("sender_name", "RADIS Laboratory"), config["sender_email"]), charset="utf-8")
+    message["From"] = formataddr((config.get("sender_name", ""), config["sender_email"]), charset="utf-8")
     message["To"] = recipient
     guest_text = (f"View your invoice: {guest_url}\nInvoice reference: {complete.get('invoice_number')}\nIdentification code: {access_code}\nOnline access: {retention_days} days, until {expiry_date}.\n" if english else f"Consultez votre facture : {guest_url}\nRéférence de facture : {complete.get('invoice_number')}\nCode d’identification : {access_code}\nAccès en ligne : {retention_days} jours, jusqu’au {expiry_date}.\n")
     message.set_content((f"Hello,\n\nPlease find attached invoice {number}.\n{guest_text}\nRegards,\n{seller}" if english else f"Bonjour,\n\nVeuillez trouver ci-joint la facture {number}.\n{guest_text}\nCordialement,\n{seller}"))
@@ -3088,7 +3119,7 @@ def email_quote(quote_id: str, payload: dict[str, Any]) -> dict[str, str]:
     expiry_date = guest_expiry_label(expires_at, read_state(include_documents=False).get("app_settings", {}), english)
     message = EmailMessage()
     message["Subject"] = f"{'Quote' if english else 'Devis'} {safe_number} v{quote.get('version', 1)} — {site_name}"
-    message["From"] = formataddr((config.get("sender_name", "RADIS Laboratory"), config["sender_email"]), charset="utf-8")
+    message["From"] = formataddr((config.get("sender_name", ""), config["sender_email"]), charset="utf-8")
     message["To"] = recipient
     if english:
         message.set_content(f"Hello,\n\nPlease find attached quote {safe_number}, version {quote.get('version', 1)}, prepared by {site_name}.\nView your quote: {guest_url}\nQuote reference: {quote.get('number')}\nIdentification code: {access_code}\nOnline access: {retention_days} days, until {expiry_date}.\n\nRegards,\n{config.get('sender_name', 'RADIS Laboratory')}")
