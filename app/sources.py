@@ -14,7 +14,7 @@ from html.parser import HTMLParser
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qs, urljoin, urlsplit, urlunsplit
 
 import pdfplumber
 import requests
@@ -143,17 +143,19 @@ def normalize_esun_url(value: str) -> str:
 
 
 def _weight_g(variant: dict[str, Any], product: dict[str, Any]) -> float | None:
+    # Prefer the size sold in the variant label over shipping/package weight.
+    # Shopify stores often set the latter 20–40% above net filament weight.
+    text = f"{variant.get('title', '')} {variant.get('option1', '')} {variant.get('option2', '')} {variant.get('option3', '')} {product.get('title', '')}"
+    match = re.search(r"(?<![\d.,])(\d+(?:[.,]\d+)?)\s*(kg|g)\b", text, re.I)
+    if match:
+        value = float(match.group(1).replace(",", "."))
+        return value * (1000 if match.group(2).lower() == "kg" else 1)
     weight = variant.get("weight")
     unit = str(variant.get("weight_unit") or "g").lower()
     if weight is None and variant.get("grams"):
         return float(variant["grams"])
     if weight:
         return float(weight) * ({"kg": 1000, "g": 1, "lb": 453.592, "oz": 28.3495}.get(unit, 1))
-    text = f"{variant.get('title', '')} {product.get('title', '')}"
-    match = re.search(r"(\d+(?:[.,]\d+)?)\s*(kg|g)\b", text, re.I)
-    if match:
-        value = float(match.group(1).replace(",", "."))
-        return value * (1000 if match.group(2).lower() == "kg" else 1)
     return None
 
 
@@ -203,8 +205,15 @@ class _EsunPageParser(HTMLParser):
         self.product_links: set[str] = set()
         self.meta: dict[str, str] = {}
         self.json_ld: list[str] = []
+        self.magento_json: list[str] = []
+        self.shopify_json: list[str] = []
+        self.variant_labels: dict[str, str] = {}
         self.visible_text: list[str] = []
         self._json_ld_depth = 0
+        self._magento_depth = 0
+        self._shopify_depth = 0
+        self._option_value: str | None = None
+        self._option_text: list[str] = []
         self._hidden_depth = 0
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
@@ -219,38 +228,348 @@ class _EsunPageParser(HTMLParser):
         if tag == "script" and "ld+json" in (values.get("type") or "").lower():
             self._json_ld_depth += 1
             self.json_ld.append("")
+        elif tag == "script" and "text/x-magento-init" in (values.get("type") or "").lower():
+            self._magento_depth += 1
+            self.magento_json.append("")
+        elif tag == "script" and (values.get("id") or "").lower() in {"xcotton_pp_variants", "variant-picker-data", "productjson", "product-json"}:
+            self._shopify_depth += 1
+            self.shopify_json.append("")
+        elif tag == "option" and values.get("value") is not None:
+            self._option_value = str(values["value"])
+            self._option_text = []
         elif tag in {"script", "style", "noscript"}:
             self._hidden_depth += 1
 
     def handle_endtag(self, tag: str) -> None:
         if tag == "script" and self._json_ld_depth:
             self._json_ld_depth -= 1
+        elif tag == "script" and self._magento_depth:
+            self._magento_depth -= 1
+        elif tag == "script" and self._shopify_depth:
+            self._shopify_depth -= 1
+        elif tag == "option" and self._option_value is not None:
+            label = " ".join(" ".join(self._option_text).split())
+            if label:
+                self.variant_labels[self._option_value] = label
+            self._option_value = None
+            self._option_text = []
         elif tag in {"script", "style", "noscript"} and self._hidden_depth:
             self._hidden_depth -= 1
 
     def handle_data(self, data: str) -> None:
         if self._json_ld_depth and self.json_ld:
             self.json_ld[-1] += data
+        elif self._magento_depth and self.magento_json:
+            self.magento_json[-1] += data
+        elif self._shopify_depth and self.shopify_json:
+            self.shopify_json[-1] += data
+        elif self._option_value is not None:
+            self._option_text.append(data)
         elif not self._hidden_depth:
             clean = " ".join(data.split())
             if clean:
                 self.visible_text.append(clean)
 
 
+class _ArianeProductParser(HTMLParser):
+    """Extract product cards and pagination from ArianePlast's PrestaShop pages."""
+
+    VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.products: list[dict[str, str]] = []
+        self.page_links: list[str] = []
+        self._in_product_list = False
+        self._product_list_depth = 0
+        self._card: dict[str, Any] | None = None
+        self._card_div_depth = 0
+        self._title_capture_depth = 0
+        self._price_capture_depth = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        values = dict(attrs)
+        classes = set((values.get("class") or "").split())
+        if tag == "div" and values.get("id") == "js-product-list":
+            self._in_product_list = True
+            self._product_list_depth = 1
+        elif self._in_product_list and tag == "div":
+            self._product_list_depth += 1
+
+        if tag == "a":
+            href = values.get("href") or ""
+            if re.search(r"[?&]page=\d+", href, re.I):
+                self.page_links.append(href)
+
+        starts_card = tag == "div" and "product-miniature" in classes and self._card is None and self._in_product_list
+        if starts_card:
+            self._card = {"name_parts": [], "price_parts": [], "href": "", "image_alt": "", "id": str(values.get("data-id-product") or ""), "attribute_id": str(values.get("data-id-product-attribute") or "")}
+            self._card_div_depth = 1
+            self._title_capture_depth = 0
+            self._price_capture_depth = 0
+        elif self._card is not None and tag == "div":
+            self._card_div_depth += 1
+
+        if self._card is not None:
+            href = values.get("href") or ""
+            if not self._card["href"] and re.search(r"/\d+(?:-\d+)?-[^/?#]+\.html(?:[#?]|$)", href, re.I):
+                self._card["href"] = href
+            if tag == "img" and values.get("alt") and not self._card["image_alt"]:
+                self._card["image_alt"] = str(values["alt"])
+            if "product-title" in classes:
+                self._title_capture_depth = 1
+            elif self._title_capture_depth and tag not in self.VOID_TAGS:
+                self._title_capture_depth += 1
+            if values.get("itemprop") == "price":
+                content = values.get("content")
+                if content:
+                    self._card["price"] = str(content)
+                else:
+                    self._price_capture_depth = 1
+            elif self._price_capture_depth and tag not in self.VOID_TAGS:
+                self._price_capture_depth += 1
+            elif "price" in classes and "regular-price" not in classes and not self._card.get("price"):
+                self._price_capture_depth = 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if self._title_capture_depth:
+            self._title_capture_depth -= 1
+        if self._price_capture_depth:
+            self._price_capture_depth -= 1
+        if self._card is not None and tag == "div":
+            self._card_div_depth -= 1
+            if self._card_div_depth <= 0:
+                self.products.append(self._card)
+                self._card = None
+                self._title_capture_depth = 0
+                self._price_capture_depth = 0
+        if self._in_product_list and tag == "div":
+            self._product_list_depth -= 1
+            if self._product_list_depth <= 0:
+                self._in_product_list = False
+
+    def handle_data(self, data: str) -> None:
+        if self._card is None:
+            return
+        if self._title_capture_depth:
+            self._card["name_parts"].append(data)
+        if self._price_capture_depth:
+            self._card["price_parts"].append(data)
+
+
+def _magento_json_configs(script_contents: list[str]) -> list[dict[str, Any]]:
+    configs: list[dict[str, Any]] = []
+
+    def visit(value: Any) -> None:
+        if isinstance(value, dict):
+            candidate = value.get("jsonConfig")
+            if isinstance(candidate, dict) and isinstance(candidate.get("optionPrices"), dict):
+                configs.append(candidate)
+            for child in value.values():
+                if isinstance(child, (dict, list)):
+                    visit(child)
+        elif isinstance(value, list):
+            for child in value:
+                visit(child)
+
+    for script in script_contents:
+        try:
+            visit(json.loads(script))
+        except (json.JSONDecodeError, TypeError):
+            continue
+    return configs
+
+
+def _magento_option_values(config: dict[str, Any], variant_id: str) -> dict[str, str]:
+    selected = (config.get("index") or {}).get(str(variant_id), {})
+    values: dict[str, str] = {}
+    if not isinstance(selected, dict):
+        return values
+    for attribute_id, option_id in selected.items():
+        attribute = (config.get("attributes") or {}).get(str(attribute_id), {})
+        if not isinstance(attribute, dict):
+            continue
+        label = str(attribute.get("label") or attribute.get("code") or "")
+        for option in attribute.get("options", []):
+            if isinstance(option, dict) and str(option.get("id")) == str(option_id):
+                values[label] = str(option.get("label") or "")
+                break
+    return values
+
+
+def _price_amount(value: Any) -> float | None:
+    text = unescape(str(value or "")).replace("\xa0", " ").strip()
+    match = re.search(r"\d[\d\s.,]*", text)
+    if not match:
+        return None
+    number = re.sub(r"\s", "", match.group(0))
+    if "," in number and "." in number:
+        number = number.replace(".", "").replace(",", ".") if number.rfind(",") > number.rfind(".") else number.replace(",", "")
+    elif "," in number:
+        number = number.replace(",", ".")
+    try:
+        return float(number)
+    except ValueError:
+        return None
+
+
+def _ariane_weight(value: str) -> float | None:
+    text = unescape(value).replace("\xa0", " ").replace("_", " ")
+    match = re.search(r"(?<![\d.,])(\d+(?:[.,]\d+)?)\s*(kg|g)\b", text, re.I)
+    if not match:
+        return None
+    amount = float(match.group(1).replace(",", "."))
+    return round(amount * (1000 if match.group(2).lower() == "kg" else 1), 1)
+
+
+def _catalog_material(title: str) -> str:
+    match = re.search(r"(?<![A-Z0-9])(?:E)?(PET-G|PETG|PCTG|PLA|ABS|ASA|TPU|PVA|PA(?:\d+)?|PC|HIPS|NYLON|PVB|PEEK)(?![A-Z])", title, re.I)
+    return match.group(1).upper().replace("PET-G", "PETG") if match else "Filament"
+
+
+def refresh_arianeplast(source_url: str, source_name: str, source_id: str) -> dict[str, Any]:
+    """Read ArianePlast's public PrestaShop manufacturer/category catalogue."""
+    base = _clean_url(source_url)
+    session = requests.Session()
+    session.headers.update({"User-Agent": UA, "Accept-Language": "fr-BE,fr;q=0.9,en;q=0.8", "Accept": "text/html,application/xhtml+xml"})
+    current_url = base
+    visited: set[str] = set()
+    records: list[dict[str, Any]] = []
+    known_urls: set[str] = set()
+    for _ in range(50):
+        if current_url in visited:
+            break
+        visited.add(current_url)
+        response = _safe_get(session, current_url, timeout=35)
+        response.raise_for_status()
+        parser = _ArianeProductParser()
+        parser.feed(response.text)
+        page_records = 0
+        for item in parser.products:
+            raw_href = str(item.get("href") or "")
+            title = " ".join(" ".join(item.get("name_parts") or []).split()) or str(item.get("image_alt") or "").strip()
+            if not raw_href or not title:
+                continue
+            material = _catalog_material(f"{title} {raw_href}")
+            if material == "Filament" and not re.search(r"filament|impression 3d", title, re.I):
+                continue
+            original_weight_source = f"{title} {raw_href}"
+            weight = _ariane_weight(original_weight_source)
+            price_text = str(item.get("price") or " ".join(item.get("price_parts") or []))
+            price = _price_amount(price_text)
+            if weight is None or price is None or price <= 0:
+                continue
+            product_url = urlunsplit((*urlsplit(urljoin(base, raw_href))[:3], "", ""))
+            product_sku = str(item.get("id") or urlsplit(product_url).path.rsplit("/", 1)[-1])
+            variant_id = str(item.get("attribute_id") or "")
+            unique_key = f"{product_sku}-{variant_id or '0'}"
+            if unique_key in known_urls:
+                continue
+            known_urls.add(unique_key)
+            page_records += 1
+            records.append({"key": f"{source_id}:{product_sku}-{variant_id or '0'}", "source_id": source_id,
+                            "brand": re.sub(r"\s+(?:EU|Europe)$", "", source_name, flags=re.I).strip() or "ArianePlast",
+                            "material": material, "product": title, "sku": f"{product_sku}-{variant_id or '0'}",
+                            "color": title, "format": "Recharge" if re.search(r"recharge|refil", title, re.I) else "Bobine",
+                            "weight_g": weight, "price_eur": round(price, 2), "compare_at_price_eur": None,
+                            "available": True, "url": product_url, "fetched_at": now_iso(), "source": source_name})
+        response.close()
+        if page_records == 0:
+            break
+        current_page = int(parse_qs(urlsplit(current_url).query).get("page", ["1"])[0])
+        next_pages = []
+        for href in parser.page_links:
+            candidate = urljoin(current_url, href)
+            for page_num in parse_qs(urlsplit(candidate).query).get("page", []):
+                if page_num.isdigit() and int(page_num) > current_page:
+                    next_pages.append((int(page_num), candidate))
+        if not next_pages:
+            break
+        current_url = min(next_pages, key=lambda item: item[0])[1]
+        time.sleep(0.3)
+    records = _dedupe_catalog_records(records)
+    if not records:
+        raise ValueError("La page ArianePlast répond, mais aucun produit avec prix et poids lisibles n’a été trouvé.")
+    return {"products": records, "source": base, "fetched_at": now_iso(), "status": "ok", "count": len(records)}
+
+
 def _shopify_get(session: requests.Session, url: str, *, params: dict[str, Any] | None = None) -> requests.Response:
-    response = _safe_get(session, url, params=params, timeout=35)
-    if response.status_code == 429:
-        retry_after = response.headers.get("Retry-After", "5")
+    response: requests.Response | None = None
+    for attempt in range(3):
+        response = _safe_get(session, url, params=params, timeout=35)
+        if response.status_code != 429 or attempt == 2:
+            return response
+        retry_after = response.headers.get("Retry-After", "2")
         try:
             delay = float(retry_after)
         except ValueError:
             try:
                 delay = (parsedate_to_datetime(retry_after) - datetime.now(timezone.utc)).total_seconds()
             except (TypeError, ValueError):
-                delay = 5
-        time.sleep(max(1, min(delay, 90)))
-        response = _safe_get(session, url, params=params, timeout=35)
+                delay = 2
+        response.close()
+        time.sleep(max(1, min(delay, 12)))
+    assert response is not None
     return response
+
+
+def _shopify_html_product(product_url: str, html: str) -> dict[str, Any] | None:
+    parser = _EsunPageParser()
+    parser.feed(html)
+    shopify_products: list[dict[str, Any]] = []
+
+    def find_shopify_product(value: Any) -> None:
+        if isinstance(value, dict):
+            if isinstance(value.get("variants"), list) and value.get("title"):
+                shopify_products.append(value)
+            for child in value.values():
+                if isinstance(child, (dict, list)):
+                    find_shopify_product(child)
+        elif isinstance(value, list):
+            for child in value:
+                find_shopify_product(child)
+
+    for script in parser.shopify_json:
+        try:
+            find_shopify_product(json.loads(script))
+        except (json.JSONDecodeError, TypeError):
+            continue
+    shopify_product = next((item for item in shopify_products if item.get("variants")), None)
+    if shopify_product:
+        product = dict(shopify_product)
+        variants = product.get("variants") or []
+        first_price = variants[0].get("price") if variants and isinstance(variants[0], dict) else None
+        product["_prices_in_cents"] = isinstance(first_price, int) or isinstance(first_price, float) and first_price >= 1000
+        product["url"] = product_url
+        return product
+    structured = _json_ld_products(parser.json_ld)
+    if not structured:
+        return None
+    product = next((item for item in structured if _json_ld_offers(item)), None)
+    if not product:
+        return None
+    variants = []
+    for offer in _json_ld_offers(product):
+        if not isinstance(offer, dict) or offer.get("price") is None:
+            continue
+        variant_url = str(offer.get("url") or "")
+        variant_values = parse_qs(urlsplit(variant_url).query).get("variant", [])
+        variant_id = variant_values[0] if variant_values else ""
+        variants.append({
+            "id": variant_id,
+            "sku": offer.get("sku") or product.get("sku") or "",
+            "title": parser.variant_labels.get(variant_id, ""),
+            "price": offer.get("price"),
+            "available": str(offer.get("availability") or "").lower().endswith("instock"),
+            "weight": None,
+            "weight_unit": "g",
+        })
+    if not variants:
+        return None
+    return {"id": product.get("productID") or product.get("sku") or product_url,
+            "title": product.get("name") or parser.meta.get("og:title", ""),
+            "body_html": product.get("description") or "", "variants": variants,
+            "url": product_url}
 
 
 def _products_from_shopify_pages(session: requests.Session, collection_url: str) -> list[dict[str, Any]]:
@@ -325,16 +644,28 @@ def _products_from_shopify_pages(session: requests.Session, collection_url: str)
         product_url = urljoin(store_root, f"{locale_prefix}products/{handle}.js")
         with requests.Session() as product_session:
             product_session.headers.update({"User-Agent": UA, "Accept-Language": "en-BE,en;q=0.9", "Accept": "application/json,*/*;q=0.8"})
-            response = _shopify_get(product_session, product_url)
-            response.raise_for_status()
-            product = response.json()
-            product["_source_url"] = urljoin(store_root, f"{locale_prefix}products/{handle}")
-            product["_prices_in_cents"] = True
-            time.sleep(0.1)
+            canonical_url = urljoin(store_root, f"{locale_prefix}products/{handle}")
+            try:
+                response = _shopify_get(product_session, product_url)
+                response.raise_for_status()
+                product = response.json()
+                product["_prices_in_cents"] = True
+            except (requests.RequestException, ValueError):
+                html_response = _safe_get(product_session, canonical_url, timeout=35)
+                html_response.raise_for_status()
+                product = _shopify_html_product(canonical_url, html_response.text)
+                if not product:
+                    raise ValueError(f"La fiche publique Shopify {canonical_url} ne contient pas de variantes structurées.")
+                product.setdefault("_prices_in_cents", False)
+            product["_source_url"] = canonical_url
+            time.sleep(0.35)
             return product
 
     products: list[dict[str, Any]] = []
-    with ThreadPoolExecutor(max_workers=4) as executor:
+    host = (urlsplit(collection_url).hostname or "").lower()
+    # Polymaker throttles product JSON endpoints aggressively; sequential fallback
+    # avoids turning a single transient 429 into a failed catalogue refresh.
+    with ThreadPoolExecutor(max_workers=1 if "polymaker.com" in host else 4) as executor:
         futures = [executor.submit(fetch_product, handle) for handle in handles]
         for future in as_completed(futures):
             products.append(future.result())
@@ -374,15 +705,23 @@ def _json_ld_offers(product: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _esun_weight(title: str, description: str = "", visible_text: str = "") -> float | None:
-    patterns = [r"\b(\d+(?:[.,]\d+)?)\s*(kg|g)\b(?!\s*/)",
-                r"(?:net\s+weight|weight|spool|filament)[^\d]{0,35}(\d+(?:[.,]\d+)?)\s*(kg|g)\b(?!\s*/)"]
-    for source, pattern in ((title, patterns[0]), (description, patterns[1])):
-        match = re.search(pattern, source, re.I)
-        if match:
-            value = float(match.group(1).replace(",", "."))
-            return round(value * (1000 if match.group(2).lower() == "kg" else 1), 1)
-    for fragment in re.findall(r"(?:net\s+weight|weight|spool|filament)[^.!?]{0,100}", visible_text, re.I):
-        match = re.search(patterns[1], fragment, re.I)
+    # Magento handles encode decimal sizes as "2dot5kg". Only trust any unit
+    # mentioned in the product name/handle; descriptions also contain test loads
+    # such as "2.16 kg" which are not the spool's net weight.
+    name = re.sub(r"(\d+)dot(\d+)\s*(kg|g)\b", r"\1.\2\3", title.replace("\xa0", " "), flags=re.I)
+    multipack = re.search(r"(?<![\d.,])(\d+(?:[.,]\d+)?)\s*(kg|g)\s*[x×]\s*(\d+)\b", name, re.I)
+    if multipack:
+        value = float(multipack.group(1).replace(",", "."))
+        grams = value * (1000 if multipack.group(2).lower() == "kg" else 1) * int(multipack.group(3))
+        return round(grams, 1)
+    unit_pattern = r"(?<![\d.,])(\d+(?:[.,]\d+)?)\s*(kg|g)(?![a-z])(?!\s*/)"
+    match = re.search(unit_pattern, name, re.I)
+    if match:
+        value = float(match.group(1).replace(",", "."))
+        return round(value * (1000 if match.group(2).lower() == "kg" else 1), 1)
+    labelled_pattern = r"(?:net\s*(?:weight|wt)|weight|spool(?:\s+weight)?|filament\s+weight)[^\d]{0,40}(\d+(?:[.,]\d+)?)\s*(kg|g)(?![a-z])(?!\s*/)"
+    for source in (description, visible_text):
+        match = re.search(labelled_pattern, source, re.I)
         if match:
             value = float(match.group(1).replace(",", "."))
             return round(value * (1000 if match.group(2).lower() == "kg" else 1), 1)
@@ -398,7 +737,7 @@ def refresh_esun(source_url: str, source_name: str, source_id: str) -> dict[str,
     session.headers.update({"User-Agent": UA, "Accept-Language": "fr-BE,fr;q=0.9,en;q=0.8", "Accept": "text/html,application/xhtml+xml"})
     product_urls: set[str] = set()
     listing_pages: list[_EsunPageParser] = []
-    for page in range(1, 10):
+    for page in range(1, 51):
         page_url = base if page == 1 else f"{base}{'&' if '?' in base else '?'}p={page}"
         response = _safe_get(session, page_url, timeout=35)
         response.raise_for_status()
@@ -415,16 +754,93 @@ def refresh_esun(source_url: str, source_name: str, source_id: str) -> dict[str,
 
     product_data = _json_ld_products([node for page in listing_pages for node in page.json_ld])
     pages_by_url: dict[str, _EsunPageParser] = {}
+    magento_records: list[dict[str, Any]] = []
     listing_has_prices = any(any(offer.get("price") is not None for offer in _json_ld_offers(product)) for product in product_data)
     listing_has_weights = any(_esun_weight(str(product.get("name") or ""), str(product.get("description") or "")) is not None for product in product_data)
     if not product_data or not listing_has_prices or not listing_has_weights:
         product_data = []
-        for product_url in sorted(product_urls):
-            response = _safe_get(session, product_url, timeout=35)
-            response.raise_for_status()
-            parsed = _EsunPageParser()
-            parsed.feed(response.text)
+        def fetch_esun_product(product_url: str) -> tuple[str, str]:
+            with requests.Session() as product_session:
+                product_session.headers.update(session.headers)
+                for attempt in range(3):
+                    response = _safe_get(product_session, product_url, timeout=35)
+                    if response.status_code == 429 and attempt < 2:
+                        retry_after = response.headers.get("Retry-After", "2")
+                        try:
+                            delay = float(retry_after)
+                        except ValueError:
+                            delay = 2
+                        response.close()
+                        time.sleep(max(1, min(delay, 12)))
+                        continue
+                    try:
+                        response.raise_for_status()
+                        return product_url, response.text
+                    finally:
+                        response.close()
+                raise ValueError(f"Le catalogue eSUN limite trop de requêtes pour {product_url}.")
+
+        product_pages: dict[str, _EsunPageParser] = {}
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            futures = [executor.submit(fetch_esun_product, product_url) for product_url in sorted(product_urls)]
+            for future in as_completed(futures):
+                product_url, html = future.result()
+                parsed = _EsunPageParser()
+                parsed.feed(html)
+                product_pages[product_url] = parsed
+        for product_url in sorted(product_pages):
+            parsed = product_pages[product_url]
             pages_by_url[product_url] = parsed
+            product_configs = _magento_json_configs(parsed.magento_json)
+            for config in product_configs:
+                option_prices = config.get("optionPrices") or {}
+                skus = config.get("sku") if isinstance(config.get("sku"), dict) else {}
+                all_salable = {
+                    str(variant_id)
+                    for options in (config.get("salable") or {}).values()
+                    if isinstance(options, dict)
+                    for variant_ids in options.values()
+                    if isinstance(variant_ids, list)
+                    for variant_id in variant_ids
+                }
+                product_title = parsed.meta.get("og:title") or unescape(urlsplit(product_url).path.rsplit("/", 1)[-1].replace("-", " "))
+                product_description = parsed.meta.get("og:description", "")
+                base_weight = _esun_weight(product_title + " " + product_url, product_description, " ".join(parsed.visible_text))
+                for variant_id, option_price in option_prices.items():
+                    if not isinstance(option_price, dict):
+                        continue
+                    amount = (option_price.get("finalPrice") or {}).get("amount")
+                    try:
+                        price = float(amount)
+                    except (TypeError, ValueError):
+                        continue
+                    option_values = _magento_option_values(config, str(variant_id))
+                    variant_label = " ".join(option_values.values())
+                    sku = str(skus.get(str(variant_id)) or "")
+                    weight = _esun_weight(product_title + " " + product_url + " " + variant_label, product_description)
+                    if weight is None:
+                        weight = base_weight
+                    if weight is None and re.search(r"(?:pla|petg|abs|asa|tpu|pva|nylon|pc|peek)", product_title + product_url, re.I):
+                        # The EU store's standard filament spool is 1 kg; sizes other
+                        # than that are published in the product name or URL.
+                        weight = 1000.0
+                    if not weight or price <= 0:
+                        continue
+                    color = next((value for label, value in option_values.items() if re.search(r"color|colour|farbe|couleur", label, re.I)), "")
+                    if not color:
+                        color = variant_label or "Coloris variables"
+                    old_price = ((option_price.get("oldPrice") or {}).get("amount"))
+                    format_name = "Recharge" if re.search(r"refil|recharge", product_title + " " + product_url, re.I) else "Bobine"
+                    material = _catalog_material(product_title)
+                    magento_records.append({"key": f"{source_id}:{sku or variant_id}", "source_id": source_id,
+                                            "brand": source_name, "material": material, "product": product_title,
+                                            "sku": sku, "color": color, "format": format_name,
+                                            "weight_g": round(weight, 1), "price_eur": round(price, 2),
+                                            "compare_at_price_eur": round(float(old_price), 2) if old_price else None,
+                                            "available": str(variant_id) in all_salable if all_salable else True,
+                                            "url": product_url, "fetched_at": now_iso(), "source": source_name})
+            if product_configs and any(record["url"] == product_url for record in magento_records):
+                continue
             detail_products = _json_ld_products(parsed.json_ld)
             if detail_products:
                 product_data.extend(detail_products)
@@ -434,11 +850,10 @@ def refresh_esun(source_url: str, source_name: str, source_id: str) -> dict[str,
                     product_data.append({"name": parsed.meta.get("og:title", ""), "url": product_url,
                                          "sku": parsed.meta.get("sku", ""), "offers": [{"price": price,
                                          "priceCurrency": parsed.meta.get("product:price:currency") or parsed.meta.get("og:price:currency") or "EUR"}]})
-            time.sleep(0.15)
-    if not product_data:
+    if not product_data and not magento_records:
         raise ValueError("eSUN répond, mais ne publie pas de données produit structurées lisibles par l’importeur.")
 
-    records: list[dict[str, Any]] = []
+    records: list[dict[str, Any]] = list(magento_records)
     for index, product in enumerate(product_data):
         title = str(product.get("name") or product.get("alternateName") or "").strip()
         product_url = str(product.get("url") or "")
@@ -465,9 +880,12 @@ def refresh_esun(source_url: str, source_name: str, source_id: str) -> dict[str,
                 price = float(str(offer["price"]).replace(",", "."))
             except (TypeError, ValueError):
                 continue
-            weight = _esun_weight(title, str(product.get("description") or ""), visible_text[:6000])
+            weight = _esun_weight(title + " " + product_url, str(product.get("description") or ""), visible_text[:6000])
             if weight is None:
-                continue
+                if re.search(r"(?:pla|petg|abs|asa|tpu|pva|nylon|pc|peek)", title + " " + product_url, re.I):
+                    weight = 1000.0
+                else:
+                    continue
             sku = str(offer.get("sku") or product.get("sku") or "")
             color = str(offer.get("color") or product.get("color") or "Coloris variables")
             offer_name = str(offer.get("name") or "")
@@ -492,6 +910,8 @@ def refresh_esun(source_url: str, source_name: str, source_id: str) -> dict[str,
 def refresh_bambu(source_url: str | None = None, source_name: str = "Bambu Lab EU", source_id: str = "bambu-eu") -> dict[str, Any]:
     url = _clean_url(source_url or os.getenv("BAMBU_COLLECTION_URL", "https://bambulab-eu.myshopify.com/en-be/collections/bambu-lab-3d-printer-filament"))
     host = (urlsplit(url).hostname or "").lower()
+    if host in {"arianeplast.com", "www.arianeplast.com"}:
+        return refresh_arianeplast(url, source_name, source_id)
     if host in {"www.esun3dstoreeu.com", "esun3dstoreeu.com", "eu.esun3dstore.com", "eu.esun3d.com", "www.esun3d.com", "esun3d.com"}:
         return refresh_esun(url, source_name, source_id)
     session = requests.Session()

@@ -2,6 +2,14 @@
 
 Les images suivent le versionnage sémantique. Les notes de chaque version sont reprises dans une Release GitHub et restent consignées ici.
 
+## [Unreleased]
+
+### Corrigé
+
+- eSUN : lit les configurations Magento et importe les coloris, prix et formats des variantes; le poids standard est interprété depuis la référence plutôt que depuis des caractéristiques techniques sans rapport.
+- Polymaker : reprend les variantes structurées de la fiche publique lorsque l’API produit Shopify répond 429, avec une actualisation séquentielle et des reprises limitées.
+- ArianePlast : utilise son catalogue PrestaShop avec pagination et lecture des prix, poids et variantes au lieu des points d’accès Shopify.
+
 ## [0.4.2] - 2026-12-01
 
 ### Modifié
