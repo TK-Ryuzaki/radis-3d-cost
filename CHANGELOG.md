@@ -2,6 +2,16 @@
 
 Les images suivent le versionnage sémantique. Les notes de chaque version sont reprises dans une Release GitHub et restent consignées ici.
 
+## [0.4.4] - 2026-12-01
+
+### Corrigé
+
+- Les poids de bobines acceptent désormais les valeurs décimales au dixième de gramme, y compris à l’import, à la création et à l’édition; les bobines jusqu’à 100 kg sont prises en charge.
+
+### Ajouté
+
+- La sélection de plusieurs bobines permet leur suppression groupée, avec confirmation et conservation des bobines ayant un historique.
+
 ## [0.4.3] - 2026-12-01
 
 ### Corrigé
