@@ -2,6 +2,7 @@ const $ = id => document.getElementById(id);
 let inventory = {filaments: [], materials: [], categories: [], catalog: [], movements: [], language: 'fr'};
 let pendingImportFile = null;
 let editingStock = null;
+const selectedFilaments = new Set();
 const stockPageSize=25;
 let filamentPage=1,materialPage=1,historyPage=1;
 const tr = (fr, en) => inventory.language === 'en' ? en : fr;
@@ -11,10 +12,15 @@ function localizedStockError(message){
   if(inventory.language!=='en')return message;
   const duplicate=message.match(/^Le Lot \/ ID « (.+) » est déjà utilisé\..*$/);
   if(duplicate)return `Lot / ID “${duplicate[1]}” is already in use. Choose another or leave the field blank to generate one.`;
+  const bulkLimit=message.match(/^Sélectionnez entre 1 et ([\d ]+) bobines\.$/);
+  if(bulkLimit)return `Select between 1 and ${bulkLimit[1]} spools.`;
   const translations={
     'Ce Lot / ID de bobine est déjà utilisé.':'This spool Lot / ID is already in use.',
     'Impossible de générer un identifiant de bobine unique.':'Could not generate a unique spool ID.',
     'Le poids restant ne peut pas dépasser le poids initial.':'Remaining weight cannot exceed initial weight.',
+    'La sélection contient un identifiant de bobine invalide.':'The selection contains an invalid spool ID.',
+    'La sélection contient des identifiants en double.':'The selection contains duplicate IDs.',
+    'Une ou plusieurs bobines sélectionnées sont introuvables.':'One or more selected spools could not be found.',
     'Cette catégorie existe déjà.':'This category already exists.','Catégorie introuvable.':'Category not found.',
     'Nom de fichier invalide.':'Invalid filename.','Devise d’import non prise en charge.':'Import currency is not supported.',
     'Le fichier dépasse la limite de 10 Mo.':'The file exceeds the 10 MB limit.','Formats disponibles : radis, spoolman ou inventree.':'Available formats: RADIS, Spoolman or InvenTree.',
@@ -48,7 +54,7 @@ function translateStock() {
     'GESTION STOCK':'STOCK MANAGEMENT','Bobines, consommables, emplacements et mouvements d’inventaire.':'Spools, consumables, locations and inventory movements.',
     'Filaments':'Filaments','Matériels':'Materials','Historique':'History','Ajouter une bobine':'Add a spool',
     'Chaque bobine reste suivie séparément avec son lot, son poids restant et son emplacement.':'Each spool is tracked separately by lot, remaining weight and location.',
-    'Catalogue / produit':'Catalogue / product','Rechercher ou saisir un filament':'Search for or enter a filament','Marque':'Brand','Matière':'Material','Couleur':'Color','Poids initial (g)':'Initial weight (g)',
+    'Catalogue / produit':'Catalogue / product','Rechercher ou saisir un filament':'Search for or enter a filament','Marque':'Brand','Matière':'Material','Couleur':'Color','Poids initial (g)':'Initial weight (g)','Les formats supérieurs à 1 kg sont acceptés (maximum 100 kg).':'Spools above 1 kg are supported (maximum 100 kg).',
     'Prix d’achat total (€)':'Total purchase price (€)','Emplacement':'Location','Lot / ID bobine':'Lot / spool ID','Lot / ID bobine (facultatif)':'Lot / spool ID (optional)','Laissez vide pour générer un ID unique.':'Leave blank to generate a unique ID.','Notes':'Notes','Enregistrer la bobine':'Save spool',
     'Bobines disponibles':'Available spools','Recherchez et filtrez votre inventaire; chaque ligne représente une bobine.':'Search and filter inventory; each row is one spool.',
     'Rechercher une bobine':'Search spools','Marque':'Brand','Matière':'Material','Toutes':'All','Tous':'All','Emplacement':'Location','Bobine':'Spool','Poids restant':'Remaining weight','Coût d’achat':'Purchase cost','Lot / ID':'Lot / ID','Actions':'Actions',
@@ -97,6 +103,19 @@ function renderStockPager(id,count,currentPage,onPage){
   const next=makeButton(tr('Suivant','Next'),'button button-light');next.disabled=currentPage>=pages;next.onclick=()=>onPage(currentPage+1);
   host.append(previous,label,next);return currentPage;
 }
+function renderFilamentSelection(pageItems){
+  const count=selectedFilaments.size,panel=$('filament-bulk-actions'),selectPage=$('filament-select-page');
+  panel.classList.toggle('hidden',count===0);
+  $('filament-selected-count').textContent=tr(`${count} bobine(s) sélectionnée(s).`,`${count} spool(s) selected.`);
+  $('filament-clear-selection').textContent=tr('Effacer la sélection','Clear selection');
+  $('filament-delete-selected').textContent=tr(`Supprimer la sélection (${count})`,`Delete selected (${count})`);
+  $('filament-delete-selected').disabled=count===0;
+  const selectedOnPage=pageItems.filter(item=>selectedFilaments.has(item.id)).length;
+  selectPage.checked=pageItems.length>0&&selectedOnPage===pageItems.length;
+  selectPage.indeterminate=selectedOnPage>0&&selectedOnPage<pageItems.length;
+  selectPage.disabled=pageItems.length===0;
+  selectPage.setAttribute('aria-label',tr('Sélectionner toutes les bobines de la page','Select all spools on this page'));
+}
 function addEditorField(host,key,label,value,{type='text',step='',min='',max='',required=false,wide=false,options=null}={}){
   const wrapper=document.createElement('label');if(wide)wrapper.className='stock-wide';wrapper.append(document.createTextNode(label));
   let control;
@@ -113,8 +132,8 @@ function openStockEditor(type,item){
     addEditorField(fields,'material',tr('Matière','Material'),item.material,{max:160,required:true});
     addEditorField(fields,'color',tr('Couleur','Color'),item.color,{max:120});
     addEditorField(fields,'sku','SKU',item.sku,{max:120});
-    addEditorField(fields,'initial_weight_g',tr('Poids initial (g)','Initial weight (g)'),item.initial_weight_g,{type:'number',min:'0.1',max:'100000',step:'1',required:true});
-    addEditorField(fields,'remaining_weight_g',tr('Poids restant (g)','Remaining weight (g)'),item.remaining_weight_g,{type:'number',min:'0',max:'100000',step:'1',required:true});
+    addEditorField(fields,'initial_weight_g',tr('Poids initial (g)','Initial weight (g)'),item.initial_weight_g,{type:'number',min:'0.1',max:'100000',step:'0.1',required:true});
+    addEditorField(fields,'remaining_weight_g',tr('Poids restant (g)','Remaining weight (g)'),item.remaining_weight_g,{type:'number',min:'0',max:'100000',step:'0.1',required:true});
     addEditorField(fields,'purchase_cost_eur',tr('Prix d’achat total (€)','Total purchase price (€)'),item.purchase_cost_eur,{type:'number',min:'0',step:'0.01'});
     addEditorField(fields,'location',tr('Emplacement','Location'),item.location,{max:120});
     addEditorField(fields,'lot_code',tr('Lot / ID bobine','Lot / spool ID'),item.lot_code,{max:120});
@@ -183,11 +202,20 @@ function filamentMatches(item) {
 }
 function renderFilaments() {
   const host=$('filament-list');host.replaceChildren();const filtered=inventory.filaments.filter(filamentMatches);
+  const liveIds=new Set(inventory.filaments.map(item=>item.id));
+  for(const id of selectedFilaments)if(!liveIds.has(id))selectedFilaments.delete(id);
   $('filament-count').textContent=tr(`${filtered.length} bobine(s) affichée(s) sur ${inventory.filaments.length}.`,`${filtered.length} of ${inventory.filaments.length} spool(s) shown.`);
   filamentPage=renderStockPager('filament-pager',filtered.length,filamentPage,page=>{filamentPage=page;renderFilaments();});
-  if(!filtered.length){emptyRow(host,6,tr('Aucune bobine ne correspond aux filtres.','No spools match these filters.'));return;}
-  for(const item of filtered.slice((filamentPage-1)*stockPageSize,filamentPage*stockPageSize)){
-    const row=document.createElement('tr');cellText(row,[item.brand,item.material,item.color,item.sku].filter(Boolean).join(' · '));
+  const pageItems=filtered.slice((filamentPage-1)*stockPageSize,filamentPage*stockPageSize);
+  if(!filtered.length){emptyRow(host,6,tr('Aucune bobine ne correspond aux filtres.','No spools match these filters.'));renderFilamentSelection(pageItems);return;}
+  for(const item of pageItems){
+    const row=document.createElement('tr');
+    const nameCell=document.createElement('td');const nameWrap=document.createElement('span');nameWrap.className='stock-spool-label';
+    const checkbox=document.createElement('input');checkbox.type='checkbox';checkbox.className='stock-spool-select';checkbox.checked=selectedFilaments.has(item.id);
+    const spoolLabel=[item.brand,item.material,item.color,item.sku].filter(Boolean).join(' · ');
+    checkbox.setAttribute('aria-label',tr(`Sélectionner la bobine ${spoolLabel}`,`Select spool ${spoolLabel}`));
+    checkbox.onchange=()=>{if(checkbox.checked)selectedFilaments.add(item.id);else selectedFilaments.delete(item.id);renderFilaments();};
+    nameWrap.append(checkbox,document.createTextNode(spoolLabel));nameCell.append(nameWrap);row.append(nameCell);
     cellText(row,`${Number(item.remaining_weight_g).toLocaleString(locale())} / ${Number(item.initial_weight_g).toLocaleString(locale())} g`);cellText(row,money(item.purchase_cost_eur));
     cellText(row,item.location||'—');cellText(row,item.lot_code||item.id.slice(0,8));
     const actions=document.createElement('td');actions.className='stock-actions';
@@ -198,6 +226,20 @@ function renderFilaments() {
     const del=makeButton(tr('Supprimer','Delete'),'history-link history-delete');del.onclick=async()=>{if(!confirm(tr('Supprimer cette bobine ?','Delete this spool?')))return;try{await api(`/api/stock/filaments/${item.id}`,'DELETE');await loadStock();}catch(error){setStatus(error.message,true);}};
     actions.append(edit,consume,qr,label,del);row.append(actions);host.append(row);
   }
+  renderFilamentSelection(pageItems);
+}
+async function deleteSelectedFilaments(){
+  const ids=[...selectedFilaments];if(!ids.length)return;
+  const question=tr(`Supprimer ${ids.length} bobine(s) sélectionnée(s) ? Les bobines avec un historique seront archivées afin de conserver leurs mouvements.`,`Delete ${ids.length} selected spool(s)? Spools with history will be archived to preserve their movements.`);
+  if(!confirm(question))return;
+  const button=$('filament-delete-selected');button.disabled=true;
+  try{
+    const result=await api('/api/stock/filaments/bulk-delete','POST',{ids});
+    selectedFilaments.clear();
+    setStatus(tr(`${result.deleted} bobine(s) traitée(s) : ${result.archived} archivée(s), ${result.removed} supprimée(s).`,`${result.deleted} spool(s) processed: ${result.archived} archived, ${result.removed} deleted.`));
+    await loadStock();
+  }catch(error){setStatus(error.message,true);}
+  finally{button.disabled=selectedFilaments.size===0;}
 }
 async function saveStockEditor(event){
   event.preventDefault();if(!editingStock)return;
@@ -301,6 +343,9 @@ function translateImportWarning(warning) {
 }
 function wireForms() {
   for(const id of ['filament-search','filament-brand-filter','filament-material-filter','filament-location-filter'])$(id).addEventListener(id==='filament-search'?'input':'change',()=>{filamentPage=1;renderFilaments();});
+  $('filament-select-page').addEventListener('change',event=>{const pageItems=inventory.filaments.filter(filamentMatches).slice((filamentPage-1)*stockPageSize,filamentPage*stockPageSize);for(const item of pageItems){if(event.target.checked)selectedFilaments.add(item.id);else selectedFilaments.delete(item.id);}renderFilaments();});
+  $('filament-clear-selection').addEventListener('click',()=>{selectedFilaments.clear();renderFilaments();});
+  $('filament-delete-selected').addEventListener('click',deleteSelectedFilaments);
   for(const id of ['material-search','material-category-filter','material-location-filter'])$(id).addEventListener(id==='material-search'?'input':'change',()=>{materialPage=1;renderMaterials();});
   for(const id of ['history-search','history-item-filter','history-movement-filter'])$(id).addEventListener(id==='history-search'?'input':'change',()=>{historyPage=1;renderMovements();});
   $('filament-product').addEventListener('change',selectCatalogProduct);

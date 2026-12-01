@@ -69,6 +69,7 @@ UPLOAD_DIR = DATA_DIR / "uploads"
 MAX_IMAGE_UPLOAD_BYTES = 5 * 1024 * 1024
 MAX_MACHINE_INVOICE_BYTES = 10 * 1024 * 1024
 MAX_STOCK_IMPORT_BYTES = 10 * 1024 * 1024
+MAX_BULK_STOCK_DELETE = 5_000
 MAX_IMAGE_OUTPUT_BYTES = 2 * 1024 * 1024
 MAX_IMAGE_PIXELS = 24_000_000
 INVOICE_PDF_VERSION = 6
@@ -3469,6 +3470,48 @@ def update_stock_filament(item_id: str, payload: dict[str, Any], request: Reques
     except UniqueViolation as exc:
         raise HTTPException(status_code=409, detail="Ce Lot / ID de bobine est déjà utilisé.") from exc
     return {"ok": True, "lot_code": lot}
+
+
+@app.post("/api/stock/filaments/bulk-delete")
+def delete_stock_filaments(payload: dict[str, Any], request: Request) -> dict[str, int]:
+    ids = payload.get("ids")
+    if not isinstance(ids, list) or not ids or len(ids) > MAX_BULK_STOCK_DELETE:
+        raise HTTPException(status_code=422, detail=f"Sélectionnez entre 1 et {MAX_BULK_STOCK_DELETE} bobines.")
+    if any(not isinstance(item_id, str) or not re.fullmatch(r"[a-f0-9]{32}", item_id) for item_id in ids):
+        raise HTTPException(status_code=422, detail="La sélection contient un identifiant de bobine invalide.")
+    if len(set(ids)) != len(ids):
+        raise HTTPException(status_code=422, detail="La sélection contient des identifiants en double.")
+
+    with LOCK:
+        connection = current_connection()
+        rows = connection.execute(
+            "SELECT id FROM radis_stock_filaments WHERE id=ANY(%s::text[]) AND archived_at IS NULL FOR UPDATE",
+            (ids,),
+        ).fetchall()
+        if len(rows) != len(ids):
+            raise HTTPException(status_code=404, detail="Une ou plusieurs bobines sélectionnées sont introuvables.")
+        history_ids = {
+            row[0] for row in connection.execute(
+                "SELECT DISTINCT item_id FROM radis_stock_movements WHERE item_type='filament' AND item_id=ANY(%s::text[])",
+                (ids,),
+            ).fetchall()
+        }
+        archived_ids = [item_id for item_id in ids if item_id in history_ids]
+        removed_ids = [item_id for item_id in ids if item_id not in history_ids]
+        if archived_ids:
+            connection.execute(
+                "UPDATE radis_stock_filaments SET archived_at=now(),updated_at=now() WHERE id=ANY(%s::text[])",
+                (archived_ids,),
+            )
+        if removed_ids:
+            connection.execute(
+                "DELETE FROM radis_stock_filaments WHERE id=ANY(%s::text[]) AND archived_at IS NULL",
+                (removed_ids,),
+            )
+        actor = request.state.user["username"]
+        for item_id in ids:
+            audit_event(actor, "stock_filament_deleted", item_id, {"bulk": True})
+    return {"deleted": len(ids), "archived": len(archived_ids), "removed": len(removed_ids)}
 
 
 @app.delete("/api/stock/filaments/{item_id}")
