@@ -1,6 +1,18 @@
 # RADIS Laboratory — Calculateur impression 3D
 
-Application web de calcul de coûts d’impression 3D, avec gestion de devis, factures, stock, budget et export PDF. Le classeur V4 a servi de référence aux écrans et calculs; il n’est pas utilisé par l’application.
+RADIS 3D Cost aide un atelier à calculer le coût d’une impression, préparer des devis et factures PDF, suivre les consommables et consulter les dépenses depuis une interface web.
+
+L’application tourne avec Docker Compose et conserve ses données sur des dossiers locaux. Une nouvelle installation démarre sans prix, machines, tarifs d’électricité ou coordonnées de démonstration : chaque atelier configure ses propres valeurs.
+
+## Fonctionnalités
+
+- Calcul détaillé du filament, de l’électricité, de l’amortissement, de l’entretien, de la main-d’œuvre, des frais et de la TVA.
+- Devis et factures avec PDF, historique, versions, envoi par e-mail et lien de consultation temporaire pour les clients.
+- Inventaire des bobines et du matériel, emplacements, mouvements, étiquettes QR et import/export depuis InvenTree ou Spoolman.
+- Sources de prix de filament, tarifs d’électricité, conversions monétaires et interface française ou anglaise.
+- Comptes utilisateurs et rôles, avec authentification locale, Authentik ou OIDC (dont Synology SSO).
+
+Le classeur Excel V4 a servi de référence aux écrans et calculs; il n’est pas utilisé par l’application.
 
 ## Dépôt public et licence
 
@@ -8,13 +20,13 @@ Le code du projet est distribué sous **PolyForm Noncommercial License 1.0.0**. 
 
 ## Branches et contributions
 
-- **Dev** est la branche de développement et la branche par défaut. Les contributions publiques arrivent par des pull requests vers `Dev`. Les forks non commerciaux sont autorisés par la licence.
-- **Release** contient le code validé à distribuer. Après validation, les mainteneurs y fusionnent `Dev`, incrémentent `VERSION` et ajoutent les notes dans `CHANGELOG.md`.
-- Le workflow GitHub relance les contrôles sur `Release`, construit l’image et la publie dans GHCR. Une release GitHub est créée depuis le changelog.
+- **Dev** est la branche de travail : les modifications et contributions publiques y sont proposées par pull request.
+- Une fois les changements vérifiés et validés, les mainteneurs les publient dans **Release**, mettent à jour `VERSION` et consignent les changements dans `CHANGELOG.md`.
+- Le workflow GitHub contrôle `Release`, construit l’image Docker et la publie dans GHCR. Une release GitHub est créée depuis le changelog.
 
 L’image publique est publiée sous `ghcr.io/tk-ryuzaki/3dcost`, depuis la branche `Release` de ce dépôt. `latest` suit la dernière publication et les tags versionnés permettent d’épingler une version précise.
 
-## Démarrage avec Docker Compose
+## Installation rapide
 
 Guides de déploiement et de configuration : [Installation](docs/Installation.md) · [Guide utilisateur et paramètres](docs/Userguide.md).
 
@@ -26,8 +38,16 @@ Guides de déploiement et de configuration : [Installation](docs/Installation.md
    cp .env.example .env
    ```
 
-2. Modifie au minimum `POSTGRES_PASSWORD`, `INITIAL_ADMIN_PASSWORD` et `DATA_ROOT` dans `.env`. Choisis des secrets uniques; ne les ajoute jamais au dépôt.
-3. Lance l’application :
+2. Crée les quatre dossiers persistants sur l’hôte Docker. Exemple pour un NAS Synology :
+
+   ```sh
+   mkdir -p /volume1/docker/radis-3d-cost/{data,devis,postgres-data,redis-data}
+   ```
+
+   Dans `.env`, définis `DATA_ROOT` sur le dossier parent. Par exemple, `DATA_ROOT=/volume1/docker/radis-3d-cost` correspond aux dossiers ci-dessus. `data` stocke les réglages et la clé SMTP, `devis` les PDF et documents, `postgres-data` la base de données et `redis-data` la file des tâches du worker.
+
+3. Renseigne au minimum `POSTGRES_PASSWORD`, `INITIAL_ADMIN_PASSWORD` et `DATA_ROOT` dans `.env`. Utilise des secrets uniques; ne les ajoute jamais au dépôt. L’installation détaillée explique aussi la configuration Portainer, les permissions, Caddy et HTTPS.
+4. Lance la stack :
 
    ```sh
    docker compose pull
@@ -36,7 +56,9 @@ Guides de déploiement et de configuration : [Installation](docs/Installation.md
 
 L’image et les releases sont publiques; Portainer n’a donc pas besoin d’un jeton GHCR pour les télécharger. L’application interroge la page publique des releases GitHub sans jeton pour signaler une nouvelle version.
 
-Le port applicatif par défaut est `8084` sur l’hôte et `8080` dans le conteneur. PostgreSQL, Redis et le worker restent sur le réseau Docker interne. Toutes les données persistantes utilisent des dossiers locaux sous `DATA_ROOT` : `data`, `devis`, `postgres-data` et `redis-data`.
+Le port applicatif par défaut est `8084` sur l’hôte et `8080` dans le conteneur. PostgreSQL, Redis et le worker restent sur le réseau Docker interne. Les quatre emplacements sont des dossiers locaux sous `DATA_ROOT`, et non des volumes Docker nommés. Le Compose ne publie pas les ports PostgreSQL ou Redis.
+
+À la première connexion, le compte `admin` utilise le secret `INITIAL_ADMIN_PASSWORD` et doit choisir un nouveau mot de passe. Après avoir confirmé que l’accès fonctionne, retire cette variable de la configuration de la stack. Dans Portainer, renseigne les mêmes variables dans **Environment variables**.
 
 Pour installer une nouvelle version, tire l’image mise à jour et redémarre la stack. Le contrôle **Paramètres → Système** permet ensuite de vérifier PostgreSQL, les réglages, les documents et le worker.
 
@@ -76,13 +98,19 @@ Sur une installation existante, réutilise `/data/.smtp-encryption.key` (copie-l
 
 Le logo et le favicon n'acceptent plus d'URL distante. La page **Paramètres** accepte les formats PNG, JPEG et WebP, jusqu'à 5 Mo par fichier; SVG, GIF et les fichiers dont le contenu n'est pas une image valide sont refusés. Le serveur retire les métadonnées, redresse les photos, puis redimensionne le logo à 1200 × 360 pixels maximum et l'icône à 128 × 128; les images traitées ne dépassent pas 2 Mo. Le site fournit aussi son logo et son favicon RADIS par défaut. Les fichiers personnalisés sont enregistrés sous des noms fixes dans `/data/uploads`.
 
-## Sources et conservation des valeurs
+## Catalogues, sources et conservation des valeurs
 
-Le catalogue Bambu est chargé depuis la page de collection officielle configurée dans `BAMBU_COLLECTION_URL` (domaine Shopify EU `bambulab-eu.myshopify.com`). L'application retire les antislashs accidentels et le préfixe de langue Shopify (`/en-be/`), puis utilise d'abord le flux public Shopify groupé (jusqu'à 250 produits par requête). Si une boutique refuse ce flux ou renvoie une limitation `429`, l'import récupère les fiches produit publiques; les appels Polymaker sont séquencés et une fiche HTML structurée remplace le flux JSON indisponible. Les anciennes URL `/products.json` sont converties en page de collection; l'ancien hôte `eu.store.bambulab.com` est remplacé par le domaine Shopify EU. Les variantes tarifées comprennent matière, couleur/option, SKU, format, poids, prix courant, prix catalogue éventuel, disponibilité, lien et date de collecte. Les références qui disparaissent du flux sont conservées comme indisponibles. Une installation neuve démarre sans références de filament; l'actualisation charge les tarifs depuis les sources configurées.
+Les catalogues pris en charge incluent **Bambu Lab EU**, **SUNLU**, **eSUN Europe**, **Polymaker** et **ArianePlast**, ainsi que les boutiques Shopify publiques compatibles. Les sources se configurent dans **Paramètres → Sources et machines**. Selon le fabricant, l’application lit les collections Shopify, les fiches Magento eSUN ou les pages PrestaShop ArianePlast. Les boutiques peuvent limiter les requêtes ou changer leur site; le journal indique le résultat de chaque source.
+
+Les fiches récupérées enregistrent notamment marque, matière, couleur, SKU, format, poids, prix et date de collecte. Une installation neuve ne contient aucun tarif catalogue. Les références retirées par le fabricant restent marquées indisponibles dans l’historique. Si une actualisation échoue, l’application conserve le dernier catalogue valide au lieu de le remplacer par des données incomplètes.
+
+Le catalogue Bambu utilise la collection officielle EU indiquée par `BAMBU_COLLECTION_URL`. Les prix et variantes récupérés peuvent inclure matière, couleur, SKU, format et poids. Les prix de fournisseur sont indicatifs et peuvent différer du prix final affiché par la boutique; vérifie le tarif officiel avant de facturer.
+
+Les prix de filament, les machines, les tarifs électriques et les autres réglages servent aux nouveaux calculs. La mise à jour des catalogues ne réécrit pas les documents déjà créés : devis et factures conservent leurs montants, devise, taux de conversion et langue tels qu’ils ont été émis. Les valeurs d’entreprise, machines et contacts sont communes à tous les utilisateurs de l’installation.
 
 La source CREG est le tableau de bord mensuel PDF. L'import retient la ligne résidentielle « prix moyen commercial de l'électricité (all in) » à 3 500 kWh/an et divise les factures annuelles des quatre zones par 3 500. L'import valide les valeurs avant remplacement; sur erreur, le dernier tarif reste enregistré et l'erreur est montrée dans l'interface.
 
-Les URL officielles des catalogues européens sont [SUNLU](https://fr.store.sunlu.com/en/collections/3d-printer-filament), [eSUN](https://eu.esun3d.com/filaments) et [ArianePlast](https://www.arianeplast.com/fr/brand/2-arianeplast). Les anciennes adresses `esun3dstoreeu.com` sont automatiquement remplacées par l'URL eSUN EU. L'import eSUN lit les configurations Magento pour obtenir les prix et coloris par variante; quand une référence ne précise pas son poids, il utilise le format standard de 1 kg. Les tailles spécifiques publiées dans le nom ou l'URL (par exemple 2,5 kg ou 250 g × 8) restent prises en compte. ArianePlast est importé depuis ses pages PrestaShop paginées. La page principale affiche l'état de chaque source pendant l'actualisation, le nombre de références et les derniers messages de résultat; le journal container (`docker logs`) consigne aussi démarrage, succès ou erreur par catalogue.
+Les URL européennes connues sont [SUNLU](https://fr.store.sunlu.com/en/collections/3d-printer-filament), [eSUN](https://eu.esun3d.com/filaments) et [ArianePlast](https://www.arianeplast.com/fr/brand/2-arianeplast). Les anciennes adresses `esun3dstoreeu.com` sont automatiquement remplacées par l'URL eSUN EU. L'import eSUN lit les configurations Magento pour obtenir les prix et coloris par variante; quand une référence ne précise pas son poids, il utilise le format standard de 1 kg. Les tailles spécifiques publiées dans le nom ou l'URL (par exemple 2,5 kg ou 250 g × 8) restent prises en compte. ArianePlast est importé depuis ses pages PrestaShop paginées. La page principale affiche l'état de chaque source pendant l'actualisation, le nombre de références et les derniers messages de résultat; le journal container (`docker logs`) consigne aussi démarrage, succès ou erreur par catalogue.
 
 Chaque bobine possède un `Lot / ID` unique, généré automatiquement si le champ est vide. Les identifiants en double saisis à la main sont refusés; lors de la migration, les anciennes bobines vides ou en doublon reçoivent un nouvel ID et restent en stock. Les changements complets d'une bobine ou d'un matériel se font dans **Détails**; les quantités modifiées ajoutent un mouvement de correction à l'historique. La page **Budget** ne charge que 25 factures et 25 achats par page, avec filtres, recherche et graphiques mensuels sur 12 mois.
 
