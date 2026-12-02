@@ -2,6 +2,11 @@ const $ = id => document.getElementById(id);
 let settings = {catalog_sources: [], manual_tariffs: [], machines: {}, app_settings: {}};
 let lastHealthCheck = null;
 let settingsLoaded = false;
+let backgroundJobRecords = [];
+let backgroundJobTab = null;
+let backgroundJobTabManual = false;
+const backgroundJobPages = {finished: 1, running: 1, failed: 1};
+const BACKGROUND_JOBS_PER_PAGE = 5;
 const fx = () => Number(settings.currency_rates?.rates?.[$('currency')?.value || settings.app_settings.currency || 'EUR'] || 1);
 const currencyRateMessage = () => { const rate=settings.currency_rates?.rates?.[$('currency').value]; return rate?`1 EUR = ${Number(rate).toFixed(4)} ${$('currency').value} · ECB ${settings.currency_rates.period||''}`:($('language').value==='en'?'Exchange rate unavailable. Refresh ECB sources first.':'Taux indisponible. Actualisez les sources BCE avant de choisir cette devise.'); };
 function localizedSettingsError(message, english=$('language')?.value==='en') {
@@ -187,8 +192,37 @@ function initSettingsTabs(){
   buttons.forEach((button,index)=>{button.addEventListener('click',()=>selectSettingsTab(button.dataset.settingsTab));button.addEventListener('keydown',event=>{if(!['ArrowLeft','ArrowRight','Home','End'].includes(event.key))return;event.preventDefault();const next=event.key==='Home'?0:event.key==='End'?buttons.length-1:(index+(event.key==='ArrowRight'?1:-1)+buttons.length)%buttons.length;selectSettingsTab(buttons[next].dataset.settingsTab,true);});});
   let preferred='quotes';try{preferred=localStorage.getItem('radis-settings-tab')||preferred;}catch{}selectSettingsTab(preferred);
 }
+function initBackgroundJobTabs(){
+  const buttons=[...document.querySelectorAll('[data-job-tab]')];
+  buttons.forEach((button,index)=>{
+    button.addEventListener('click',()=>{
+      backgroundJobTab=button.dataset.jobTab;
+      backgroundJobTabManual=true;
+      backgroundJobPages[backgroundJobTab]=1;
+      renderBackgroundJobs(backgroundJobRecords);
+    });
+    button.addEventListener('keydown',event=>{
+      if(!['ArrowLeft','ArrowRight','Home','End'].includes(event.key))return;
+      event.preventDefault();
+      const next=event.key==='Home'?0:event.key==='End'?buttons.length-1:(index+(event.key==='ArrowRight'?1:-1)+buttons.length)%buttons.length;
+      buttons[next].click();
+      buttons[next].focus();
+    });
+  });
+  $('background-job-previous').addEventListener('click',()=>{
+    if(!backgroundJobTab)return;
+    backgroundJobPages[backgroundJobTab]=Math.max(1,backgroundJobPages[backgroundJobTab]-1);
+    renderBackgroundJobs(backgroundJobRecords);
+  });
+  $('background-job-next').addEventListener('click',()=>{
+    if(!backgroundJobTab)return;
+    backgroundJobPages[backgroundJobTab]+=1;
+    renderBackgroundJobs(backgroundJobRecords);
+  });
+}
 async function init() {
   initSettingsTabs();
+  initBackgroundJobTabs();
   try {
     await window.radisAuthReady;
     settings = await (await fetch('/api/settings')).json();
@@ -309,11 +343,44 @@ async function runSystemHealthCheck() {
   finally{button.disabled=false;}
 }
 function jobDate(value,en){if(!value)return en?'not started':'non démarrée';try{return window.radisFormatDate?window.radisFormatDate(value,{dateStyle:'short',timeStyle:'short'}):new Date(value).toLocaleString(en?'en-GB':'fr-BE');}catch{return String(value);}}
+function backgroundJobBucket(job){
+  if(['queued','started','deferred','scheduled'].includes(job.status))return 'running';
+  if(job.partial||['failed','stopped','canceled'].includes(job.status))return 'failed';
+  return job.status==='finished'?'finished':'failed';
+}
 function renderBackgroundJobs(jobs) {
   const host=$('background-jobs-list'),en=$('language').value==='en';host.replaceChildren();
-  if(!jobs?.length){host.textContent=en?'No recent background tasks.':'Aucune tâche récente.';return;}
+  backgroundJobRecords=Array.isArray(jobs)?jobs:[];
+  const groups={finished:[],running:[],failed:[]};
+  for(const job of backgroundJobRecords)groups[backgroundJobBucket(job)].push(job);
+  for(const key of Object.keys(groups))$(`background-job-count-${key}`).textContent=String(groups[key].length);
+  const preferred=groups.failed.length?'failed':groups.running.length?'running':'finished';
+  if(!backgroundJobTab||(!backgroundJobTabManual&&!groups[backgroundJobTab].length))backgroundJobTab=preferred;
+  const tabButtons=[...document.querySelectorAll('[data-job-tab]')];
+  for(const button of tabButtons){
+    const selected=button.dataset.jobTab===backgroundJobTab;
+    button.setAttribute('aria-selected',String(selected));
+    button.tabIndex=selected?0:-1;
+  }
+  host.setAttribute('aria-labelledby',`background-job-tab-${backgroundJobTab}`);
+  const visibleJobs=groups[backgroundJobTab];
+  if(!visibleJobs.length){
+    const empty={
+      finished:en?'No successful tasks.':'Aucune tâche réussie.',
+      running:en?'No tasks in progress.':'Aucune tâche en cours.',
+      failed:en?'No failed or partial tasks.':'Aucune tâche en échec ou partielle.'
+    };
+    host.textContent=empty[backgroundJobTab];
+    $('background-job-pagination').hidden=true;
+    return;
+  }
+  const pageCount=Math.max(1,Math.ceil(visibleJobs.length/BACKGROUND_JOBS_PER_PAGE));
+  backgroundJobPages[backgroundJobTab]=Math.min(backgroundJobPages[backgroundJobTab],pageCount);
+  const page=backgroundJobPages[backgroundJobTab];
+  const pageStart=(page-1)*BACKGROUND_JOBS_PER_PAGE;
+  const pageJobs=visibleJobs.slice(pageStart,pageStart+BACKGROUND_JOBS_PER_PAGE);
   const statuses=en?{queued:'Queued',started:'Running',deferred:'Deferred',scheduled:'Scheduled',finished:'Finished',failed:'Failed',stopped:'Stopped',canceled:'Canceled'}:{queued:'En attente',started:'En cours',deferred:'Différée',scheduled:'Planifiée',finished:'Terminée',failed:'Échec',stopped:'Arrêtée',canceled:'Annulée'};
-  for(const job of jobs){
+  for(const job of pageJobs){
     const card=document.createElement('article');card.className='background-job';
     const heading=document.createElement('div');heading.className='background-job-heading';
     const title=document.createElement('h4');title.textContent=en?(job.task_kind==='catalog-refresh'?'Refresh catalogues, rates and currency':'Migrate document PDFs'):(job.task_label||'Tâche en arrière-plan');
@@ -336,6 +403,11 @@ function renderBackgroundJobs(jobs) {
     if(job.retryable){const actions=document.createElement('div');actions.className='background-job-actions';const retry=document.createElement('button');retry.type='button';retry.className='button button-light';retry.textContent=en?'Retry task':'Relancer la tâche';retry.onclick=async()=>{retry.disabled=true;try{const response=await fetch(`/api/jobs/${encodeURIComponent(job.job_id)}/retry`,{method:'POST'}),result=await response.json();if(!response.ok)throw new Error(result.detail||'Relance impossible.');$('background-jobs-status').textContent=en?'Task queued again.':'Tâche remise en file.';await loadBackgroundJobs();}catch(error){$('background-jobs-status').textContent=error.message;retry.disabled=false;}};actions.append(retry);card.append(actions);}
     host.append(card);
   }
+  const pagination=$('background-job-pagination');
+  pagination.hidden=pageCount<=1;
+  $('background-job-previous').disabled=page<=1;
+  $('background-job-next').disabled=page>=pageCount;
+  $('background-job-page-label').textContent=en?`Page ${page} of ${pageCount}`:`Page ${page} sur ${pageCount}`;
 }
 async function loadBackgroundJobs() {
   const host=$('background-jobs-list'),status=$('background-jobs-status'),en=$('language').value==='en';if(!host||!status)return;
@@ -465,6 +537,7 @@ function applyLocale(language) {
     'Vérifiez que PostgreSQL, les réglages, les documents et la file de tâches restent accessibles après une nouvelle version.':'Check that PostgreSQL, settings, documents and the task queue remain accessible after an update.',
     'Lancer le contrôle':'Run check','Aucun contrôle lancé.':'No check has been run.',
     'Tâches en arrière-plan':'Background tasks','Consultez les actualisations et migrations lancées par le worker. Les tâches en échec ou partielles peuvent être relancées. Après une exécution complètement réussie, les anciennes erreurs et tâches partielles du même type sont retirées de la liste; les anciennes réussites restent visibles.':'Review worker refreshes and migrations. Failed or partial tasks can be retried. After a task of the same type completes successfully, older failed and partial entries are removed from the list; previous successful runs remain visible.',
+    'État des tâches':'Task status','Réussies':'Successful','En cours':'In progress','Échecs':'Failed','Précédent':'Previous','Suivant':'Next',
     'Actualiser':'Refresh','Contrôle de la base, des documents et des réglages…':'Checking database, documents and settings…',
     'Base PostgreSQL':'PostgreSQL database','Réglages applicatifs':'Application settings','Documents enregistrés':'Saved documents','Worker en arrière-plan':'Background worker',
     'Relancer la tâche':'Retry task','Aucune tâche récente.':'No recent background tasks.','Erreur':'Error','Avertissement':'Warning','Sans objet':'Not applicable','OK':'OK'

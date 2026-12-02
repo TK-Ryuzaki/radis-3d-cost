@@ -185,3 +185,16 @@ input[type="checkbox"]:focus-visible{outline:2px solid #137a7866;outline-offset:
 label:has(> input[type="checkbox"]){display:flex;align-items:center;gap:8px;min-height:24px;line-height:1.45;cursor:pointer}
 .checkbox-row{display:flex;align-items:center;gap:8px;min-height:24px;line-height:1.45;cursor:pointer}
 .authentik-config label>span:has(> input[type="checkbox"]){display:flex;align-items:center;gap:8px}
+
+.background-job-tabs{display:flex;flex-wrap:wrap;gap:5px;margin:12px 0 0;padding:4px;border:1px solid var(--line);border-radius:10px;background:#f3f6f8}
+.background-job-tab{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:34px;padding:0 12px;border:0;border-radius:7px;background:transparent;color:var(--navy);font:700 11px Manrope,sans-serif;cursor:pointer}
+.background-job-tab[aria-selected="true"]{background:#fff;box-shadow:0 1px 5px #172b3b14}
+.background-job-tab:focus-visible{outline:2px solid #137a7866;outline-offset:2px}
+.background-job-count{display:inline-flex;min-width:20px;height:20px;align-items:center;justify-content:center;padding:0 5px;border-radius:12px;background:#e6edf2;color:#53697a;font-size:10px}
+.background-job-tab[aria-selected="true"] .background-job-count{background:#dcebed;color:var(--teal)}
+.background-job-pagination{display:flex;align-items:center;justify-content:flex-end;gap:10px;margin-top:10px;color:var(--muted);font-size:11px}
+.background-job-pagination[hidden]{display:none}
+.background-job-pagination .button{min-height:32px;margin:0;padding:0 11px}
+.background-job-pagination .button:disabled{opacity:.5;cursor:not-allowed}
+.background-job-list[role="tabpanel"]:focus-visible{outline:2px solid #137a7866;outline-offset:3px}
+@media(max-width:560px){.background-job-tabs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}.background-job-tab{gap:5px;min-width:0;padding:0 6px;font-size:10px}.background-job-count{min-width:18px;height:18px}.background-job-pagination{justify-content:space-between;gap:6px}.background-job-pagination .button{padding:0 8px}}
