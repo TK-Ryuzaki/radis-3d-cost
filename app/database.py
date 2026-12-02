@@ -16,7 +16,7 @@ from psycopg.types.json import Jsonb
 
 LOGGER = logging.getLogger(__name__)
 STATE_LOCK_KEY = 784329105612
-CURRENT_SCHEMA_VERSION = 11
+CURRENT_SCHEMA_VERSION = 13
 _local = threading.local()
 
 SCHEMA = (
@@ -148,6 +148,9 @@ SCHEMA = (
     "ALTER TABLE radis_stock_filaments ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ",
     "ALTER TABLE radis_stock_filaments ADD COLUMN IF NOT EXISTS external_source TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE radis_stock_filaments ADD COLUMN IF NOT EXISTS external_id TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE radis_stock_filaments ADD COLUMN IF NOT EXISTS low_stock_alert_enabled BOOLEAN NOT NULL DEFAULT FALSE",
+    "ALTER TABLE radis_stock_filaments ADD COLUMN IF NOT EXISTS low_stock_alert_mode TEXT NOT NULL DEFAULT 'spool' CHECK (low_stock_alert_mode IN ('spool','material'))",
+    "ALTER TABLE radis_stock_filaments ADD COLUMN IF NOT EXISTS low_stock_alert_threshold_g NUMERIC(12,2) NOT NULL DEFAULT 0 CHECK (low_stock_alert_threshold_g >= 0)",
     "CREATE UNIQUE INDEX IF NOT EXISTS radis_stock_filament_external_idx ON radis_stock_filaments (external_source,external_id) WHERE external_source <> '' AND external_id <> '' AND archived_at IS NULL",
     "CREATE INDEX IF NOT EXISTS radis_stock_filament_lookup_idx ON radis_stock_filaments (lower(brand), lower(material), lower(color))",
     "CREATE INDEX IF NOT EXISTS radis_stock_filament_location_idx ON radis_stock_filaments (lower(location))",
@@ -169,6 +172,7 @@ SCHEMA = (
     "ALTER TABLE radis_stock_materials ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ",
     "ALTER TABLE radis_stock_materials ALTER COLUMN category DROP NOT NULL",
     "ALTER TABLE radis_stock_materials ALTER COLUMN category DROP DEFAULT",
+    "ALTER TABLE radis_stock_materials ADD COLUMN IF NOT EXISTS low_stock_alert_enabled BOOLEAN NOT NULL DEFAULT FALSE",
     "CREATE INDEX IF NOT EXISTS radis_stock_material_name_idx ON radis_stock_materials (lower(name))",
     "CREATE INDEX IF NOT EXISTS radis_stock_material_location_idx ON radis_stock_materials (lower(location))",
     """CREATE TABLE IF NOT EXISTS radis_stock_categories (
@@ -199,6 +203,58 @@ SCHEMA = (
     "CREATE INDEX IF NOT EXISTS radis_stock_purchases_date_idx ON radis_stock_movements (occurred_at DESC,id DESC) WHERE movement_type='purchase'",
     "CREATE INDEX IF NOT EXISTS radis_stock_movements_item_idx ON radis_stock_movements (item_type, item_id, occurred_at DESC)",
     "CREATE UNIQUE INDEX IF NOT EXISTS radis_stock_document_consumption_idx ON radis_stock_movements (source_document_id,item_type,item_id) WHERE movement_type='consume' AND source_document_id <> ''",
+    """CREATE TABLE IF NOT EXISTS radis_notifications (
+        id TEXT PRIMARY KEY,
+        alert_key TEXT NOT NULL UNIQUE,
+        category TEXT NOT NULL CHECK (category IN ('stock','billing')),
+        alert_type TEXT NOT NULL CHECK (alert_type IN ('filament_low','material_low','invoice_overdue')),
+        title TEXT NOT NULL,
+        message TEXT NOT NULL,
+        target_url TEXT NOT NULL,
+        is_active BOOLEAN NOT NULL DEFAULT TRUE,
+        triggered_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        resolved_at TIMESTAMPTZ
+    )""",
+    "CREATE INDEX IF NOT EXISTS radis_notifications_active_idx ON radis_notifications (is_active,category,triggered_at DESC)",
+    """CREATE TABLE IF NOT EXISTS radis_notification_digests (
+        schedule_key TEXT PRIMARY KEY,
+        status TEXT NOT NULL CHECK (status IN ('sending','sent','failed','uncertain')),
+        error TEXT NOT NULL DEFAULT '',
+        attempted_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        sent_at TIMESTAMPTZ
+    )""",
+    """DO $$ BEGIN
+         IF NOT EXISTS (
+           SELECT 1 FROM pg_constraint
+           WHERE conrelid='radis_notification_digests'::regclass
+             AND conname='radis_notification_digests_status_check'
+             AND pg_get_constraintdef(oid) LIKE '%uncertain%'
+         ) THEN
+           ALTER TABLE radis_notification_digests DROP CONSTRAINT IF EXISTS radis_notification_digests_status_check;
+           ALTER TABLE radis_notification_digests ADD CONSTRAINT radis_notification_digests_status_check
+             CHECK (status IN ('sending','sent','failed','uncertain'));
+         END IF;
+       END $$""",
+    """CREATE TABLE IF NOT EXISTS radis_email_outbox (
+        id TEXT PRIMARY KEY,
+        document_type TEXT NOT NULL CHECK (document_type IN ('quote','invoice')),
+        document_id TEXT NOT NULL,
+        recipient TEXT NOT NULL,
+        requested_by TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL CHECK (status IN ('queued','sending','sent','failed','uncertain')),
+        attempts INTEGER NOT NULL DEFAULT 0,
+        error TEXT NOT NULL DEFAULT '',
+        job_id TEXT NOT NULL DEFAULT '',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        started_at TIMESTAMPTZ,
+        sent_at TIMESTAMPTZ,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )""",
+    "CREATE INDEX IF NOT EXISTS radis_email_outbox_recent_idx ON radis_email_outbox (created_at DESC,status)",
+    "CREATE INDEX IF NOT EXISTS radis_email_outbox_recipient_recent_idx ON radis_email_outbox (document_type,document_id,lower(recipient),created_at DESC,id DESC)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS radis_email_outbox_active_uncertain_idx ON radis_email_outbox (document_type,document_id,lower(recipient)) WHERE status IN ('queued','sending','uncertain')",
+    "DROP INDEX IF EXISTS radis_email_outbox_active_idx",
     """CREATE TABLE IF NOT EXISTS radis_schema_version (
         version INTEGER PRIMARY KEY,
         applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -417,6 +473,8 @@ def initialize_database(seed_factory: Callable[[], dict[str, Any]], legacy_path:
         ).fetchone()
         if not version_11:
             connection.execute("INSERT INTO radis_schema_version (version) VALUES (11) ON CONFLICT DO NOTHING")
+        connection.execute("INSERT INTO radis_schema_version (version) VALUES (12) ON CONFLICT DO NOTHING")
+        connection.execute("INSERT INTO radis_schema_version (version) VALUES (13) ON CONFLICT DO NOTHING")
         if repaired:
             LOGGER.warning("Migration stock : %s Lot/ID vide(s) ou dupliqué(s) remplacé(s), aucune bobine supprimée.", repaired)
         bootstrapped = connection.execute("SELECT 1 FROM radis_auth_bootstrap WHERE id=1").fetchone()

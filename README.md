@@ -66,7 +66,7 @@ Guides de déploiement et de configuration : [Installation](docs/Installation.md
    docker compose up -d
    ```
 
-L’image et les releases sont publiques; Portainer n’a donc pas besoin d’un jeton GHCR pour les télécharger. L’application interroge la page publique des releases GitHub sans jeton pour signaler une nouvelle version.
+L’image et les releases sont publiques; Portainer n’a donc pas besoin d’un jeton GHCR pour les télécharger. Le worker vérifie les releases GitHub anonymement au plus toutes les 6 heures et enregistre le résultat dans Redis. Le pied de page le lit depuis ce cache partagé; les pages n’envoient aucune requête à GitHub. Les requêtes conditionnelles et les délais de reprise limitent les appels et évitent de répéter rapidement une requête en erreur.
 
 Le port applicatif par défaut est `8084` sur l’hôte et `8080` dans le conteneur. PostgreSQL, Redis et le worker restent sur le réseau Docker interne. Les quatre emplacements sont des dossiers locaux sous `DATA_ROOT`, et non des volumes Docker nommés. Le Compose ne publie pas les ports PostgreSQL ou Redis.
 

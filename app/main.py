@@ -15,9 +15,6 @@ import hashlib
 import ipaddress
 import secrets
 import anyio
-import requests
-from threading import Lock
-from time import monotonic
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
 from email.message import EmailMessage
@@ -59,6 +56,7 @@ from .auth import (authenticate_and_create_session, audit_event, authentik_user,
 from .passwords import hash_password, verify_password
 from .sso import normalize_oidc_fqdn, oidc_client, oidc_identity
 from .stock_import import parse_upload
+from .releases import read_public_release_cache, _version_tuple
 from redis import Redis
 
 DATA_DIR = Path(os.getenv("DATA_DIR", "/data"))
@@ -137,9 +135,6 @@ class UploadSizeLimitMiddleware:
 LOCK = DatabaseLock()
 LOGGER = logging.getLogger(__name__)
 MACHINES: dict[str, dict[str, float]] = {}
-PUBLIC_REPOSITORY = "TK-Ryuzaki/radis-3d-cost"
-PUBLIC_RELEASES_API_URL = f"https://api.github.com/repos/{PUBLIC_REPOSITORY}/releases/latest"
-PUBLIC_RELEASES_TAG_PREFIX = f"/{PUBLIC_REPOSITORY}/releases/tag/"
 
 
 def app_timezone(app_settings: dict[str, Any] | None = None) -> ZoneInfo:
@@ -181,6 +176,10 @@ def seed_state() -> dict[str, Any]:
             "local_admin_ip_restriction_enabled": False, "local_admin_allowed_cidrs": [],
             "stock_qr_label_mm": 24, "stock_label_width_mm": 54, "stock_label_height_mm": 17,
             "stock_label_printer_name": "",
+            "notifications_stock_enabled": True, "notifications_overdue_enabled": True,
+            "notification_email_enabled": False, "notification_recipients": [],
+            "notification_frequency": "daily", "notification_weekday": 0,
+            "notification_weekdays": [0], "notification_time": "08:00",
         },
         "currency_rates": {
             "base": "EUR", "rates": {"EUR": 1.0}, "status": "pending",
@@ -309,24 +308,41 @@ def save_smtp_settings(payload: dict[str, Any]) -> None:
     write_smtp_settings(config)
 
 
+class SMTPDeliveryUncertain(RuntimeError):
+    """The SMTP server may have accepted the message, but did not confirm it."""
+
+
 def smtp_send(message: EmailMessage, config: dict[str, Any]) -> None:
     host, port = str(config.get("host", "")).strip(), int(config.get("port", 0) or 0)
     security = config.get("security", "starttls")
     if not host or not 1 <= port <= 65535 or security not in {"starttls", "ssl", "none"}:
         raise ValueError("Configurez une adresse de serveur, un port et un mode de sécurité SMTP valides.")
     timeout = 20
-    if security == "ssl":
-        connection = smtplib.SMTP_SSL(host, port, timeout=timeout)
-    else:
-        connection = smtplib.SMTP(host, port, timeout=timeout)
-    with connection as smtp:
-        smtp.ehlo()
-        if security == "starttls":
-            smtp.starttls()
+    delivery_attempted = False
+    try:
+        if security == "ssl":
+            connection = smtplib.SMTP_SSL(host, port, timeout=timeout)
+        else:
+            connection = smtplib.SMTP(host, port, timeout=timeout)
+        with connection as smtp:
             smtp.ehlo()
-        if config.get("username"):
-            smtp.login(config["username"], config.get("password", ""))
-        smtp.send_message(message)
+            if security == "starttls":
+                smtp.starttls()
+                smtp.ehlo()
+            if config.get("username"):
+                smtp.login(config["username"], config.get("password", ""))
+            delivery_attempted = True
+            refused = smtp.send_message(message)
+            if refused:
+                # With BCC digests, some recipients may already have accepted the
+                # message even when another recipient was refused.
+                raise SMTPDeliveryUncertain("Le serveur SMTP a refusé ou accepté partiellement les destinataires.")
+    except SMTPDeliveryUncertain:
+        raise
+    except (OSError, smtplib.SMTPException) as exc:
+        if delivery_attempted and not isinstance(exc, (smtplib.SMTPRecipientsRefused, smtplib.SMTPDataError)):
+            raise SMTPDeliveryUncertain("Le serveur SMTP n’a pas confirmé l’envoi; vérifiez la boîte d’envoi avant toute relance.") from exc
+        raise
 
 
 def valid_email(value: str) -> bool:
@@ -593,7 +609,7 @@ async def lifespan(_: FastAPI):
     yield
 
 
-app = FastAPI(title="RADIS Laboratory — Calculateur impression 3D", version=os.getenv("APP_VERSION", "0.5.0"), lifespan=lifespan,
+app = FastAPI(title="RADIS Laboratory — Calculateur impression 3D", version=os.getenv("APP_VERSION", "0.6.0"), lifespan=lifespan,
               docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(UploadSizeLimitMiddleware)
 
@@ -606,46 +622,25 @@ AUTH_PUBLIC_ASSETS = {"/static/styles.css", "/static/login.css", "/static/login.
                       "/uploads/logo.webp", "/uploads/favicon.png"}
 AUTH_ACCOUNT_ASSETS = {"/static/auth.js", "/static/account.js"}
 COOKIE_SECURE = os.getenv("COOKIE_SECURE", "true").strip().lower() not in {"0", "false", "no"}
-VERSION_CHECK_LOCK = Lock()
-VERSION_CHECK_CACHE: dict[str, Any] = {"expires_at": 0.0, "status": "unknown", "latest_version": "", "release_url": ""}
-
-
-def _version_tuple(value: str) -> tuple[int, int, int] | None:
-    match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?", value.strip())
-    return tuple(int(part) for part in match.groups()) if match else None
 
 
 def latest_app_release() -> dict[str, Any]:
-    now = monotonic()
-    with VERSION_CHECK_LOCK:
-        if now < float(VERSION_CHECK_CACHE.get("expires_at", 0)):
-            return {key: value for key, value in VERSION_CHECK_CACHE.items() if key != "expires_at"}
-        headers = {"Accept": "application/vnd.github+json",
-                   "X-GitHub-Api-Version": "2022-11-28",
-                   "User-Agent": "RADIS-3D-Cost-version-check"}
-        try:
-            response = requests.get(
-                PUBLIC_RELEASES_API_URL,
-                headers=headers, timeout=(2, 4), allow_redirects=False,
-            )
-            response.raise_for_status()
-            release = response.json()
-            latest = str(release.get("tag_name") or "").strip()
-            release_url = str(release.get("html_url") or "")
-            parsed_release_url = urlsplit(release_url)
-            if (not _version_tuple(latest) or parsed_release_url.scheme != "https"
-                    or parsed_release_url.hostname != "github.com" or parsed_release_url.username
-                    or parsed_release_url.password or parsed_release_url.path != f"{PUBLIC_RELEASES_TAG_PREFIX}{latest}"):
-                raise ValueError("Réponse GitHub invalide")
-            current = _version_tuple(app.version)
-            newer = bool(current and _version_tuple(latest) > current)
-            result = {"status": "update_available" if newer else "current", "latest_version": latest.lstrip("v"),
-                      "release_url": release_url}
-        except (requests.RequestException, ValueError, TypeError, KeyError):
-            result = {"status": "unavailable", "latest_version": "", "release_url": ""}
-        VERSION_CHECK_CACHE.clear()
-        VERSION_CHECK_CACHE.update(result, expires_at=now + 6 * 60 * 60)
-        return dict(result)
+    release = read_public_release_cache()
+    current = _version_tuple(app.version)
+    if not release or not current:
+        return {"status": "unavailable", "latest_version": "", "release_url": ""}
+
+    latest = _version_tuple(release["latest_version"])
+    if not latest:
+        return {"status": "unavailable", "latest_version": "", "release_url": ""}
+    result = {
+        "status": "update_available" if latest > current else release["check_status"],
+        "latest_version": release["latest_version"],
+        "release_url": release["release_url"],
+    }
+    if result["status"] == "available":
+        result["status"] = "current"
+    return result
 
 
 def oidc_cookie_secret() -> str:
@@ -677,6 +672,14 @@ def role_allowed(user: dict[str, Any], required: set[str]) -> bool:
 
 
 def required_roles(path: str) -> set[str] | None:
+    if path == "/notifications" or path.startswith("/api/notifications"):
+        return {"stock", "billing", "budget"}
+    if path == "/api/email-delivery-alerts" or path.startswith("/api/email-deliveries"):
+        # The route applies a second, document-specific role check (quotes or
+        # billing) after it loads the outbox record.
+        return {"quotes", "billing"}
+    if path.startswith("/api/stock/import-jobs/") or path.startswith("/api/stock/export-jobs/") or path.startswith("/api/stock/exports/"):
+        return {"stock"}
     if path == "/stock" or path.startswith("/api/stock"):
         if path == "/api/stock/filament-options":
             return {"quotes"}
@@ -873,6 +876,16 @@ async def security_headers(request: Request, call_next: Any) -> Response:
         return secure_response(JSONResponse(status_code=500, content={"detail": "Une erreur interne est survenue. Consultez les journaux du serveur."}))
 
     response = secure_response(response)
+    if (user and response.status_code < 400 and request.method in {"POST", "PUT", "PATCH", "DELETE"}
+            and (path.startswith("/api/stock/") or path.startswith("/api/invoices/") or path == "/api/settings")):
+        try:
+            from .notifications import refresh_alerts
+
+            await anyio.to_thread.run_sync(refresh_alerts)
+        except Exception:
+            # Alert evaluation must not turn a successful stock or invoice change
+            # into an API failure; the scheduled worker will reconcile it later.
+            LOGGER.exception("Actualisation immédiate des alertes impossible après %s", path)
     if user and user.get("provider") != "local" and not request.cookies.get(CSRF_COOKIE):
         response.set_cookie(CSRF_COOKIE, secrets.token_urlsafe(32), max_age=12 * 60 * 60, path="/",
                             secure=COOKIE_SECURE, httponly=False, samesite="strict")
@@ -1399,6 +1412,68 @@ def budget_page() -> str:
     return (Path(__file__).parent / "static" / "budget.html").read_text(encoding="utf-8")
 
 
+@app.get("/notifications", response_class=HTMLResponse)
+def notifications_page() -> str:
+    return (Path(__file__).parent / "static" / "notifications.html").read_text(encoding="utf-8")
+
+
+@app.get("/api/notifications")
+def get_notifications(request: Request) -> dict[str, Any]:
+    roles = set(request.state.user.get("roles", []))
+    if "admin" in roles:
+        categories = {"stock", "billing"}
+    else:
+        categories = set()
+        if "stock" in roles:
+            categories.add("stock")
+        if roles & {"billing", "budget"}:
+            categories.add("billing")
+    if not categories:
+        return {"alerts": []}
+    with connect_database() as connection:
+        rows = connection.execute(
+            """SELECT id,category,alert_type,title,message,target_url,triggered_at
+               FROM radis_notifications WHERE is_active=TRUE AND category=ANY(%s::text[])
+               ORDER BY category,triggered_at DESC""",
+            (list(categories),),
+        ).fetchall()
+    return {"alerts": [{"id": row[0], "category": row[1], "type": row[2], "title": row[3],
+                        "message": row[4], "target_url": row[5], "triggered_at": row[6].isoformat()}
+                       for row in rows]}
+
+
+@app.get("/api/email-delivery-alerts")
+def get_email_delivery_alerts(request: Request) -> dict[str, int]:
+    """Return only counts of unresolved latest document sends for visible nav badges."""
+    roles = set(request.state.user.get("roles", []))
+    document_types = []
+    if "admin" in roles or "quotes" in roles:
+        document_types.append("quote")
+    if "admin" in roles or "billing" in roles:
+        document_types.append("invoice")
+    counts = {"quotes": 0, "invoices": 0}
+    if not document_types:
+        return counts
+    with connect_database() as connection:
+        rows = connection.execute(
+            """WITH latest_per_recipient AS (
+                   SELECT DISTINCT ON (document_type,document_id,lower(recipient))
+                          document_type,document_id,
+                          CASE WHEN status='sending' AND started_at < now()-interval '15 minutes' THEN 'uncertain' ELSE status END AS delivery_status
+                   FROM radis_email_outbox
+                   ORDER BY document_type,document_id,lower(recipient),created_at DESC,id DESC
+               )
+               SELECT document_type,count(DISTINCT document_id)
+               FROM latest_per_recipient
+               WHERE document_type=ANY(%s::text[]) AND delivery_status IN ('failed','uncertain')
+               GROUP BY document_type""",
+            (document_types,),
+        ).fetchall()
+    for document_type, count in rows:
+        counts["quotes" if document_type == "quote" else "invoices"] = int(count)
+    return counts
+
+
 @app.get("/api/bootstrap")
 def bootstrap() -> dict[str, Any]:
     state = read_state(include_documents=False)
@@ -1414,6 +1489,9 @@ def bootstrap() -> dict[str, Any]:
                         "authentik_stock_group", "authentik_budget_group", "oidc_client_secret_encrypted", "oidc_well_known_url", "oidc_client_id",
                         "oidc_groups_claim", "oidc_admin_group", "oidc_quotes_group", "oidc_billing_group", "oidc_stock_group", "oidc_budget_group",
                         "oidc_scope", "local_admin_allowed_cidrs", "local_admin_fallback_enabled", "local_admin_ip_restriction_enabled"}
+    private_settings |= {"notification_recipients", "notification_email_enabled", "notification_time",
+                         "notification_frequency", "notification_weekday", "notification_weekdays",
+                         "notifications_stock_enabled", "notifications_overdue_enabled"}
     state["app_settings"] = {key: value for key, value in state.get("app_settings", {}).items() if key not in private_settings}
     return state
 
@@ -1802,11 +1880,60 @@ def save_settings(payload: dict[str, Any]) -> dict[str, str]:
         if len(printer_name) > 120 or "\r" in printer_name or "\n" in printer_name:
             raise ValueError("Le nom de l’imprimante d’étiquettes est invalide.")
         app_settings["stock_label_printer_name"] = printer_name
+        for key in ("notifications_stock_enabled", "notifications_overdue_enabled", "notification_email_enabled"):
+            if not isinstance(app_settings.get(key, True if key != "notification_email_enabled" else False), bool):
+                raise ValueError("Les options de notification doivent être des cases à cocher valides.")
+            app_settings[key] = bool(app_settings.get(key, True if key != "notification_email_enabled" else False))
+        recipients = app_settings.get("notification_recipients", [])
+        if isinstance(recipients, str):
+            recipients = [value.strip() for value in re.split(r"[,;\r\n]+", recipients) if value.strip()]
+        if not isinstance(recipients, list) or len(recipients) > 20:
+            raise ValueError("Configurez au maximum 20 adresses e-mail de notification.")
+        normalized_recipients = []
+        for recipient in recipients:
+            address = str(recipient or "").strip()
+            if len(address) > 254 or not valid_email(address):
+                raise ValueError("Une adresse e-mail de notification est invalide.")
+            if address.casefold() not in {value.casefold() for value in normalized_recipients}:
+                normalized_recipients.append(address)
+        app_settings["notification_recipients"] = normalized_recipients
+        if app_settings.get("notification_email_enabled") and not normalized_recipients:
+            raise ValueError("Ajoutez au moins une adresse avant d’activer les e-mails de notification.")
+        frequency = str(app_settings.get("notification_frequency", "daily"))
+        if frequency not in {"daily", "weekly", "selected_days"}:
+            raise ValueError("La fréquence des notifications doit être quotidienne, hebdomadaire ou personnalisée.")
+        app_settings["notification_frequency"] = frequency
+        weekday = int(app_settings.get("notification_weekday", 0))
+        if not 0 <= weekday <= 6:
+            raise ValueError("Choisissez un jour de semaine valide.")
+        app_settings["notification_weekday"] = weekday
+        weekdays = app_settings.get("notification_weekdays", [weekday])
+        if not isinstance(weekdays, list) or len(weekdays) > 7:
+            raise ValueError("Sélectionnez un ou plusieurs jours de la semaine.")
+        normalized_weekdays = sorted({int(value) for value in weekdays})
+        if any(value < 0 or value > 6 for value in normalized_weekdays):
+            raise ValueError("Un jour sélectionné est invalide.")
+        if frequency == "selected_days" and not normalized_weekdays:
+            raise ValueError("Sélectionnez au moins un jour pour le récapitulatif personnalisé.")
+        app_settings["notification_weekdays"] = normalized_weekdays or [weekday]
+        notification_time = str(app_settings.get("notification_time") or "08:00").strip()
+        if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", notification_time):
+            raise ValueError("L’heure du récapitulatif doit être au format HH:MM.")
+        app_settings["notification_time"] = notification_time
         if app_settings.get("logo_url") not in {"/static/logo.svg", "/uploads/logo.webp"}:
             raise ValueError("Le logo doit être choisi parmi le logo intégré ou le fichier envoyé.")
         if app_settings.get("favicon_url") not in {"/static/favicon.svg", "/uploads/favicon.png"}:
             raise ValueError("Le favicon doit être choisi parmi le favicon intégré ou le fichier envoyé.")
         smtp_config = payload.get("smtp", {})
+        effective_smtp = read_smtp_settings()
+        if isinstance(smtp_config, dict):
+            effective_smtp.update({key: value for key, value in smtp_config.items() if key in {"host", "port", "security", "sender_email"}})
+        effective_sender = str(effective_smtp.get("sender_email") or "").strip()
+        if app_settings.get("notification_email_enabled"):
+            if not str(effective_smtp.get("host") or "").strip() or not effective_sender or not valid_email(effective_sender):
+                raise ValueError("Configurez un serveur SMTP et une adresse d’expéditeur valides pour activer le récapitulatif.")
+            if not 1 <= int(effective_smtp.get("port") or 0) <= 65535 or effective_smtp.get("security") not in {"starttls", "ssl", "none"}:
+                raise ValueError("Vérifiez le port et la sécurité SMTP avant d’activer le récapitulatif.")
         if smtp_config:
             port = int(smtp_config.get("port", 587))
             if not 1 <= port <= 65535 or smtp_config.get("security", "starttls") not in {"starttls", "ssl", "none"}:
@@ -1851,7 +1978,7 @@ def test_smtp(payload: dict[str, Any]) -> dict[str, str]:
     message.set_content("Cet e-mail confirme que la configuration SMTP de RADIS Laboratory fonctionne.")
     try:
         smtp_send(message, config)
-    except (OSError, smtplib.SMTPException, ValueError) as exc:
+    except (OSError, smtplib.SMTPException, SMTPDeliveryUncertain, ValueError) as exc:
         raise HTTPException(status_code=502, detail=f"Échec du test SMTP : {exc}") from exc
     return {"status": "sent", "message": f"E-mail de test envoyé à {recipient}."}
 
@@ -2444,9 +2571,40 @@ def update_quote(quote_id: str, payload: dict[str, Any], request: Request) -> di
     return {"id": quote_id, "number": quote["number"], "version": current_version, "pdf_url": f"/api/quotes/{quote_id}.pdf", "calculation": calc}
 
 
+def latest_email_delivery_map(document_type: str, document_ids: list[str]) -> dict[str, dict[str, Any]]:
+    ids = [value for value in document_ids if value]
+    if not ids:
+        return {}
+    with connect_database() as connection:
+        rows = connection.execute(
+            """WITH latest_per_recipient AS (
+                   SELECT DISTINCT ON (document_id,lower(recipient)) document_id,id,recipient,
+                          CASE WHEN status='sending' AND started_at < now()-interval '15 minutes' THEN 'uncertain' ELSE status END AS delivery_status,
+                          attempts,
+                          CASE WHEN status='sending' AND started_at < now()-interval '15 minutes'
+                               THEN 'L’envoi est resté sans confirmation. Vérifiez la boîte d’envoi SMTP avant de réessayer.' ELSE error END AS delivery_error,
+                          created_at
+                   FROM radis_email_outbox WHERE document_type=%s AND document_id=ANY(%s::text[])
+                   ORDER BY document_id,lower(recipient),created_at DESC,id DESC
+               ), selected AS (
+                   SELECT DISTINCT ON (document_id) document_id,id,recipient,delivery_status,attempts,delivery_error,created_at
+                   FROM latest_per_recipient
+                   ORDER BY document_id,
+                            CASE WHEN delivery_status IN ('failed','uncertain') THEN 0 ELSE 1 END,
+                            created_at DESC,id DESC
+               )
+               SELECT document_id,id,recipient,delivery_status,attempts,delivery_error,created_at
+               FROM selected""",
+            (document_type, ids),
+        ).fetchall()
+    return {row[0]: {"delivery_id": row[1], "recipient": row[2], "status": row[3], "attempts": row[4],
+                     "error": row[5], "created_at": row[6].isoformat()} for row in rows}
+
+
 @app.get("/api/quotes")
 def list_quotes(request: Request, mine: bool = False) -> list[dict[str, Any]]:
     quotes = read_state().get("quotes", [])
+    delivery_map = latest_email_delivery_map("quote", [str(item.get("id") or "") for item in quotes])
     safe_quotes: list[dict[str, Any]] = []
     for quote in quotes:
         if not quote.get("inputs"):
@@ -2462,6 +2620,7 @@ def list_quotes(request: Request, mine: bool = False) -> list[dict[str, Any]]:
         safe = {key: quote[key] for key in allowed if key in quote}
         raw_client = quote.get("client") if isinstance(quote.get("client"), dict) else {}
         safe["client"] = {key: str(raw_client.get(key) or "") for key in ("name", "email", "validity")}
+        safe["email_delivery"] = delivery_map.get(str(quote.get("id") or ""))
         safe_quotes.append(safe)
     return safe_quotes
 
@@ -2947,7 +3106,8 @@ def list_invoices(request: Request, mine: bool = False) -> list[dict[str, Any]]:
     if mine:
         username = request.state.user["username"].casefold()
         invoices = [invoice for invoice in invoices if str(invoice.get("created_by") or "").casefold() == username]
-    return [invoice_summary(invoice) for invoice in invoices]
+    delivery_map = latest_email_delivery_map("invoice", [str(item.get("id") or "") for item in invoices])
+    return [invoice_summary(invoice) | {"email_delivery": delivery_map.get(str(invoice.get("id") or ""))} for invoice in invoices]
 
 
 @app.delete("/api/invoices/{invoice_id}")
@@ -2970,6 +3130,11 @@ def delete_invoice(invoice_id: str, request: Request) -> dict[str, Any]:
         paths = set(invoice_paths(record, invoice_id))
         audit_event(request.state.user["username"], "invoice_deleted", number,
                     {"invoice_id": invoice_id, "status": invoice.get("status", "unpaid")})
+        from .notifications import invoice_alert_key
+        current_connection().execute(
+            "UPDATE radis_notifications SET is_active=FALSE,resolved_at=now(),updated_at=now() WHERE alert_key=%s AND is_active=TRUE",
+            (invoice_alert_key(invoice_id),),
+        )
         invoices.pop(index)
         write_state(state)
     remove_document_files(paths)
@@ -3032,6 +3197,13 @@ def update_invoice(invoice_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         invoice["status"] = new_status
         invoice["paid_at"] = now if new_status == "paid" else invoice.get("paid_at")
         invoice["updated_at"] = now
+        local_today = datetime.now(app_timezone(state.get("app_settings", {}))).date()
+        if new_status in {"paid", "cancelled"} or due_date >= local_today:
+            from .notifications import invoice_alert_key
+            current_connection().execute(
+                "UPDATE radis_notifications SET is_active=FALSE,resolved_at=now(),updated_at=now() WHERE alert_key=%s AND is_active=TRUE",
+                (invoice_alert_key(invoice_id),),
+            )
         pdf_path, _ = invoice_paths(invoice, invoice_id)
         pdf_path.write_bytes(make_pdf(invoice, "invoice"))
         json_path.write_text(json.dumps(invoice, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -3098,8 +3270,7 @@ def revoke_guest_link(token: str) -> None:
         current_connection().execute("UPDATE radis_guest_links SET revoked_at=now() WHERE token_hash=%s AND revoked_at IS NULL", (digest,))
 
 
-@app.post("/api/invoices/{invoice_id}/email")
-def email_invoice(invoice_id: str, payload: dict[str, Any]) -> dict[str, str]:
+def send_invoice_email_now(invoice_id: str, payload: dict[str, Any]) -> dict[str, str]:
     if not invoice_id.isalnum():
         raise HTTPException(status_code=404, detail="Facture introuvable.")
     invoice = read_persisted_document("invoice", invoice_id)
@@ -3140,25 +3311,29 @@ def email_invoice(invoice_id: str, payload: dict[str, Any]) -> dict[str, str]:
         path.write_bytes(pdf_content)
     except OSError:
         LOGGER.exception("Could not refresh invoice PDF after email %s", invoice_id)
-    with LOCK:
-        current_state = read_state()
-        current = next((item for item in current_state.get("invoices", []) if item.get("id") == invoice_id), None)
-        if current:
-            event = {"at": now_iso(), "type": "emailed", "details": f"Envoyée à {recipient} avec lien invité"}
-            current.setdefault("events", []).append(event)
-            try:
-                complete = json.loads(json_path.read_text(encoding="utf-8"))
-                complete.setdefault("events", []).append(event)
-                complete["updated_at"] = event["at"]
-                json_path.write_text(json.dumps(complete, ensure_ascii=False, indent=2), encoding="utf-8")
-            except (OSError, json.JSONDecodeError):
-                LOGGER.exception("Could not persist invoice email event %s", invoice_id)
-            write_state(current_state)
+    try:
+        with LOCK:
+            current_state = read_state()
+            current = next((item for item in current_state.get("invoices", []) if item.get("id") == invoice_id), None)
+            if current:
+                event = {"at": now_iso(), "type": "emailed", "details": f"Envoyée à {recipient} avec lien invité"}
+                current.setdefault("events", []).append(event)
+                try:
+                    complete = json.loads(json_path.read_text(encoding="utf-8"))
+                    complete.setdefault("events", []).append(event)
+                    complete["updated_at"] = event["at"]
+                    json_path.write_text(json.dumps(complete, ensure_ascii=False, indent=2), encoding="utf-8")
+                except (OSError, json.JSONDecodeError):
+                    LOGGER.exception("Could not persist invoice email event %s", invoice_id)
+                write_state(current_state)
+    except Exception:
+        # SMTP has already accepted the message. An audit/history write must not
+        # turn a successful delivery into a retryable failure and cause a duplicate.
+        LOGGER.exception("Could not record invoice email event after successful delivery %s", invoice_id)
     return {"status": "sent", "message": f"{'Invoice' if english else 'Facture'} {number} {'sent to' if english else 'envoyée à'} {recipient}."}
 
 
-@app.post("/api/quotes/{quote_id}/email")
-def email_quote(quote_id: str, payload: dict[str, Any]) -> dict[str, str]:
+def send_quote_email_now(quote_id: str, payload: dict[str, Any]) -> dict[str, str]:
     if not quote_id.isalnum():
         raise HTTPException(status_code=404, detail="Devis introuvable.")
     quote = read_persisted_document("quote", quote_id)
@@ -3208,6 +3383,185 @@ def email_quote(quote_id: str, payload: dict[str, Any]) -> dict[str, str]:
     return {"status": "sent", "message": f"{'Quote' if english else 'Devis'} {safe_number} {'sent to' if english else 'envoyé à'} {recipient}."}
 
 
+def queue_document_email(document_type: str, document_id: str, recipient: str, actor: str) -> dict[str, Any]:
+    if not valid_email(recipient):
+        raise HTTPException(status_code=422, detail="Saisissez une adresse e-mail valide.")
+    config = read_smtp_settings()
+    if not config.get("sender_email") or not valid_email(config["sender_email"]):
+        raise HTTPException(status_code=422, detail="Configurez une adresse d’expéditeur SMTP valide dans les paramètres.")
+    if document_type == "invoice":
+        document = read_persisted_document("invoice", document_id)
+        if not document:
+            raise HTTPException(status_code=404, detail="Facture introuvable.")
+        if document.get("status") == "cancelled":
+            raise HTTPException(status_code=409, detail="Une facture annulée ne peut pas être envoyée.")
+        file_path, _ = invoice_paths(document, document_id)
+    else:
+        document = read_persisted_document("quote", document_id)
+        if not document:
+            raise HTTPException(status_code=404, detail="Devis introuvable.")
+        file_path = Path(document.get("pdf_path") or QUOTE_DIR / f"{document_id}.pdf")
+        if not file_path.is_file():
+            file_path = DATA_DIR / "quotes" / f"{document_id}.pdf"
+    if not file_path.is_file():
+        raise HTTPException(status_code=404, detail="Le PDF du document est introuvable.")
+
+    outbox_id = uuid4().hex
+    with connect_database() as connection:
+        inserted = connection.execute(
+            """INSERT INTO radis_email_outbox(id,document_type,document_id,recipient,requested_by,status)
+               VALUES (%s,%s,%s,%s,%s,'queued') ON CONFLICT DO NOTHING RETURNING id""",
+            (outbox_id, document_type, document_id, recipient, actor),
+        ).fetchone()
+        if not inserted:
+            existing = connection.execute(
+                """SELECT id,status,job_id FROM radis_email_outbox
+                   WHERE document_type=%s AND document_id=%s AND lower(recipient)=lower(%s)
+                     AND status IN ('queued','sending','uncertain') ORDER BY created_at DESC LIMIT 1""",
+                (document_type, document_id, recipient),
+            ).fetchone()
+            if not existing:
+                raise HTTPException(status_code=409, detail="Un autre envoi a été enregistré simultanément; actualisez la page.")
+            message = "Vérifiez la boîte d’envoi SMTP avant de relancer cet envoi incertain." if existing[1] == "uncertain" else "Cet envoi est déjà en cours."
+            return {"status": existing[1], "delivery_id": existing[0], "job_id": existing[2], "message": message}
+    try:
+        job, already_active = enqueue_background_task(
+            "app.tasks.send_document_email_task", "document-email", 300,
+            unique_key=outbox_id, task_args=(outbox_id,),
+        )
+        with connect_database() as connection:
+            connection.execute("UPDATE radis_email_outbox SET job_id=%s,updated_at=now() WHERE id=%s", (job.id, outbox_id))
+    except Exception as exc:
+        LOGGER.exception("Mise en file de l’e-mail impossible")
+        with connect_database() as connection:
+            connection.execute("UPDATE radis_email_outbox SET status='failed',error=%s,updated_at=now() WHERE id=%s", ("La file de tâches est indisponible.", outbox_id))
+        raise HTTPException(status_code=503, detail="La file de tâches est indisponible; l’e-mail n’a pas été envoyé.") from exc
+    return {"status": "queued", "delivery_id": outbox_id, "job_id": job.id,
+            "message": "Envoi ajouté à la file du worker." if not already_active else "Cet envoi est déjà en cours."}
+
+
+@app.post("/api/invoices/{invoice_id}/email", status_code=202)
+def email_invoice(invoice_id: str, payload: dict[str, Any], request: Request) -> dict[str, Any]:
+    if not invoice_id.isalnum():
+        raise HTTPException(status_code=404, detail="Facture introuvable.")
+    document = read_persisted_document("invoice", invoice_id) or {}
+    recipient = str(payload.get("recipient") or document.get("bill_to", {}).get("email", "")).strip()
+    return queue_document_email("invoice", invoice_id, recipient, request.state.user["username"])
+
+
+@app.post("/api/quotes/{quote_id}/email", status_code=202)
+def email_quote(quote_id: str, payload: dict[str, Any], request: Request) -> dict[str, Any]:
+    if not quote_id.isalnum():
+        raise HTTPException(status_code=404, detail="Devis introuvable.")
+    document = read_persisted_document("quote", quote_id) or {}
+    recipient = str(payload.get("recipient") or document.get("client", {}).get("email", "")).strip()
+    return queue_document_email("quote", quote_id, recipient, request.state.user["username"])
+
+
+def process_document_email(outbox_id: str) -> dict[str, Any]:
+    with connect_database() as connection:
+        row = connection.execute(
+            "SELECT document_type,document_id,recipient,status,attempts FROM radis_email_outbox WHERE id=%s FOR UPDATE",
+            (outbox_id,),
+        ).fetchone()
+        if not row:
+            return {"status": "missing"}
+        document_type, document_id, recipient, status, attempts = row
+        if status in {"sent", "sending", "uncertain"}:
+            return {"status": status}
+        if attempts >= 5:
+            connection.execute("UPDATE radis_email_outbox SET status='failed',error='Nombre maximal de tentatives atteint.' WHERE id=%s", (outbox_id,))
+            return {"status": "failed"}
+        connection.execute(
+            "UPDATE radis_email_outbox SET status='sending',attempts=attempts+1,started_at=now(),updated_at=now(),error='' WHERE id=%s",
+            (outbox_id,),
+        )
+    try:
+        send_now = send_invoice_email_now if document_type == "invoice" else send_quote_email_now
+        result = send_now(document_id, {"recipient": recipient})
+    except SMTPDeliveryUncertain as exc:
+        detail = str(exc)[:500]
+        with connect_database() as connection:
+            connection.execute("UPDATE radis_email_outbox SET status='uncertain',error=%s,updated_at=now() WHERE id=%s",
+                               (detail, outbox_id))
+        return {"status": "uncertain", "error": detail}
+    except Exception as exc:
+        if isinstance(exc, HTTPException):
+            detail = str(exc.detail)
+        else:
+            LOGGER.exception("Envoi du document %s impossible", outbox_id)
+            detail = "Erreur du worker pendant l’envoi. Consultez les journaux du conteneur."
+        with connect_database() as connection:
+            connection.execute("UPDATE radis_email_outbox SET status='failed',error=%s,updated_at=now() WHERE id=%s", (detail[:500], outbox_id))
+        return {"status": "failed", "error": detail[:500]}
+    with connect_database() as connection:
+        connection.execute("UPDATE radis_email_outbox SET status='sent',error='',sent_at=now(),updated_at=now() WHERE id=%s", (outbox_id,))
+    return {"status": "sent", "message": result.get("message", "")}
+
+
+def email_delivery_access(document_type: str, request: Request) -> None:
+    roles = set(request.state.user.get("roles", []))
+    required = "billing" if document_type == "invoice" else "quotes"
+    if "admin" not in roles and required not in roles:
+        raise HTTPException(status_code=403, detail="Accès refusé à cet envoi.")
+
+
+@app.get("/api/email-deliveries/{delivery_id}")
+def get_email_delivery(delivery_id: str, request: Request) -> dict[str, Any]:
+    if not re.fullmatch(r"[a-f0-9]{32}", delivery_id):
+        raise HTTPException(status_code=404, detail="Envoi introuvable.")
+    with connect_database() as connection:
+        row = connection.execute(
+            """SELECT document_type,document_id,recipient,status,attempts,error,created_at,started_at,sent_at
+               FROM radis_email_outbox WHERE id=%s""", (delivery_id,),
+        ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Envoi introuvable.")
+    email_delivery_access(row[0], request)
+    status = row[3]
+    error_message = row[5]
+    if status == "sending" and row[7] and (datetime.now(row[7].tzinfo) - row[7]).total_seconds() > 900:
+        status = "uncertain"
+        error_message = "L’envoi est resté sans confirmation. Vérifiez la boîte d’envoi SMTP avant de réessayer."
+        with connect_database() as connection:
+            connection.execute("UPDATE radis_email_outbox SET status='uncertain',error=%s,updated_at=now() WHERE id=%s AND status='sending'",
+                               (error_message, delivery_id))
+    return {"delivery_id": delivery_id, "document_type": row[0], "document_id": row[1], "recipient": row[2],
+            "status": status, "attempts": row[4], "error": error_message, "created_at": row[6].isoformat(),
+            "sent_at": row[8].isoformat() if row[8] else None}
+
+
+@app.post("/api/email-deliveries/{delivery_id}/retry", status_code=202)
+def retry_email_delivery(delivery_id: str, payload: dict[str, Any], request: Request) -> dict[str, Any]:
+    if not re.fullmatch(r"[a-f0-9]{32}", delivery_id):
+        raise HTTPException(status_code=404, detail="Envoi introuvable.")
+    with connect_database() as connection:
+        row = connection.execute("SELECT document_type,status,attempts,started_at FROM radis_email_outbox WHERE id=%s FOR UPDATE", (delivery_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Envoi introuvable.")
+        email_delivery_access(row[0], request)
+        status = row[1]
+        if status == "sending" and row[3] and (datetime.now(row[3].tzinfo) - row[3]).total_seconds() > 900:
+            status = "uncertain"
+            connection.execute("UPDATE radis_email_outbox SET status='uncertain',error=%s,updated_at=now() WHERE id=%s",
+                ("L’envoi est resté sans confirmation. Vérifiez la boîte d’envoi SMTP avant de réessayer.", delivery_id))
+        confirmed_uncertain = status == "uncertain" and payload.get("confirm_uncertain") is True
+        if (status != "failed" and not confirmed_uncertain) or row[2] >= 5:
+            raise HTTPException(status_code=409, detail="Un envoi en échec peut être relancé. Un envoi incertain exige une confirmation explicite après vérification SMTP; la limite est de cinq tentatives.")
+        connection.execute("UPDATE radis_email_outbox SET status='queued',error='',updated_at=now() WHERE id=%s", (delivery_id,))
+    try:
+        job, _ = enqueue_background_task("app.tasks.send_document_email_task", "document-email", 300,
+                                         unique_key=delivery_id, task_args=(delivery_id,))
+        with connect_database() as connection:
+            connection.execute("UPDATE radis_email_outbox SET job_id=%s,updated_at=now() WHERE id=%s", (job.id, delivery_id))
+    except Exception as exc:
+        with connect_database() as connection:
+            connection.execute("UPDATE radis_email_outbox SET status='failed',error=%s,updated_at=now() WHERE id=%s",
+                               ("La file de tâches est indisponible.", delivery_id))
+        raise HTTPException(status_code=503, detail="La file de tâches est indisponible; relance non lancée.") from exc
+    return {"status": "queued", "delivery_id": delivery_id, "job_id": job.id}
+
+
 def stock_text(value: Any, label: str, limit: int, required: bool = False) -> str:
     text = str(value or "").strip()
     if (required and not text) or len(text) > limit or any(ord(char) < 32 and char not in "\t" for char in text):
@@ -3245,13 +3599,16 @@ def generate_stock_lot(connection: Any) -> str:
 def filament_stock_row(row: tuple[Any, ...]) -> dict[str, Any]:
     return {"id": row[0], "brand": row[1], "material": row[2], "color": row[3], "product_key": row[4], "sku": row[5],
             "initial_weight_g": float(row[6]), "remaining_weight_g": float(row[7]), "purchase_cost_eur": float(row[8]),
-            "location": row[9], "lot_code": row[10], "notes": row[11], "received_at": row[12].isoformat(), "created_by": row[13]}
+            "location": row[9], "lot_code": row[10], "notes": row[11], "received_at": row[12].isoformat(), "created_by": row[13],
+            "low_stock_alert_enabled": bool(row[14]), "low_stock_alert_mode": row[15],
+            "low_stock_alert_threshold_g": float(row[16])}
 
 
 def material_stock_row(row: tuple[Any, ...]) -> dict[str, Any]:
     return {"id": row[0], "name": row[1], "category": row[2], "quantity": float(row[3]), "unit": row[4],
             "minimum_quantity": float(row[5]), "unit_cost_eur": float(row[6]), "location": row[7], "sku": row[8],
-            "notes": row[9], "created_by": row[10], "updated_at": row[11].isoformat()}
+            "notes": row[9], "created_by": row[10], "updated_at": row[11].isoformat(),
+            "low_stock_alert_enabled": bool(row[12])}
 
 
 def ensure_stock_category(connection: Any, name: str | None) -> str | None:
@@ -3270,11 +3627,12 @@ def get_stock(history_limit: int = 1000) -> dict[str, Any]:
     history_limit = min(max(history_limit, 1), 5000)
     with connect_database() as connection:
         filaments = connection.execute(
-            """SELECT id,brand,material,color,product_key,sku,initial_weight_g,remaining_weight_g,purchase_cost_eur,location,lot_code,notes,received_at,created_by
+            """SELECT id,brand,material,color,product_key,sku,initial_weight_g,remaining_weight_g,purchase_cost_eur,location,lot_code,notes,received_at,created_by,
+                      low_stock_alert_enabled,low_stock_alert_mode,low_stock_alert_threshold_g
                FROM radis_stock_filaments WHERE archived_at IS NULL ORDER BY lower(material),lower(color),received_at DESC"""
         ).fetchall()
         materials = connection.execute(
-            """SELECT id,name,category,quantity,unit,minimum_quantity,unit_cost_eur,location,sku,notes,created_by,updated_at
+            """SELECT id,name,category,quantity,unit,minimum_quantity,unit_cost_eur,location,sku,notes,created_by,updated_at,low_stock_alert_enabled
                FROM radis_stock_materials WHERE archived_at IS NULL ORDER BY lower(category),lower(name)"""
         ).fetchall()
         movements = connection.execute(
@@ -3291,6 +3649,91 @@ def get_stock(history_limit: int = 1000) -> dict[str, Any]:
                            "actor": row[9], "occurred_at": row[10].isoformat(), "item_label": row[11]} for row in movements],
             "catalog": state.get("catalog", []), "currency": state.get("app_settings", {}).get("currency", "EUR"),
             "language": state.get("app_settings", {}).get("language", "fr")}
+
+
+def update_job_progress(job_id: str, stage: str, completed: int, total: int) -> None:
+    if not job_id:
+        return
+    try:
+        from rq import Job
+        connection = redis_connection()
+        job = Job.fetch(job_id, connection=connection)
+        job.meta["progress"] = {"stage": stage, "completed": completed, "total": total,
+                                 "percent": min(100, int(completed * 100 / max(1, total)))}
+        job.save_meta()
+    except Exception:
+        LOGGER.debug("Progression de la tâche %s non enregistrée", job_id, exc_info=True)
+
+
+def commit_stock_preview(preview: dict[str, Any], actor: str, job_id: str = "") -> dict[str, Any]:
+    imported = duplicates = renumbered_lots = 0
+    total = len(preview["rows"])
+    with LOCK:
+        connection = current_connection()
+        for index, item in enumerate(preview["rows"], start=1):
+            exists = connection.execute(
+                "SELECT 1 FROM radis_stock_filaments WHERE external_source=%s AND external_id=%s AND archived_at IS NULL",
+                (preview["source"], item["external_id"]),
+            ).fetchone()
+            if exists:
+                duplicates += 1
+                continue
+            lot_code = stock_text(item.get("lot_code"), "identification de la bobine", 120)
+            notes = str(item.get("notes") or "")
+            if not lot_code or stock_lot_exists(connection, lot_code):
+                if lot_code:
+                    notes = f"{notes}\nLot/ID source : {lot_code}".strip()
+                lot_code = generate_stock_lot(connection)
+                renumbered_lots += 1
+            item_id = uuid4().hex
+            connection.execute(
+                """INSERT INTO radis_stock_filaments
+                   (id,brand,material,color,product_key,sku,initial_weight_g,remaining_weight_g,purchase_cost_eur,location,lot_code,notes,created_by,external_source,external_id)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                (item_id, item["brand"], item["material"], item["color"], item["product_key"], item["sku"],
+                 item["initial_weight_g"], item["remaining_weight_g"], item["purchase_cost_eur"], item["location"],
+                 lot_code, notes, actor, preview["source"], item["external_id"]),
+            )
+            label = " · ".join(part for part in (item["brand"], item["material"], item["color"], item["sku"]) if part)
+            connection.execute(
+                """INSERT INTO radis_stock_movements(item_type,item_id,movement_type,quantity,unit,total_cost_eur,reference,details,actor,item_label)
+                   VALUES ('filament',%s,'purchase',%s,'g',%s,%s,%s,%s,%s)""",
+                (item_id, item["initial_weight_g"], item["purchase_cost_eur"], lot_code,
+                 f"Import {preview['source']}", actor, label),
+            )
+            audit_event(actor, "stock_filament_imported", item_id, {"source": preview["source"], "external_id": item["external_id"]})
+            imported += 1
+            if job_id and (index == 1 or index % 50 == 0 or index == total):
+                update_job_progress(job_id, "importing", index, total)
+    return {"source": preview["source"], "imported": imported, "duplicates": duplicates,
+            "renumbered_lots": renumbered_lots, "skipped_unavailable": preview["skipped_unavailable"],
+            "warnings": preview["warnings"]}
+
+
+def process_stock_import(import_id: str, filename: str, default_weight_g: float,
+                         price_currency: str, actor: str, job_id: str = "") -> dict[str, Any]:
+    if not re.fullmatch(r"[a-f0-9]{32}", import_id):
+        raise ValueError("Identifiant d’import invalide.")
+    extension = Path(filename).suffix.lower()
+    if extension not in {".csv", ".tsv", ".txt", ".xlsx", ".json"}:
+        raise ValueError("Format d’import invalide.")
+    import_path = DATA_DIR / "stock-imports" / f"{import_id}{extension}"
+    completed = False
+    try:
+        raw = import_path.read_bytes()
+        state = read_state(include_documents=False)
+        update_job_progress(job_id, "parsing", 0, 1)
+        preview = parse_upload(filename, raw, default_weight_g,
+                               state.get("currency_rates", {}).get("rates", {}), price_currency)
+        result = commit_stock_preview(preview, actor, job_id)
+        from .notifications import refresh_alerts
+
+        refresh_alerts()
+        completed = True
+        return result
+    finally:
+        if completed:
+            import_path.unlink(missing_ok=True)
 
 
 @app.post("/api/stock/categories", status_code=201)
@@ -3353,62 +3796,80 @@ def import_stock_filaments(request: Request, file: UploadFile = File(...), defau
     file.file.close()
     if len(raw) > MAX_STOCK_IMPORT_BYTES:
         raise HTTPException(status_code=413, detail="Le fichier dépasse la limite de 10 Mo.")
+    actor = request.state.user["username"]
+    if commit:
+        extension = Path(file.filename).suffix.lower()
+        if extension not in {".csv", ".tsv", ".txt", ".xlsx", ".json"}:
+            raise HTTPException(status_code=422, detail="Formats acceptés : CSV, TSV, XLSX ou JSON.")
+        import_id = uuid4().hex
+        import_dir = DATA_DIR / "stock-imports"
+        import_dir.mkdir(parents=True, exist_ok=True)
+        staged_path = import_dir / f"{import_id}{extension}"
+        fd = os.open(staged_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(raw)
+        try:
+            job, _ = enqueue_background_task("app.tasks.import_stock_task", "stock-import", 1800,
+                unique_key=import_id, task_args=(import_id, file.filename, weight, price_currency, actor))
+        except Exception as exc:
+            staged_path.unlink(missing_ok=True)
+            LOGGER.exception("Mise en file de l’import de stock impossible")
+            raise HTTPException(status_code=503, detail="La file Redis est indisponible; import non lancé.") from exc
+        return {"status": "queued", "job_id": job.id, "import_id": import_id,
+                "message": "Import placé dans la file du worker."}
     try:
         state = read_state(include_documents=False)
         exchange_rates = state.get("currency_rates", {}).get("rates", {})
         preview = parse_upload(file.filename, raw, weight, exchange_rates, price_currency)
     except (ValueError, UnicodeDecodeError, csv.Error, zipfile.BadZipFile) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    if not commit:
-        return {key: value for key, value in preview.items() if key != "rows"}
-    imported = 0
-    duplicates = 0
-    renumbered_lots = 0
-    actor = request.state.user["username"]
-    with LOCK:
-        connection = current_connection()
-        for item in preview["rows"]:
-            exists = connection.execute(
-                "SELECT 1 FROM radis_stock_filaments WHERE external_source=%s AND external_id=%s AND archived_at IS NULL",
-                (preview["source"], item["external_id"]),
-            ).fetchone()
-            if exists:
-                duplicates += 1
-                continue
-            lot_code = stock_text(item.get("lot_code"), "identification de la bobine", 120)
-            notes = str(item.get("notes") or "")
-            if not lot_code or stock_lot_exists(connection, lot_code):
-                if lot_code:
-                    notes = f"{notes}\nLot/ID source : {lot_code}".strip()
-                lot_code = generate_stock_lot(connection)
-                renumbered_lots += 1
-            item_id = uuid4().hex
-            connection.execute(
-                """INSERT INTO radis_stock_filaments
-                   (id,brand,material,color,product_key,sku,initial_weight_g,remaining_weight_g,purchase_cost_eur,location,lot_code,notes,created_by,external_source,external_id)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-                (item_id, item["brand"], item["material"], item["color"], item["product_key"], item["sku"],
-                 item["initial_weight_g"], item["remaining_weight_g"], item["purchase_cost_eur"], item["location"],
-                 lot_code, notes, actor, preview["source"], item["external_id"]),
-            )
-            label = " · ".join(part for part in (item["brand"], item["material"], item["color"], item["sku"]) if part)
-            connection.execute(
-                """INSERT INTO radis_stock_movements(item_type,item_id,movement_type,quantity,unit,total_cost_eur,reference,details,actor,item_label)
-                   VALUES ('filament',%s,'purchase',%s,'g',%s,%s,%s,%s,%s)""",
-                (item_id, item["initial_weight_g"], item["purchase_cost_eur"], lot_code,
-                 f"Import {preview['source']}", actor, label),
-            )
-            audit_event(actor, "stock_filament_imported", item_id, {"source": preview["source"], "external_id": item["external_id"]})
-            imported += 1
-    return {"source": preview["source"], "imported": imported, "duplicates": duplicates, "renumbered_lots": renumbered_lots,
-            "skipped_unavailable": preview["skipped_unavailable"], "warnings": preview["warnings"]}
+    return {key: value for key, value in preview.items() if key != "rows"}
 
 
-@app.get("/api/stock/filaments/export")
-def export_stock_filaments(request: Request, format: str = "radis") -> Response:
-    export_format = format.lower()
-    if export_format not in {"radis", "spoolman", "inventree"}:
-        raise HTTPException(status_code=422, detail="Formats disponibles : radis, spoolman ou inventree.")
+@app.get("/api/stock/import-jobs/{job_id}")
+def get_stock_import_job(job_id: str) -> dict[str, Any]:
+    if not re.fullmatch(r"[a-f0-9]{32}", job_id):
+        raise HTTPException(status_code=404, detail="Tâche introuvable.")
+    try:
+        job = background_job_status(job_id)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="La file Redis est indisponible.") from exc
+    if not job or job.get("task_kind") != "stock-import":
+        raise HTTPException(status_code=404, detail="Tâche d’import introuvable ou expirée.")
+    return job
+
+
+@app.post("/api/stock/import-jobs/{job_id}/retry", status_code=202)
+def retry_stock_import_job(job_id: str) -> dict[str, Any]:
+    if not re.fullmatch(r"[a-f0-9]{32}", job_id):
+        raise HTTPException(status_code=404, detail="Tâche introuvable.")
+    from rq import Job
+    try:
+        connection = redis_connection()
+        previous = Job.fetch(job_id, connection=connection)
+        status = str(getattr(previous.get_status(refresh=True), "value", previous.get_status()))
+        if previous.meta.get("task_kind") != "stock-import" or status not in {"failed", "stopped", "canceled"}:
+            raise HTTPException(status_code=409, detail="Seul un import en échec peut être relancé.")
+        args = previous.args
+        if len(args) != 7:
+            raise HTTPException(status_code=409, detail="Paramètres de relance de l’import introuvables.")
+        _, _, import_id, filename, weight, currency, actor = args
+        extension = Path(str(filename)).suffix.lower()
+        staged = DATA_DIR / "stock-imports" / f"{import_id}{extension}"
+        if not staged.is_file():
+            raise HTTPException(status_code=410, detail="Le fichier temporaire de cet import a expiré.")
+        queued, active = enqueue_background_task("app.tasks.import_stock_task", "stock-import", 1800,
+            unique_key=str(import_id), task_args=(str(import_id), str(filename), float(weight), str(currency), str(actor)))
+        queued.meta["retry_of"] = job_id; queued.save_meta()
+        return {"status": "queued", "job_id": queued.id, "already_active": active}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        LOGGER.exception("Relance de l’import de stock impossible")
+        raise HTTPException(status_code=503, detail="La file Redis est indisponible; relance non lancée.") from exc
+
+
+def serialize_stock_filaments(export_format: str, job_id: str = "") -> tuple[bytes, str]:
     with connect_database() as connection:
         rows = connection.execute(
             """SELECT id,brand,material,color,sku,initial_weight_g,remaining_weight_g,purchase_cost_eur,location,lot_code,notes,external_source,external_id
@@ -3419,32 +3880,89 @@ def export_stock_filaments(request: Request, format: str = "radis") -> Response:
         return {key: ("'" + value if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@", "\t", "\r")) else value) for key, value in values.items()}
     if export_format == "radis":
         headers = ["id", "external_source", "external_id", "brand", "material", "color", "sku", "initial_weight_g", "remaining_weight_g", "purchase_cost_eur", "location", "lot_code", "notes"]
-        writer = csv.DictWriter(output, fieldnames=headers)
-        writer.writeheader()
-        for row in rows:
+        writer = csv.DictWriter(output, fieldnames=headers); writer.writeheader()
+        for index,row in enumerate(rows,1):
             writer.writerow(safe_csv_row(dict(zip(headers, row))))
+            if job_id and (index % 500 == 0 or index == len(rows)): update_job_progress(job_id,"exporting",index,len(rows))
         filename = "radis-filaments-stock.csv"
     elif export_format == "spoolman":
         headers = ["id", "filament_name", "material", "color_name", "vendor_name", "initial_weight", "remaining_weight", "price", "location", "lot_nr", "comment"]
-        writer = csv.DictWriter(output, fieldnames=headers)
-        writer.writeheader()
-        for row in rows:
+        writer = csv.DictWriter(output, fieldnames=headers); writer.writeheader()
+        for index,row in enumerate(rows,1):
             writer.writerow(safe_csv_row({"id": row[0], "filament_name": " ".join(part for part in (row[2], row[3]) if part),
-                             "material": row[2], "color_name": row[3], "vendor_name": row[1], "initial_weight": row[5],
-                             "remaining_weight": row[6], "price": row[7], "location": row[8], "lot_nr": row[9], "comment": row[10]}))
+                "material": row[2], "color_name": row[3], "vendor_name": row[1], "initial_weight": row[5],
+                "remaining_weight": row[6], "price": row[7], "location": row[8], "lot_nr": row[9], "comment": row[10]}))
+            if job_id and (index % 500 == 0 or index == len(rows)): update_job_progress(job_id,"exporting",index,len(rows))
         filename = "spoolman-spools.csv"
     else:
         headers = ["ID", "Pièce", "Quantity", "Numéro de série", "Code de lot", "Emplacement du stock", "En Stock", "Prix d'achat", "Devise", "Pièce.Nom", "Pièce.Description", "Pièce fournisseur.SKU", "Poids initial (g)", "Poids restant (g)", "Marque"]
-        writer = csv.DictWriter(output, fieldnames=headers)
-        writer.writeheader()
-        for row in rows:
+        writer = csv.DictWriter(output, fieldnames=headers); writer.writeheader()
+        for index,row in enumerate(rows,1):
             writer.writerow(safe_csv_row({"ID": row[12] or row[0], "Pièce": row[4] or row[2], "Quantity": "1", "Numéro de série": row[9], "Code de lot": row[9],
-                             "Emplacement du stock": row[8], "En Stock": "True", "Prix d'achat": row[7], "Devise": "EUR",
-                             "Pièce.Nom": " ".join(part for part in (row[2], row[3]) if part), "Pièce.Description": row[10],
-                             "Pièce fournisseur.SKU": row[4], "Poids initial (g)": row[5], "Poids restant (g)": row[6], "Marque": row[1]}))
+                "Emplacement du stock": row[8], "En Stock": "True", "Prix d'achat": row[7], "Devise": "EUR",
+                "Pièce.Nom": " ".join(part for part in (row[2], row[3]) if part), "Pièce.Description": row[10],
+                "Pièce fournisseur.SKU": row[4], "Poids initial (g)": row[5], "Poids restant (g)": row[6], "Marque": row[1]}))
+            if job_id and (index % 500 == 0 or index == len(rows)): update_job_progress(job_id,"exporting",index,len(rows))
         filename = "inventree-stock-items.csv"
-    return Response("\ufeff" + output.getvalue(), media_type="text/csv; charset=utf-8",
-                    headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+    return ("\ufeff" + output.getvalue()).encode("utf-8"), filename
+
+
+def process_stock_export(export_id: str, export_format: str, job_id: str = "") -> dict[str, Any]:
+    if not re.fullmatch(r"[a-f0-9]{32}", export_id) or export_format not in {"radis", "spoolman", "inventree"}:
+        raise ValueError("Paramètres d’export invalides.")
+    update_job_progress(job_id, "preparing", 0, 1)
+    data, filename = serialize_stock_filaments(export_format, job_id)
+    export_dir = DATA_DIR / "stock-exports"; export_dir.mkdir(parents=True, exist_ok=True)
+    target = export_dir / f"{export_id}.csv"
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as handle: handle.write(data)
+    update_job_progress(job_id, "ready", 1, 1)
+    return {"status": "finished", "export_id": export_id, "filename": filename, "download_url": f"/api/stock/exports/{export_id}"}
+
+
+@app.get("/api/stock/filaments/export")
+def export_stock_filaments(request: Request, format: str = "radis") -> Response:
+    export_format = format.lower()
+    if export_format not in {"radis", "spoolman", "inventree"}:
+        raise HTTPException(status_code=422, detail="Formats disponibles : radis, spoolman ou inventree.")
+    with connect_database() as connection:
+        count = connection.execute("SELECT count(*) FROM radis_stock_filaments WHERE archived_at IS NULL").fetchone()[0]
+    if count >= 1000:
+        export_id = uuid4().hex
+        try:
+            job, _ = enqueue_background_task("app.tasks.export_stock_task", "stock-export", 1800,
+                unique_key=export_id, task_args=(export_id, export_format))
+        except Exception as exc:
+            LOGGER.exception("Mise en file de l’export de stock impossible")
+            raise HTTPException(status_code=503, detail="La file Redis est indisponible; export non lancé.") from exc
+        return JSONResponse(status_code=202, content={"status": "queued", "job_id": job.id, "export_id": export_id,
+            "message": "Export placé dans la file du worker."})
+    data, filename = serialize_stock_filaments(export_format)
+    return Response(data, media_type="text/csv; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+
+
+@app.get("/api/stock/export-jobs/{job_id}")
+def get_stock_export_job(job_id: str) -> dict[str, Any]:
+    if not re.fullmatch(r"[a-f0-9]{32}", job_id):
+        raise HTTPException(status_code=404, detail="Tâche introuvable.")
+    try:
+        job = background_job_status(job_id)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="La file Redis est indisponible.") from exc
+    if not job or job.get("task_kind") != "stock-export":
+        raise HTTPException(status_code=404, detail="Tâche d’export introuvable ou expirée.")
+    return job
+
+
+@app.get("/api/stock/exports/{export_id}")
+def download_stock_export(export_id: str) -> Response:
+    if not re.fullmatch(r"[a-f0-9]{32}", export_id):
+        raise HTTPException(status_code=404, detail="Export introuvable.")
+    root = (DATA_DIR / "stock-exports").resolve()
+    target = (root / f"{export_id}.csv").resolve()
+    if not target.is_relative_to(root) or not target.is_file():
+        raise HTTPException(status_code=404, detail="Export introuvable ou expiré.")
+    return FileResponse(target, media_type="text/csv; charset=utf-8", filename="radis-filaments-stock.csv")
 
 
 @app.get("/api/stock/filament-options")
@@ -3471,6 +3989,11 @@ def create_stock_filament(payload: dict[str, Any], request: Request) -> dict[str
     notes = stock_text(payload.get("notes"), "notes", 2000)
     product_key = stock_text(payload.get("product_key"), "produit catalogue", 120)
     sku = stock_text(payload.get("sku"), "référence", 120)
+    alert_enabled = payload.get("low_stock_alert_enabled", False)
+    alert_mode = str(payload.get("low_stock_alert_mode") or "spool")
+    alert_threshold = stock_number(payload.get("low_stock_alert_threshold_g", 0), "seuil d’alerte", 0, 100_000)
+    if not isinstance(alert_enabled, bool) or alert_mode not in {"spool", "material"}:
+        raise HTTPException(status_code=422, detail="Vérifiez les options d’alerte de la bobine.")
     item_id = uuid4().hex
     actor = request.state.user["username"]
     try:
@@ -3480,9 +4003,11 @@ def create_stock_filament(payload: dict[str, Any], request: Request) -> dict[str
             if stock_lot_exists(connection, lot):
                 raise HTTPException(status_code=409, detail=f"Le Lot / ID « {lot} » est déjà utilisé. Choisissez-en un autre ou laissez le champ vide pour en générer un.")
             connection.execute(
-                """INSERT INTO radis_stock_filaments(id,brand,material,color,product_key,sku,initial_weight_g,remaining_weight_g,purchase_cost_eur,location,lot_code,notes,created_by)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-                (item_id, brand, material, color, product_key, sku, weight, weight, cost, location, lot, notes, actor),
+                """INSERT INTO radis_stock_filaments(id,brand,material,color,product_key,sku,initial_weight_g,remaining_weight_g,purchase_cost_eur,location,lot_code,notes,created_by,
+                   low_stock_alert_enabled,low_stock_alert_mode,low_stock_alert_threshold_g)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                (item_id, brand, material, color, product_key, sku, weight, weight, cost, location, lot, notes, actor,
+                 alert_enabled, alert_mode, alert_threshold),
             )
             connection.execute(
                 """INSERT INTO radis_stock_movements(item_type,item_id,movement_type,quantity,unit,total_cost_eur,reference,details,actor,item_label)
@@ -3509,7 +4034,7 @@ def update_stock_filament(item_id: str, payload: dict[str, Any], request: Reques
         with LOCK:
             connection = current_connection()
             existing = connection.execute(
-                "SELECT initial_weight_g,remaining_weight_g,product_key FROM radis_stock_filaments WHERE id=%s AND archived_at IS NULL FOR UPDATE",
+                "SELECT initial_weight_g,remaining_weight_g,product_key,low_stock_alert_enabled,low_stock_alert_mode,low_stock_alert_threshold_g FROM radis_stock_filaments WHERE id=%s AND archived_at IS NULL FOR UPDATE",
                 (item_id,),
             ).fetchone()
             if not existing:
@@ -3517,6 +4042,11 @@ def update_stock_filament(item_id: str, payload: dict[str, Any], request: Reques
             initial = stock_number(payload.get("initial_weight_g", existing[0]), "poids initial", .1, 100_000)
             remaining = stock_number(payload.get("remaining_weight_g", existing[1]), "poids restant", 0, 100_000)
             product_key = stock_text(payload.get("product_key", existing[2]), "produit catalogue", 120)
+            alert_enabled = payload.get("low_stock_alert_enabled", bool(existing[3]))
+            alert_mode = str(payload.get("low_stock_alert_mode", existing[4]) or "spool")
+            alert_threshold = stock_number(payload.get("low_stock_alert_threshold_g", existing[5]), "seuil d’alerte", 0, 100_000)
+            if not isinstance(alert_enabled, bool) or alert_mode not in {"spool", "material"}:
+                raise HTTPException(status_code=422, detail="Vérifiez les options d’alerte de la bobine.")
             if remaining > initial:
                 raise HTTPException(status_code=422, detail="Le poids restant ne peut pas dépasser le poids initial.")
             lot = values[7] or generate_stock_lot(connection)
@@ -3524,9 +4054,11 @@ def update_stock_filament(item_id: str, payload: dict[str, Any], request: Reques
                 raise HTTPException(status_code=409, detail=f"Le Lot / ID « {lot} » est déjà utilisé. Choisissez-en un autre ou laissez le champ vide pour en générer un.")
             connection.execute(
                 """UPDATE radis_stock_filaments SET brand=%s,material=%s,color=%s,product_key=%s,sku=%s,
-                   initial_weight_g=%s,remaining_weight_g=%s,purchase_cost_eur=%s,location=%s,lot_code=%s,notes=%s,updated_at=now()
+                   initial_weight_g=%s,remaining_weight_g=%s,purchase_cost_eur=%s,location=%s,lot_code=%s,notes=%s,
+                   low_stock_alert_enabled=%s,low_stock_alert_mode=%s,low_stock_alert_threshold_g=%s,updated_at=now()
                    WHERE id=%s AND archived_at IS NULL""",
-                (values[0], values[1], values[2], product_key, values[4], initial, remaining, values[5], values[6], lot, values[8], item_id),
+                (values[0], values[1], values[2], product_key, values[4], initial, remaining, values[5], values[6], lot, values[8],
+                 alert_enabled, alert_mode, alert_threshold, item_id),
             )
             delta = remaining - float(existing[1])
             if delta:
@@ -3607,13 +4139,16 @@ def create_stock_material(payload: dict[str, Any], request: Request) -> dict[str
     location = stock_text(payload.get("location"), "emplacement", 120)
     sku = stock_text(payload.get("sku"), "référence", 120)
     notes = stock_text(payload.get("notes"), "notes", 2000)
+    alert_enabled = payload.get("low_stock_alert_enabled", False)
+    if not isinstance(alert_enabled, bool):
+        raise HTTPException(status_code=422, detail="L’option d’alerte de stock doit être une case à cocher valide.")
     item_id, actor = uuid4().hex, request.state.user["username"]
     with LOCK:
         category = ensure_stock_category(current_connection(), category)
         current_connection().execute(
-            """INSERT INTO radis_stock_materials(id,name,category,quantity,unit,minimum_quantity,unit_cost_eur,location,sku,notes,created_by)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-            (item_id, name, category, quantity, unit, minimum, cost, location, sku, notes, actor),
+            """INSERT INTO radis_stock_materials(id,name,category,quantity,unit,minimum_quantity,unit_cost_eur,location,sku,notes,created_by,low_stock_alert_enabled)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+            (item_id, name, category, quantity, unit, minimum, cost, location, sku, notes, actor, alert_enabled),
         )
         if quantity > 0:
             current_connection().execute(
@@ -3640,19 +4175,22 @@ def update_stock_material(item_id: str, payload: dict[str, Any], request: Reques
     with LOCK:
         connection = current_connection()
         existing = connection.execute(
-            "SELECT quantity,unit FROM radis_stock_materials WHERE id=%s AND archived_at IS NULL FOR UPDATE", (item_id,)
+            "SELECT quantity,unit,low_stock_alert_enabled FROM radis_stock_materials WHERE id=%s AND archived_at IS NULL FOR UPDATE", (item_id,)
         ).fetchone()
         if not existing:
             raise HTTPException(status_code=404, detail="Matériel introuvable.")
         quantity = stock_number(payload.get("quantity", existing[0]), "quantité", 0, 1_000_000_000)
+        alert_enabled = payload.get("low_stock_alert_enabled", bool(existing[2]))
+        if not isinstance(alert_enabled, bool):
+            raise HTTPException(status_code=422, detail="L’option d’alerte de stock doit être une case à cocher valide.")
         previous_quantity, previous_unit = float(existing[0]), str(existing[1])
         if quantity != previous_quantity and unit != previous_unit:
             raise HTTPException(status_code=422, detail="Enregistrez d’abord le changement d’unité, puis corrigez la quantité séparément pour conserver un historique cohérent.")
         category = ensure_stock_category(connection, category)
         connection.execute(
             """UPDATE radis_stock_materials SET name=%s,category=%s,quantity=%s,unit=%s,minimum_quantity=%s,
-               unit_cost_eur=%s,location=%s,sku=%s,notes=%s,updated_at=now() WHERE id=%s AND archived_at IS NULL""",
-            (name, category, quantity, unit, minimum, cost, location, sku, notes, item_id),
+               unit_cost_eur=%s,location=%s,sku=%s,notes=%s,low_stock_alert_enabled=%s,updated_at=now() WHERE id=%s AND archived_at IS NULL""",
+            (name, category, quantity, unit, minimum, cost, location, sku, notes, alert_enabled, item_id),
         )
         delta = quantity - previous_quantity
         if delta:

@@ -33,6 +33,9 @@ BACKGROUND_TASKS: dict[str, dict[str, object]] = {
         "label": "Migration des documents PDF",
         "timeout": 7200,
     },
+    "document-email": {"task_path": "app.tasks.send_document_email_task", "label": "Envoi d’un devis ou d’une facture", "timeout": 300},
+    "stock-import": {"task_path": "app.tasks.import_stock_task", "label": "Import du stock de filaments", "timeout": 1800},
+    "stock-export": {"task_path": "app.tasks.export_stock_task", "label": "Export du stock de filaments", "timeout": 1800},
 }
 
 
@@ -44,14 +47,16 @@ def background_queue(connection: Redis | None = None) -> Queue:
     return Queue(QUEUE_NAME, connection=connection or redis_connection())
 
 
-def enqueue_background_task(task_path: str, task_kind: str, timeout: int) -> tuple[Job, bool]:
+def enqueue_background_task(task_path: str, task_kind: str, timeout: int, *, unique_key: str = "", task_args: tuple[object, ...] = ()) -> tuple[Job, bool]:
     """Enqueue one known task per kind; repeated requests reuse the active job."""
     definition = BACKGROUND_TASKS.get(task_kind)
     if not definition or task_path != definition["task_path"]:
         raise ValueError("Type de tâche en arrière-plan non autorisé.")
+    if unique_key and not re.fullmatch(r"[a-f0-9]{32}", unique_key):
+        raise ValueError("Clé de tâche invalide.")
     connection = redis_connection()
     queue = background_queue(connection)
-    active_key = f"radis:active-job:{task_kind}"
+    active_key = f"radis:active-job:{task_kind}:{unique_key}" if unique_key else f"radis:active-job:{task_kind}"
     for _ in range(2):
         existing_id = connection.get(active_key)
         if existing_id:
@@ -73,7 +78,7 @@ def enqueue_background_task(task_path: str, task_kind: str, timeout: int) -> tup
             job = queue.enqueue(
                 task_path,
                 job_id=job_id,
-                args=(job_id, active_key),
+                args=(job_id, active_key, *task_args),
                 job_timeout=timeout,
                 result_ttl=7 * 24 * 60 * 60,
                 failure_ttl=JOB_RETENTION_SECONDS,
@@ -196,6 +201,8 @@ def retry_background_job(job_id: str) -> tuple[Job, bool]:
         raise ValueError("Cette tâche n’est pas en échec et ne nécessite pas de relance.")
 
     task_kind = str(previous.meta.get("task_kind") or "")
+    if task_kind not in {"catalog-refresh", "document-migration"}:
+        raise ValueError("Cette tâche doit être relancée depuis son écran de suivi.")
     definition = BACKGROUND_TASKS.get(task_kind)
     if not definition or previous.func_name != definition["task_path"]:
         raise ValueError("Le type de cette tâche ne peut pas être relancé depuis l’interface.")
@@ -249,7 +256,7 @@ def _redact_url(value: str) -> str:
 def _result_indicates_problem(result: object) -> bool:
     if not isinstance(result, dict):
         return False
-    if str(result.get("status") or "").lower() in {"partial", "error", "failed"}:
+    if str(result.get("status") or "").lower() in {"partial", "error", "failed", "uncertain"}:
         return True
     for key in ("failed_quotes", "failed_invoices", "errors"):
         if isinstance(result.get(key), list) and result[key]:
@@ -267,10 +274,13 @@ def _result_summary(result: object) -> dict[str, object] | None:
         return None
     summary: dict[str, object] = {}
     for key in ("status", "catalog_count", "updated_quote_count", "updated_invoice_count",
-                "blocked_invoice_count", "quote_pdf_version", "invoice_pdf_version"):
+                "blocked_invoice_count", "quote_pdf_version", "invoice_pdf_version",
+                "imported", "duplicates", "renumbered_lots", "skipped_unavailable", "filename"):
         value = result.get(key)
         if isinstance(value, (str, int, float, bool)):
             summary[key] = value
+    if result.get("error"):
+        summary["error"] = _safe_error(result["error"])
     for key in ("failed_quotes", "failed_invoices", "errors"):
         value = result.get(key)
         if isinstance(value, list) and value:
@@ -304,7 +314,7 @@ def _serialize_job(job: Job, *, refresh: bool, include_result: bool) -> dict[str
     partial = status == "finished" and _result_indicates_problem(result)
     task_kind = str(job.meta.get("task_kind") or "")
     definition = BACKGROUND_TASKS.get(task_kind)
-    retryable = bool(definition and job.func_name == definition["task_path"] and
+    retryable = bool(task_kind in {"catalog-refresh", "document-migration"} and definition and job.func_name == definition["task_path"] and
                      (status in {"failed", "stopped", "canceled"} or partial))
     payload: dict[str, object] = {
         "job_id": job.id,
@@ -312,6 +322,7 @@ def _serialize_job(job: Job, *, refresh: bool, include_result: bool) -> dict[str
         "task_kind": job.meta.get("task_kind", ""),
         "task_label": job.meta.get("task_label", job.func_name or "Tâche en arrière-plan"),
         "retry_of": job.meta.get("retry_of"),
+        "progress": job.meta.get("progress"),
         "enqueued_at": _iso(getattr(job, "enqueued_at", None)) or job.meta.get("queued_at"),
         "started_at": _iso(getattr(job, "started_at", None)),
         "ended_at": _iso(getattr(job, "ended_at", None)),

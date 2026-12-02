@@ -1,0 +1,10 @@
+<!doctype html>
+<html lang="fr">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title id="browser-title">Alertes — RADIS Laboratory</title><link id="site-favicon" rel="icon" href="/static/favicon.svg"><link rel="stylesheet" href="/static/styles.css"></head>
+<body data-page="notifications">
+  <header class="topbar"><div class="brand-mark" id="brand-mark">R</div><img id="site-logo" class="site-logo hidden" alt="Logo"><div><div class="eyebrow" id="site-brand-title">RADIS LABORATORY</div><h1 id="site-heading">Alertes</h1></div><div class="top-actions"><nav id="app-navigation" class="app-navigation"><a data-access="quotes" href="/">Nouveau devis</a><a data-access="quotes" href="/quotes">Devis</a><a data-access="billing" href="/invoices">Factures</a><a data-access="stock" href="/stock">Stock</a><a data-access="budget" href="/budget">Budget</a><a data-access-any="stock,billing,budget" href="/notifications" aria-current="page">Alertes</a><a data-access="admin" href="/settings">Paramètres</a><a href="/account">Compte</a><button id="logout-button" class="nav-logout" type="button">Déconnexion</button></nav></div></header>
+  <main class="settings-page"><div class="page-heading"><div><span class="eyebrow">SUIVI</span><h2 id="notifications-title">Alertes actives</h2><p id="notifications-subtitle">Seuils de stock franchis et factures arrivées à échéance.</p></div><button id="notifications-refresh" class="button button-light" type="button">Actualiser</button></div>
+    <section class="card settings-card"><div class="section-title"><div class="section-number">01</div><div><h3 id="notification-count">Chargement…</h3><p id="notification-status" role="status">Les alertes sont recalculées chaque jour par le worker.</p></div></div><div id="notification-list" class="notification-list" aria-live="polite"></div></section>
+    <footer><div>Projet par RADIS Laboratory</div><div class="app-version" data-app-version></div></footer>
+  </main><script src="/static/auth.js" defer></script><script src="/static/notifications.js" defer></script>
+</body></html>

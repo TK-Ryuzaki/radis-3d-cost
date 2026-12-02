@@ -510,6 +510,23 @@ function renderDocumentPager(hostId, page, total, pageSize, kind, english, chang
   host.append(previous,label,next);
 }
 
+function renderEmailDelivery(host,delivery,english){
+  if(!delivery)return;
+  const line=document.createElement('small');line.className=`email-delivery-state ${delivery.status}`;
+  const labels=english?{queued:'Email queued',sending:'Email sending',sent:'Email sent',failed:'Email failed',uncertain:'Email status uncertain'}:{queued:'E-mail en file',sending:'E-mail en cours',sent:'E-mail envoyé',failed:'Échec e-mail',uncertain:'État e-mail incertain'};
+  line.textContent=labels[delivery.status]||delivery.status;
+  if(['failed','uncertain'].includes(delivery.status)){
+    if(delivery.recipient)line.textContent+=` · ${delivery.recipient}`;
+    if(delivery.error)line.textContent+=` · ${delivery.error}`;
+  }
+  host.append(line);
+  if(['failed','uncertain'].includes(delivery.status)&&delivery.delivery_id){
+    const retry=document.createElement('button');retry.type='button';retry.className='history-link';retry.textContent=delivery.status==='uncertain'?(english?'Retry after checking SMTP':'Relancer après vérification SMTP'):(english?'Retry email':'Relancer l’e-mail');
+    retry.onclick=async()=>{if(delivery.status==='uncertain'&&!window.confirm(english?'Confirm that you checked the SMTP sent folder and this message was not delivered?':'Confirmez-vous avoir vérifié la boîte d’envoi SMTP et constaté que le message n’a pas été envoyé ?'))return;retry.disabled=true;try{const response=await fetch(`/api/email-deliveries/${encodeURIComponent(delivery.delivery_id)}/retry`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({confirm_uncertain:delivery.status==='uncertain'})}),result=await response.json();if(!response.ok)throw new Error(result.detail||'Relance impossible.');line.textContent=english?'Email queued for retry.':'Nouvel essai e-mail placé en file.';const sent=await waitForEmailDelivery(delivery.delivery_id);line.textContent=sent.message;window.radisRefreshEmailDeliveryBadges?.();}catch(error){line.textContent=error.message;retry.disabled=false;}finally{if(!retry.disabled)host.append(retry);}};
+    host.append(retry);
+  }
+}
+
 function renderQuotes() {
   if(!$('quote-history'))return;
   const query = ($('quote-search')?.value || '').trim().toLocaleLowerCase('fr');
@@ -524,6 +541,7 @@ function renderQuotes() {
     const english=data.app_settings.language==='en';
     const author=quote.created_by|| (english?'author not recorded':'auteur non renseigné');
     const meta = document.createElement('span'); meta.textContent = `${quote.date} · ${english?'by':'par'} ${author}${quote.updated_by&&quote.updated_by!==quote.created_by?` · ${english?'updated by':'modifié par'} ${quote.updated_by}`:''} · ${money(quote.calculation?.sale_ttc_total, quote.currency || 'EUR')}`;
+    const delivery= document.createElement('span');delivery.className='email-delivery-row';renderEmailDelivery(delivery,quote.email_delivery,english);
     const link = document.createElement('a'); link.href = `/api/quotes/${encodeURIComponent(quote.id)}.pdf`; link.textContent = 'PDF'; link.className = 'history-link'; link.target='_blank'; link.rel='noopener';
     const send = document.createElement('button'); send.type = 'button'; send.className = 'history-link history-send'; send.textContent = english?'Send':'Envoyer';
     send.addEventListener('click', async () => {
@@ -531,14 +549,14 @@ function renderQuotes() {
       if (recipient === null) return;
       send.disabled = true;
       try { const result = await sendQuote(quote.id, recipient); $('quote-status').textContent = result.message; }
-      catch (error) { $('quote-status').textContent = error.message; }
+      catch (error) { $('quote-status').textContent = error.message;if(error.deliveryId)addEmailRetry($('quote-status'),error.deliveryId,english,error.uncertain); }
       finally { send.disabled = false; }
     });
     const edit = document.createElement('button'); edit.type='button'; edit.className='history-link history-edit'; edit.textContent=english?'Load / edit':'Charger / modifier';
     edit.addEventListener('click', () => { if(document.body.dataset.page==='calculator')editQuote(quote);else location.href=`/?edit=${encodeURIComponent(quote.id)}`; });
     const remove=document.createElement('button'); remove.type='button'; remove.className='history-link history-delete'; remove.textContent=english?'Delete':'Supprimer';
     remove.onclick=async()=>{if(!window.confirm(english?`Delete quote ${quote.number}? This removes its PDFs and saved versions.`:`Supprimer le devis ${quote.number} ? Ses PDF et ses versions enregistrées seront supprimés.`))return;try{const response=await fetch(`/api/quotes/${encodeURIComponent(quote.id)}`,{method:'DELETE'});const result=await response.json();if(!response.ok)throw new Error(result.detail||'Suppression impossible.');$('quote-status').textContent=english?`Quote ${result.number} deleted.`:`Devis ${result.number} supprimé.`;await loadQuotes();}catch(error){$('quote-status').textContent=error.message;}};
-    row.append(title, meta, link, edit, send, remove); host.append(row);
+    row.append(title, meta, delivery, link, edit, send, remove); host.append(row);
   }
   renderDocumentPager('quote-pager',quotePage,quotes.length,DOCUMENT_PAGE_SIZE,english?'quotes':'devis',english,page=>{quotePage=page;renderQuotes();});
 }
@@ -590,7 +608,7 @@ function renderInvoices() {
     const actions=document.createElement('div'); actions.className='invoice-actions';
     const pdf=document.createElement('a'); pdf.href=`/api/invoices/${encodeURIComponent(invoice.id)}.pdf`; pdf.className='history-link'; pdf.textContent='PDF'; pdf.target='_blank'; pdf.rel='noopener'; actions.append(pdf);
     const send=document.createElement('button'); send.type='button'; send.className='history-link'; send.textContent=english?'Email':'E-mail'; send.disabled=status==='cancelled';
-    send.onclick=async()=>{const recipient=window.prompt(english?'Invoice recipient email:':'Adresse e-mail pour la facture :',invoice.bill_to?.email||'');if(recipient===null)return;send.disabled=true;try{const response=await fetch(`/api/invoices/${encodeURIComponent(invoice.id)}/email`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({recipient})});const result=await response.json();if(!response.ok)throw new Error(result.detail||'Envoi impossible.');$('invoice-status-message').textContent=result.message;await loadInvoices();}catch(error){$('invoice-status-message').textContent=error.message;}finally{send.disabled=false;}}; actions.append(send);
+    send.onclick=async()=>{const recipient=window.prompt(english?'Invoice recipient email:':'Adresse e-mail pour la facture :',invoice.bill_to?.email||'');if(recipient===null)return;send.disabled=true;try{const response=await fetch(`/api/invoices/${encodeURIComponent(invoice.id)}/email`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({recipient})});const queued=await response.json();if(!response.ok)throw new Error(queued.detail||'Envoi impossible.');$('invoice-status-message').textContent=english?'Invoice email queued…':'E-mail de facture placé dans la file…';const result=await waitForEmailDelivery(queued.delivery_id);$('invoice-status-message').textContent=result.message|| (english?'Invoice email sent.':'E-mail de facture envoyé.');await loadInvoices();}catch(error){$('invoice-status-message').textContent=error.message;if(error.deliveryId)addEmailRetry($('invoice-status-message'),error.deliveryId,english,error.uncertain);}finally{send.disabled=false;}}; actions.append(send);
     if(invoice.status==='unpaid'){
       const dueInput=document.createElement('input');dueInput.type='date';dueInput.className='invoice-due-input';dueInput.value=invoice.due_date||'';dueInput.setAttribute('aria-label',english?'Change due date':'Modifier la date d’échéance');
       dueInput.onchange=async()=>{try{await updateInvoice(invoice.id,{due_date:dueInput.value});}catch(error){$('invoice-status-message').textContent=error.message;await loadInvoices();}};actions.append(dueInput);
@@ -601,7 +619,7 @@ function renderInvoices() {
       const remove=document.createElement('button');remove.type='button';remove.className='history-link history-delete';remove.textContent=english?'Delete':'Supprimer';
       remove.onclick=async()=>{if(!window.confirm(english?`Permanently delete invoice ${invoice.invoice_number} and its PDF?`:`Supprimer définitivement la facture ${invoice.invoice_number} et son PDF ?`))return;try{const response=await fetch(`/api/invoices/${encodeURIComponent(invoice.id)}`,{method:'DELETE'});const result=await response.json();if(!response.ok)throw new Error(result.detail||'Suppression impossible.');$('invoice-status-message').textContent=english?`Invoice ${result.invoice_number} deleted.`:`Facture ${result.invoice_number} supprimée.`;await loadInvoices();await loadAvailableQuotes();}catch(error){$('invoice-status-message').textContent=error.message;}};actions.append(remove);
     }
-    const details=document.createElement('div');details.className='invoice-row-details';details.append(badge);row.append(heading,meta,details,actions);host.append(row);
+    const details=document.createElement('div');details.className='invoice-row-details';details.append(badge);renderEmailDelivery(details,invoice.email_delivery,english);row.append(heading,meta,details,actions);host.append(row);
   }
   renderDocumentPager('invoice-pager',invoicePage,records.length,DOCUMENT_PAGE_SIZE,english?'invoices':'factures',english,page=>{invoicePage=page;renderInvoices();});
 }
@@ -621,9 +639,11 @@ async function submitInvoice(event) {
     if(sendByEmail&&!bill_to.email)throw new Error(english?'Enter the billing email to send the invoice.':'Saisissez l’adresse e-mail du client pour lui envoyer la facture.');
     const response=await fetch(`/api/quotes/${encodeURIComponent(quoteToInvoice.id)}/invoice`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({bill_to,due_date:$('invoice-due-date').value})});
     const result=await response.json();if(!response.ok)throw new Error(result.detail||'Impossible de créer la facture.');
-    if(sendByEmail){const sent=await fetch(`/api/invoices/${encodeURIComponent(result.id)}/email`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({recipient:bill_to.email})});const sentResult=await sent.json();if(!sent.ok)throw new Error((english?'Invoice issued, but email failed: ':'Facture émise, mais l’envoi e-mail a échoué : ')+(sentResult.detail||''));}
-    $('invoice-dialog').close();$('invoice-status-message').textContent=sendByEmail?(english?`Invoice ${result.invoice_number} issued and emailed.`:`Facture ${result.invoice_number} émise et envoyée par e-mail.`):(english?`Invoice ${result.invoice_number} issued.`:`Facture ${result.invoice_number} émise.`);$('invoice-email-after').checked=false;
+    let deliveryId='';
+    if(sendByEmail){const sent=await fetch(`/api/invoices/${encodeURIComponent(result.id)}/email`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({recipient:bill_to.email})});const sentResult=await sent.json();if(!sent.ok)throw new Error((english?'Invoice issued, but email could not be queued: ':'Facture émise, mais l’envoi e-mail n’a pas pu être placé en file : ')+(sentResult.detail||''));deliveryId=sentResult.delivery_id;}
+    $('invoice-dialog').close();$('invoice-status-message').textContent=sendByEmail?(english?`Invoice ${result.invoice_number} issued; email queued.`:`Facture ${result.invoice_number} émise ; e-mail placé dans la file.`):(english?`Invoice ${result.invoice_number} issued.`:`Facture ${result.invoice_number} émise.`);$('invoice-email-after').checked=false;
     await loadInvoices();await loadAvailableQuotes();quoteToInvoice=null;
+    if(deliveryId){try{const sent=await waitForEmailDelivery(deliveryId);$('invoice-status-message').textContent=sent.message;}catch(error){$('invoice-status-message').textContent=(english?'Invoice issued; email: ':'Facture émise ; e-mail : ')+error.message;if(error.deliveryId)addEmailRetry($('invoice-status-message'),error.deliveryId,english,error.uncertain);}}
   }catch(error){$('invoice-dialog-status').textContent=error.message;}
   finally{button.disabled=false;}
 }
@@ -830,14 +850,37 @@ async function createQuote(sendByEmail = false) {
     }
     if($('quote-history'))await loadQuotes();
     if(editingQuoteId) resetNewQuote();
-  } catch (error) { $('quote-status').textContent = localizedAppError(error.message); }
+  } catch (error) { $('quote-status').textContent = localizedAppError(error.message);if(error.deliveryId)addEmailRetry($('quote-status'),error.deliveryId,english,error.uncertain); }
   finally { button.disabled = false; }
 }
 
 async function sendQuote(id, recipient) {
   const response = await fetch(`/api/quotes/${encodeURIComponent(id)}/email`, {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({recipient})});
   const result = await response.json(); if (!response.ok) throw new Error(localizedAppError(result.detail || 'Impossible d’envoyer le devis.'));
-  return result;
+  return waitForEmailDelivery(result.delivery_id);
+}
+
+async function waitForEmailDelivery(deliveryId) {
+  const english=data.app_settings?.language==='en';
+  for(let attempt=0;attempt<120;attempt++){
+    const response=await fetch(`/api/email-deliveries/${encodeURIComponent(deliveryId)}`,{cache:'no-store'});
+    const state=await response.json();if(!response.ok)throw new Error(state.detail||'Impossible de suivre l’envoi.');
+    if(state.status==='sent')return {status:'sent',message:english?'Email sent successfully.':'E-mail envoyé avec succès.'};
+    if(state.status==='failed'){
+      const error=new Error(state.error|| (english?'Email delivery failed.':'Échec de l’envoi e-mail.'));
+      error.deliveryId=deliveryId;throw error;
+    }
+    if(state.status==='uncertain'){const error=new Error(state.error|| (english?'Email status is uncertain. Check the SMTP sent folder before resending.':'État de l’envoi incertain. Vérifiez la boîte d’envoi SMTP avant une nouvelle tentative.'));error.deliveryId=deliveryId;error.uncertain=true;throw error;}
+    await new Promise(resolve=>setTimeout(resolve,1500));
+  }
+  throw new Error(english?'Email remains queued; check its status later.':'L’e-mail est toujours en file ; vérifiez son état plus tard.');
+}
+
+function addEmailRetry(host,deliveryId,english,confirmUncertain=false){
+  window.radisRefreshEmailDeliveryBadges?.();
+  const retry=document.createElement('button');retry.type='button';retry.className='button button-light';retry.textContent=confirmUncertain?(english?'Retry after checking SMTP':'Relancer après vérification SMTP'):(english?'Retry email':'Relancer l’e-mail');
+  retry.onclick=async()=>{if(confirmUncertain&&!window.confirm(english?'Confirm that you checked the SMTP sent folder and this message was not delivered?':'Confirmez-vous avoir vérifié la boîte d’envoi SMTP et constaté que le message n’a pas été envoyé ?'))return;retry.disabled=true;try{const response=await fetch(`/api/email-deliveries/${encodeURIComponent(deliveryId)}/retry`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({confirm_uncertain:confirmUncertain})}),result=await response.json();if(!response.ok)throw new Error(result.detail||'Relance impossible.');host.textContent=english?'Retry queued…':'Nouvel essai placé en file…';const sent=await waitForEmailDelivery(deliveryId);host.textContent=sent.message;}catch(error){host.textContent=error.message;if(error.deliveryId)retry.disabled=false;}finally{if(!retry.disabled)host.append(' ',retry);}};
+  host.append(' ',retry);
 }
 
 document.addEventListener('DOMContentLoaded', () => {

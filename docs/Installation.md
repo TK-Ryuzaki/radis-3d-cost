@@ -59,7 +59,7 @@ La clé de chiffrement SMTP est générée dans `data/.smtp-encryption.key` si e
 
 L’image `ghcr.io/tk-ryuzaki/3dcost` est construite depuis le dépôt public `TK-Ryuzaki/radis-3d-cost`. Après la publication, vérifiez que sa visibilité est **Public** dans **GitHub → Packages**. Portainer peut alors la tirer sans compte GitHub ni jeton `read:packages`.
 
-Le contrôle de version de l’application lit les releases publiques sans `GITHUB_TOKEN`. Aucun jeton GitHub ne doit être ajouté au fichier `.env`.
+Le worker contrôle les releases publiques sans `GITHUB_TOKEN`, au plus toutes les 6 heures. Il partage la dernière version connue via Redis; les pages consultent ce cache sans appeler GitHub. Des requêtes conditionnelles et un délai de reprise en cas d’erreur limitent les appels. Aucun jeton GitHub ne doit être ajouté au fichier `.env`.
 
 ## 4. Déployer la stack
 

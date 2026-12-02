@@ -134,10 +134,24 @@
         updateClock();setInterval(updateClock,1000);
       }
       if(nav){
-        if(english)for(const link of nav.querySelectorAll('a')){const map={'Nouveau devis':'New quote','Devis':'Quotes','Factures':'Invoices','Stock':'Stock','Budget':'Budget','Paramètres':'Settings','Compte':'Account'};if(map[link.textContent])link.textContent=map[link.textContent];}
+        if(english)for(const link of nav.querySelectorAll('a')){const map={'Nouveau devis':'New quote','Devis':'Quotes','Factures':'Invoices','Stock':'Stock','Budget':'Budget','Alertes':'Alerts','Paramètres':'Settings','Compte':'Account'};if(map[link.textContent])link.textContent=map[link.textContent];}
         let accountLink=nav.querySelector('a[href="/account"]');if(!accountLink){accountLink=document.createElement('a');accountLink.href='/account';nav.insertBefore(accountLink,nav.querySelector('#logout-button'));}accountLink.textContent=`${english?'Account':'Compte'} · ${status.user.display_name||status.user.username}`;
         if(english&&nav.querySelector('#logout-button'))nav.querySelector('#logout-button').textContent='Sign out';
         for(const link of nav.querySelectorAll('[data-access]'))if(!status.user.roles.includes('admin')&&!status.user.roles.includes(link.dataset.access))link.classList.add('hidden');
+        for(const link of nav.querySelectorAll('[data-access-any]')){const allowed=link.dataset.accessAny.split(',').map(value=>value.trim());if(!status.user.roles.includes('admin')&&!allowed.some(role=>status.user.roles.includes(role)))link.classList.add('hidden');}
+        const alertsLink=nav.querySelector('a[href="/notifications"]');if(alertsLink){nativeFetch('/api/notifications',{cache:'no-store'}).then(response=>response.ok?response.json():null).then(result=>{const count=result?.alerts?.length||0;if(count){const badge=document.createElement('span');badge.className='nav-alert-count';badge.textContent=String(count);badge.setAttribute('aria-label',english?`${count} active alerts`:`${count} alertes actives`);alertsLink.append(' ',badge);}}).catch(()=>{});}
+        const refreshEmailDeliveryBadges=()=>nativeFetch('/api/email-delivery-alerts',{cache:'no-store'}).then(response=>response.ok?response.json():null).then(result=>{
+          for(const [href,countValue,kind] of [['/quotes',result?.quotes||0,'quotes'],['/invoices',result?.invoices||0,'invoices']]){
+            const count=Number(countValue)||0,link=nav.querySelector(`a[href="${href}"]`);if(!link)continue;
+            let badge=link.querySelector('.nav-email-alert');
+            if(!count){badge?.remove();continue;}
+            if(!badge){badge=document.createElement('span');badge.className='nav-email-alert';link.append(' ',badge);}
+            badge.textContent=String(count);
+            badge.setAttribute('aria-label',english?`${count} ${kind==='quotes'?'quote':'invoice'} email issue${count===1?'':'s'} need attention`:`${count} e-mail ${kind==='quotes'?'de devis':'de facture'} à traiter`);
+            badge.title=english?'Unresolved email delivery issue':'Échec e-mail non résolu';
+          }
+        }).catch(()=>{});
+        window.radisRefreshEmailDeliveryBadges=refreshEmailDeliveryBadges;refreshEmailDeliveryBadges();
         const logout=nav.querySelector('#logout-button');logout?.addEventListener('click',async()=>{logout.disabled=true;if(status.user.provider==='authentik'){location.assign(`/outpost.goauthentik.io/sign_out?rd=${encodeURIComponent(new URL('/login',location.origin).href)}`);return;}try{await window.fetch('/api/auth/logout',{method:'POST'});}finally{location.assign('/login');}});
       }
       if(status.user.must_change_password&&document.body.dataset.page!=='account')location.replace('/account');

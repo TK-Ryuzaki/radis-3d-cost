@@ -2,6 +2,25 @@
 
 Les images suivent le versionnage sémantique. Les notes de chaque version sont reprises dans une Release GitHub et restent consignées ici.
 
+## [0.6.0] - 2026-12-02
+
+### Ajouté
+
+- Une page **Alertes** affiche les stocks bas aux groupes GestionStock/Admin et les factures en retard aux groupes Facturation/Budget/Admin.
+- Les bobines peuvent alerter par poids individuel ou par poids total d’une matière; les matériels utilisent leur seuil minimum. Une alerte de stock se réarme après un retour au-dessus du seuil puis une nouvelle baisse.
+- Paramètres > Notifications permet d’activer les alertes, de définir des adresses internes et de choisir un récapitulatif quotidien, hebdomadaire ou sur certains jours. Le courriel regroupe les alertes actives en BCC et ne contient ni adresse client ni lien invité.
+- Les envois SMTP de devis/factures sont traités par le worker avec état, relance manuelle limitée et protection contre les doublons en cours. Les imports et exports volumineux du stock affichent leur progression.
+- Un compteur discret signale les échecs et envois incertains près des liens Devis/Factures; seuls les groupes autorisés et Admin le voient.
+- Le worker nettoie les sessions expirées, les liens invités expirés depuis 30 jours et les fichiers temporaires de stock de plus de 7 jours; les documents PDF conservés ne sont pas touchés.
+
+### Amélioré
+
+- Le worker réconcilie les alertes une fois par jour; les modifications de stock et de facture les recalculent aussi immédiatement. Les factures payées, annulées ou dont l’échéance est repoussée disparaissent tout de suite.
+- Un envoi d’e-mail resté sans confirmation est marqué comme incertain et n’est pas renvoyé automatiquement, pour éviter les doublons.
+- Les imports et exports volumineux exposent le pourcentage et le nombre d’éléments traités; un import échoué peut être relancé tant que son fichier temporaire est conservé.
+- Le worker vérifie les releases publiques GitHub au plus une fois toutes les 6 heures et partage le résultat via Redis; les pages ne contactent plus GitHub.
+- Le contrôle de version utilise les requêtes conditionnelles ETag/Last-Modified et respecte `Retry-After` ainsi que la fenêtre de limite GitHub, avec reprise exponentielle bornée en cas d’erreur.
+
 ## [0.5.0] - 2026-12-02
 
 ### Ajouté

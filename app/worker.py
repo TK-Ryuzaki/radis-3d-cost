@@ -13,6 +13,8 @@ from rq import Queue, Worker
 
 from .database import initialize_database
 from .jobs import QUEUE_NAME, REDIS_URL, enqueue_background_task
+from .releases import check_public_release
+from .notifications import cleanup_expired_data, run_notification_cycle
 
 DATA_DIR = Path(os.getenv("DATA_DIR", "/data"))
 STATE_FILE = DATA_DIR / "state.json"
@@ -96,8 +98,26 @@ def main() -> None:
         enqueue_refresh, "interval", hours=1, id="catalog-refresh-check",
         replace_existing=True, max_instances=1, coalesce=True,
     )
+    scheduler.add_job(
+        check_public_release, "interval", hours=1, args=(redis,), id="public-release-check",
+        replace_existing=True, max_instances=1, coalesce=True,
+    )
+    scheduler.add_job(
+        run_notification_cycle, "interval", minutes=15, args=(redis,), id="notification-cycle",
+        replace_existing=True, max_instances=1, coalesce=True,
+    )
+    scheduler.add_job(
+        cleanup_expired_data, "interval", hours=24, id="expired-data-cleanup",
+        replace_existing=True, max_instances=1, coalesce=True,
+    )
     scheduler.start()
     enqueue_refresh()
+    check_public_release(redis)
+    try:
+        run_notification_cycle(redis)
+        cleanup_expired_data()
+    except Exception:
+        LOGGER.exception("Vérification des alertes ou nettoyage périodique impossible")
     LOGGER.info("Worker actif sur la file Redis %s", QUEUE_NAME)
     try:
         Worker([queue], connection=redis).work(with_scheduler=False)

@@ -32,3 +32,31 @@ def migrate_documents_task(job_id: str, active_key: str) -> dict[str, object]:
         return result
     finally:
         release_active_job(active_key, job_id)
+
+
+def send_document_email_task(job_id: str, active_key: str, outbox_id: str) -> dict[str, object]:
+    from .main import process_document_email
+
+    try:
+        return process_document_email(outbox_id)
+    finally:
+        release_active_job(active_key, job_id)
+
+
+def import_stock_task(job_id: str, active_key: str, import_id: str, filename: str,
+                      default_weight_g: float, price_currency: str, actor: str) -> dict[str, object]:
+    from .main import process_stock_import
+
+    try:
+        return process_stock_import(import_id, filename, default_weight_g, price_currency, actor, job_id)
+    finally:
+        release_active_job(active_key, job_id)
+
+
+def export_stock_task(job_id: str, active_key: str, export_id: str, export_format: str) -> dict[str, object]:
+    from .main import process_stock_export
+
+    try:
+        return process_stock_export(export_id, export_format, job_id)
+    finally:
+        release_active_job(active_key, job_id)
