@@ -15,7 +15,7 @@ def oidc_client(settings: dict[str, Any], client_secret: str):
         client_id=str(settings.get("oidc_client_id") or ""),
         client_secret=client_secret,
         server_metadata_url=str(settings.get("oidc_well_known_url") or ""),
-        client_kwargs={"scope": str(settings.get("oidc_scope") or "openid profile email groups")},
+        client_kwargs={"scope": str(settings.get("oidc_scope") or "openid email groups")},
     )
     return oauth.oidc
 

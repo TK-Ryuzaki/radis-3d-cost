@@ -175,7 +175,7 @@ def seed_state() -> dict[str, Any]:
             "oidc_client_secret_encrypted": "", "oidc_groups_claim": "groups", "oidc_admin_group": "Admin",
             "oidc_quotes_group": "Devis", "oidc_billing_group": "Facturation",
             "oidc_stock_group": "GestionStock", "oidc_budget_group": "Budget",
-            "oidc_scope": "openid profile email groups", "local_admin_fallback_enabled": True,
+            "oidc_scope": "openid email groups", "local_admin_fallback_enabled": True,
             "local_admin_ip_restriction_enabled": False, "local_admin_allowed_cidrs": [],
             "stock_qr_label_mm": 24, "stock_label_width_mm": 54, "stock_label_height_mm": 17,
             "stock_label_printer_name": "",
@@ -1036,7 +1036,24 @@ async def oidc_login(request: Request) -> Response:
     if settings.get("auth_provider") != "oidc":
         raise HTTPException(status_code=409, detail="Le mode OIDC n’est pas activé.")
     client = oidc_client(settings, decrypt_oidc_client_secret(settings))
-    return await client.authorize_redirect(request, oidc_redirect_uri(settings))
+    requested_scopes = str(settings.get("oidc_scope") or "openid email groups").split()
+    try:
+        metadata = await client.load_server_metadata()
+    except Exception as exc:
+        LOGGER.warning("Lecture des métadonnées OIDC impossible: %s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Le fournisseur OIDC est indisponible.") from exc
+    supported_scopes = metadata.get("scopes_supported")
+    if isinstance(supported_scopes, (list, tuple, set)):
+        supported = {str(scope) for scope in supported_scopes}
+        unsupported = [scope for scope in requested_scopes if scope not in supported]
+        requested_scopes = [scope for scope in requested_scopes if scope in supported]
+        if unsupported:
+            LOGGER.info("Scopes OIDC non annoncés ignorés: %r", unsupported)
+        if "openid" not in requested_scopes:
+            raise HTTPException(status_code=503, detail="Le fournisseur OIDC n’annonce pas le scope openid requis.")
+    return await client.authorize_redirect(
+        request, oidc_redirect_uri(settings), scope=" ".join(requested_scopes)
+    )
 
 
 @app.get("/api/auth/oidc/callback")
@@ -1051,11 +1068,40 @@ async def oidc_callback(request: Request) -> Response:
         LOGGER.warning("Échec du retour OIDC: %s", type(exc).__name__)
         request.session.clear()
         raise HTTPException(status_code=401, detail="La connexion SSO a échoué ou a expiré.") from exc
-    claims = token.get("userinfo")
-    if not isinstance(claims, dict):
+    id_claims = token.get("userinfo")
+    if not isinstance(id_claims, dict):
         raise HTTPException(status_code=401, detail="Le fournisseur OIDC n’a pas retourné d’identité vérifiable.")
+    claims = dict(id_claims)
+    try:
+        endpoint_claims = await client.userinfo(token=token)
+    except Exception as exc:
+        LOGGER.warning("Lecture des claims UserInfo OIDC impossible: %s", type(exc).__name__)
+    else:
+        if isinstance(endpoint_claims, dict):
+            id_subject = str(id_claims.get("sub") or "")
+            endpoint_subject = str(endpoint_claims.get("sub") or "")
+            if id_subject and endpoint_subject and secrets.compare_digest(id_subject, endpoint_subject):
+                claims.update(endpoint_claims)
+            else:
+                LOGGER.warning("Réponse UserInfo OIDC ignorée: sujet absent ou différent du jeton d’identité.")
     user = oidc_identity(claims, settings)
     if not user:
+        group_claim = str(settings.get("oidc_groups_claim") or "groups")
+        raw_groups = claims.get(group_claim)
+        if isinstance(raw_groups, str):
+            received_groups = [value.strip()[:120] for value in re.split(r"[,;]", raw_groups) if value.strip()][:20]
+        elif isinstance(raw_groups, (list, tuple, set)):
+            received_groups = [value.strip()[:120] for value in raw_groups if isinstance(value, str) and value.strip()][:20]
+        else:
+            received_groups = []
+        expected_groups = [
+            str(settings.get(key) or default).strip()
+            for key, default in (("oidc_admin_group", "Admin"), ("oidc_quotes_group", "Devis"),
+                                 ("oidc_billing_group", "Facturation"), ("oidc_stock_group", "GestionStock"),
+                                 ("oidc_budget_group", "Budget"))
+        ]
+        LOGGER.warning("Connexion OIDC refusée: claim groupes '%s', reçus=%r, attendus=%r",
+                       group_claim, received_groups, expected_groups)
         request.session.clear()
         raise HTTPException(status_code=403, detail="Aucun groupe RADIS autorisé n’est attribué à ce compte SSO.")
     request.session.clear()
@@ -1710,7 +1756,7 @@ def save_settings(payload: dict[str, Any]) -> dict[str, str]:
         if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", claim):
             raise ValueError("Le nom de la claim de groupes OIDC est invalide.")
         app_settings["oidc_groups_claim"] = claim
-        scope = str(app_settings.get("oidc_scope") or "openid profile email groups").strip()
+        scope = str(app_settings.get("oidc_scope") or "openid email groups").strip()
         if "openid" not in scope.split() or len(scope) > 300:
             raise ValueError("Les scopes OIDC doivent inclure openid.")
         app_settings["oidc_scope"] = scope

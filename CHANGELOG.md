@@ -2,6 +2,14 @@
 
 Les images suivent le versionnage sémantique. Les notes de chaque version sont reprises dans une Release GitHub et restent consignées ici.
 
+## [0.4.7] - 2026-12-02
+
+### Corrigé
+
+- La connexion OIDC récupère aussi les claims de l’endpoint UserInfo et ne les accepte que si son `sub` correspond au sujet vérifié dans le jeton d’identité.
+- En cas de refus lié aux groupes, le journal serveur indique désormais les groupes reçus et ceux attendus, sans journaliser de jeton ni de secret.
+- Le scope OIDC par défaut est compatible avec les scopes Synology annoncés (`openid email groups`); les scopes non annoncés par un fournisseur sont retirés de la demande, y compris pour les réglages déjà enregistrés.
+
 ## [0.4.6] - 2026-12-02
 
 ### Corrigé
