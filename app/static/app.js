@@ -463,7 +463,13 @@ function renderCatalogStatuses() {
     badge.textContent = labels[state.status] || state.status;
     row.append(name, badge);
     const detail = document.createElement('span'); detail.className = 'catalog-status-detail';
-    if (state.status === 'error') detail.textContent = state.last_error || 'Erreur inconnue';
+    if (state.status === 'error') {
+      const english = data.app_settings.language === 'en';
+      const lastSuccess = state.last_success
+        ? (window.radisFormatDate ? window.radisFormatDate(state.last_success,{dateStyle:'short',timeStyle:'short'}) : new Date(state.last_success).toLocaleString(localeCode()))
+        : (english ? 'no previous success' : 'aucun succès précédent');
+      detail.textContent = `${state.last_error || (english ? 'Unknown error' : 'Erreur inconnue')} · ${english ? 'Last success' : 'Dernier succès'} : ${lastSuccess}`;
+    }
     else if (state.status === 'duplicate') detail.textContent = data.app_settings.language==='en'?`Duplicate of ${state.duplicate_of}`:`Même URL que ${state.duplicate_of}`;
     else if (state.count != null) detail.textContent = `${state.count} ${data.app_settings.language==='en'?'items':'références'}${state.last_success ? ` · ${window.radisFormatDate?window.radisFormatDate(state.last_success,{dateStyle:'short',timeStyle:'short'}):new Date(state.last_success).toLocaleString(localeCode())}` : ''}`;
     else if (state.status === 'loading' || state.status === 'pending') detail.textContent = data.app_settings.language==='en'?'Collecting product data and prices':'Collecte des références et des prix';

@@ -11,6 +11,7 @@ Les images suivent le versionnage sémantique. Les notes de chaque version sont 
 ### Corrigé
 
 - Le champ Nom des matériels accepte du texte libre et ne suggère que les matériels déjà enregistrés; le catalogue de filaments ne fournit plus de suggestions dans cette section.
+- En cas d’échec d’actualisation, l’état du catalogue indique aussi la date et l’heure de sa dernière réussite connue.
 
 ### Amélioré
 
