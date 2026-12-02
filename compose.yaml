@@ -48,7 +48,6 @@ services:
       REDIS_URL: redis://redis:6379/0
       RQ_QUEUE: radis-background
       COOKIE_SECURE: ${COOKIE_SECURE:-true}
-      REFRESH_ON_START: ${REFRESH_ON_START:-true}
       INITIAL_ADMIN_PASSWORD: ${INITIAL_ADMIN_PASSWORD:-}
       PUID: ${PUID:-1001}
       PGID: ${PGID:-1001}

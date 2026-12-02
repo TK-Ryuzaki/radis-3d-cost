@@ -4,6 +4,7 @@ import logging
 import json
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import ipaddress
+import math
 import os
 import re
 import socket
@@ -24,6 +25,12 @@ from defusedxml import ElementTree as ET
 UA = "RADIS-3D-Cost/0.1 (catalogue and public tariff refresh)"
 REGIONS = {"Belgique": 0, "Flandre": 1, "Bruxelles": 2, "Wallonie": 3}
 LOGGER = logging.getLogger(__name__)
+HTTP_429_MAX_RETRIES = 3
+HTTP_429_MAX_WAIT_SECONDS = 60
+
+
+class CatalogRateLimitedError(ValueError):
+    """The supplier still returns HTTP 429 after bounded retries."""
 
 
 def _assert_public_https(url: str) -> None:
@@ -60,8 +67,23 @@ def _safe_get(
 ) -> requests.Response:
     current = url
     for _ in range(6):
-        _assert_public_https(current)
-        response = session.get(current, params=params, timeout=timeout, allow_redirects=False, stream=True)
+        for attempt in range(HTTP_429_MAX_RETRIES + 1):
+            _assert_public_https(current)
+            response = session.get(current, params=params, timeout=timeout, allow_redirects=False, stream=True)
+            if response.status_code != 429:
+                break
+            if attempt >= HTTP_429_MAX_RETRIES:
+                LOGGER.warning("HTTP 429 après %s essais pour %s", attempt + 1, urlsplit(current).hostname or "source")
+                break
+            delay = _retry_after_seconds(response, attempt)
+            if delay is None:
+                LOGGER.warning("HTTP 429 demande une attente supérieure à %ss pour %s; nouvelle tentative abandonnée",
+                               HTTP_429_MAX_WAIT_SECONDS, urlsplit(current).hostname or "source")
+                break
+            LOGGER.info("HTTP 429 pour %s; nouvelle tentative dans %.1f s (%s/%s)",
+                        urlsplit(current).hostname or "source", delay, attempt + 1, HTTP_429_MAX_RETRIES)
+            response.close()
+            time.sleep(delay)
         params = None
         if response.status_code not in {301, 302, 303, 307, 308} or not response.headers.get("Location"):
             declared = response.headers.get("Content-Length")
@@ -80,6 +102,26 @@ def _safe_get(
         response.close()
         current = urljoin(response.url, response.headers["Location"])
     raise ValueError("Trop de redirections lors du chargement du catalogue.")
+
+
+def _retry_after_seconds(response: requests.Response, attempt: int) -> float | None:
+    raw_delay = response.headers.get("Retry-After", "").strip()
+    if not raw_delay:
+        delay = float(2 ** (attempt + 1))
+    else:
+        try:
+            delay = float(raw_delay)
+        except ValueError:
+            try:
+                retry_at = parsedate_to_datetime(raw_delay)
+                if retry_at.tzinfo is None:
+                    retry_at = retry_at.replace(tzinfo=timezone.utc)
+                delay = (retry_at - datetime.now(timezone.utc)).total_seconds()
+            except (TypeError, ValueError, OverflowError):
+                delay = float(2 ** (attempt + 1))
+    if not math.isfinite(delay) or delay > HTTP_429_MAX_WAIT_SECONDS:
+        return None
+    return max(1.0, delay)
 
 
 def parse_currency_rates(xml_content: bytes, source: str) -> dict[str, Any]:
@@ -494,23 +536,7 @@ def refresh_arianeplast(source_url: str, source_name: str, source_id: str) -> di
 
 
 def _shopify_get(session: requests.Session, url: str, *, params: dict[str, Any] | None = None) -> requests.Response:
-    response: requests.Response | None = None
-    for attempt in range(3):
-        response = _safe_get(session, url, params=params, timeout=35)
-        if response.status_code != 429 or attempt == 2:
-            return response
-        retry_after = response.headers.get("Retry-After", "2")
-        try:
-            delay = float(retry_after)
-        except ValueError:
-            try:
-                delay = (parsedate_to_datetime(retry_after) - datetime.now(timezone.utc)).total_seconds()
-            except (TypeError, ValueError):
-                delay = 2
-        response.close()
-        time.sleep(max(1, min(delay, 12)))
-    assert response is not None
-    return response
+    return _safe_get(session, url, params=params, timeout=35)
 
 
 def _shopify_html_product(product_url: str, html: str) -> dict[str, Any] | None:
@@ -582,7 +608,8 @@ def _products_from_shopify_pages(session: requests.Session, collection_url: str)
     store_root = urlunsplit((parts.scheme, parts.netloc, "/", "", ""))
 
     # Shopify's public collection JSON can return up to 250 products per request.
-    # Some stores disable or rate-limit it; fall back without waiting on a 429.
+    # A disabled endpoint can fall back to product pages, but a persistent 429 stops
+    # this source to avoid multiplying requests against a throttled storefront.
     bulk_url = urljoin(store_root, f"{collection_path.lstrip('/')}products.json")
     bulk_products: list[dict[str, Any]] = []
     bulk_available = True
@@ -595,6 +622,8 @@ def _products_from_shopify_pages(session: requests.Session, collection_url: str)
             break
         try:
             if response.status_code != 200:
+                if response.status_code == 429:
+                    raise CatalogRateLimitedError("La boutique Shopify limite encore les requêtes après les reprises; catalogue conservé pour la prochaine actualisation.")
                 LOGGER.info("Shopify collection JSON returned HTTP %s; falling back to product pages", response.status_code)
                 bulk_available = False
                 break
@@ -613,6 +642,8 @@ def _products_from_shopify_pages(session: requests.Session, collection_url: str)
                     bulk_products.append(product)
             if len(batch) < 250:
                 break
+        except CatalogRateLimitedError:
+            raise
         except (ValueError, requests.exceptions.JSONDecodeError):
             bulk_available = False
             break
@@ -647,10 +678,23 @@ def _products_from_shopify_pages(session: requests.Session, collection_url: str)
             canonical_url = urljoin(store_root, f"{locale_prefix}products/{handle}")
             try:
                 response = _shopify_get(product_session, product_url)
+                if response.status_code == 429:
+                    raise CatalogRateLimitedError("Shopify limite encore les requêtes du catalogue après les reprises.")
                 response.raise_for_status()
                 product = response.json()
                 product["_prices_in_cents"] = True
-            except (requests.RequestException, ValueError):
+            except CatalogRateLimitedError:
+                raise
+            except requests.RequestException as exc:
+                if exc.response is not None and exc.response.status_code == 429:
+                    raise CatalogRateLimitedError("Shopify limite encore les requêtes du catalogue après les reprises.") from exc
+                html_response = _safe_get(product_session, canonical_url, timeout=35)
+                html_response.raise_for_status()
+                product = _shopify_html_product(canonical_url, html_response.text)
+                if not product:
+                    raise ValueError(f"La fiche publique Shopify {canonical_url} ne contient pas de variantes structurées.")
+                product.setdefault("_prices_in_cents", False)
+            except ValueError:
                 html_response = _safe_get(product_session, canonical_url, timeout=35)
                 html_response.raise_for_status()
                 product = _shopify_html_product(canonical_url, html_response.text)
@@ -662,10 +706,8 @@ def _products_from_shopify_pages(session: requests.Session, collection_url: str)
             return product
 
     products: list[dict[str, Any]] = []
-    host = (urlsplit(collection_url).hostname or "").lower()
-    # Polymaker throttles product JSON endpoints aggressively; sequential fallback
-    # avoids turning a single transient 429 into a failed catalogue refresh.
-    with ThreadPoolExecutor(max_workers=1 if "polymaker.com" in host else 4) as executor:
+    # Keep product-page requests sequential to avoid triggering storefront rate limits.
+    with ThreadPoolExecutor(max_workers=1) as executor:
         futures = [executor.submit(fetch_product, handle) for handle in handles]
         for future in as_completed(futures):
             products.append(future.result())
@@ -762,26 +804,17 @@ def refresh_esun(source_url: str, source_name: str, source_id: str) -> dict[str,
         def fetch_esun_product(product_url: str) -> tuple[str, str]:
             with requests.Session() as product_session:
                 product_session.headers.update(session.headers)
-                for attempt in range(3):
-                    response = _safe_get(product_session, product_url, timeout=35)
-                    if response.status_code == 429 and attempt < 2:
-                        retry_after = response.headers.get("Retry-After", "2")
-                        try:
-                            delay = float(retry_after)
-                        except ValueError:
-                            delay = 2
-                        response.close()
-                        time.sleep(max(1, min(delay, 12)))
-                        continue
-                    try:
-                        response.raise_for_status()
-                        return product_url, response.text
-                    finally:
-                        response.close()
-                raise ValueError(f"Le catalogue eSUN limite trop de requêtes pour {product_url}.")
+                response = _safe_get(product_session, product_url, timeout=35)
+                try:
+                    response.raise_for_status()
+                    page_html = response.text
+                finally:
+                    response.close()
+                time.sleep(0.35)
+                return product_url, page_html
 
         product_pages: dict[str, _EsunPageParser] = {}
-        with ThreadPoolExecutor(max_workers=4) as executor:
+        with ThreadPoolExecutor(max_workers=1) as executor:
             futures = [executor.submit(fetch_esun_product, product_url) for product_url in sorted(product_urls)]
             for future in as_completed(futures):
                 product_url, html = future.result()

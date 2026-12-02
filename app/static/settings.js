@@ -46,7 +46,7 @@ function localizedSettingsError(message, english=$('language')?.value==='en') {
   return translations[message]||window.radisTranslateAuthError?.(message,'en')||message;
 }
 const field = (label, value, type = 'text', step = '') => {
-  const wrapper = document.createElement('label'); wrapper.textContent = label;
+  const wrapper = document.createElement('label'); wrapper.textContent = label; if (type === 'checkbox') wrapper.className = 'checkbox-row';
   const input = document.createElement('input'); input.type = type; input.value = value ?? '';
   if (type === 'number') { input.min = '0'; input.step = step || '0.01'; }
   wrapper.append(input); return {wrapper, input};
@@ -147,7 +147,7 @@ const roleChoices=[['quotes','Devis'],['billing','Facturation'],['budget','Budge
 function roleCheckboxes(selected=[], disabledRoles=[], className='role-checkboxes'){
   const fieldset=document.createElement('fieldset');fieldset.className=className;
   const legend=document.createElement('legend');legend.textContent=$('language')?.value==='en'?'Groups':'Groupes';fieldset.append(legend);
-  for(const [value] of roleChoices){const label=document.createElement('label');const checkbox=document.createElement('input');checkbox.type='checkbox';checkbox.value=value;checkbox.checked=selected.includes(value);checkbox.disabled=disabledRoles.includes(value);label.append(checkbox,document.createTextNode(` ${roleLabel(value)}`));fieldset.append(label);}
+  for(const [value] of roleChoices){const label=document.createElement('label');label.className='checkbox-row';const checkbox=document.createElement('input');checkbox.type='checkbox';checkbox.value=value;checkbox.checked=selected.includes(value);checkbox.disabled=disabledRoles.includes(value);label.append(checkbox,document.createTextNode(` ${roleLabel(value)}`));fieldset.append(label);}
   return fieldset;
 }
 async function loadUsers() {

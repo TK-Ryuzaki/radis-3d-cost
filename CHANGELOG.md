@@ -2,6 +2,15 @@
 
 Les images suivent le versionnage sémantique. Les notes de chaque version sont reprises dans une Release GitHub et restent consignées ici.
 
+## [0.4.8] - 2026-12-02
+
+### Amélioré
+
+- Uniformise la taille et l’alignement de toutes les cases à cocher, en conservant l’interrupteur d’envoi de facture.
+- Le worker vérifie l’ancienneté des sources toutes les heures et ne met une actualisation automatique en file que si la dernière réussite et la dernière tentative datent d’au moins 12 heures. La vérification et sa réservation survivent aux redémarrages.
+- Les requêtes HTTP 429 respectent `Retry-After`, appliquent des reprises exponentielles bornées et arrêtent une source qui reste limitée; les fiches produits eSUN et Shopify sont lues séquentiellement pour réduire les pointes.
+- Retire `REFRESH_ON_START` du compose et du modèle `.env`; le worker décide automatiquement si une actualisation est due.
+
 ## [0.4.7] - 2026-12-02
 
 ### Corrigé

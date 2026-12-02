@@ -112,7 +112,7 @@ Le logo et le favicon n'acceptent plus d'URL distante. La page **Paramètres** a
 
 ## Catalogues, sources et conservation des valeurs
 
-Les catalogues pris en charge incluent **Bambu Lab EU**, **SUNLU**, **eSUN Europe**, **Polymaker** et **ArianePlast**, ainsi que les boutiques Shopify publiques compatibles. Les sources se configurent dans **Paramètres → Sources et machines**. Selon le fabricant, l’application lit les collections Shopify, les fiches Magento eSUN ou les pages PrestaShop ArianePlast. Les boutiques peuvent limiter les requêtes ou changer leur site; le journal indique le résultat de chaque source.
+Les catalogues pris en charge incluent **Bambu Lab EU**, **SUNLU**, **eSUN Europe**, **Polymaker** et **ArianePlast**, ainsi que les boutiques Shopify publiques compatibles. Les sources se configurent dans **Paramètres → Sources et machines**. Selon le fabricant, l’application lit les collections Shopify, les fiches Magento eSUN ou les pages PrestaShop ArianePlast. Le worker vérifie l’ancienneté des données chaque heure et ne déclenche une actualisation automatique que si la dernière réussite et la dernière tentative remontent à au moins 12 heures. Les réponses HTTP 429 sont retentées selon `Retry-After` avec un délai borné; les fiches produits sont récupérées séquentiellement et l’ancien catalogue est conservé si la boutique reste limitée.
 
 Les fiches récupérées enregistrent notamment marque, matière, couleur, SKU, format, poids, prix et date de collecte. Une installation neuve ne contient aucun tarif catalogue. Les références retirées par le fabricant restent marquées indisponibles dans l’historique. Si une actualisation échoue, l’application conserve le dernier catalogue valide au lieu de le remplacer par des données incomplètes.
 
