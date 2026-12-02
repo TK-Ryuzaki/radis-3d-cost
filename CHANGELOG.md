@@ -8,6 +8,10 @@ Les images suivent le versionnage sémantique. Les notes de chaque version sont 
 
 - Le pied de page relie les notes de la version installée et affiche la licence PolyForm Noncommercial 1.0.0, que l’application soit à jour ou non.
 
+### Corrigé
+
+- Le champ Nom des matériels accepte du texte libre et ne suggère que les matériels déjà enregistrés; le catalogue de filaments ne fournit plus de suggestions dans cette section.
+
 ## [0.6.0] - 2026-12-02
 
 ### Ajouté

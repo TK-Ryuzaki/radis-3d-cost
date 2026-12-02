@@ -64,7 +64,7 @@ function translateStock() {
     'Déduire une consommation liée à un document':'Deduct stock for a document','Les devis/factures ne retirent pas le stock automatiquement. Validez la sortie quand la fabrication est réellement effectuée.':'Quotes and invoices do not deduct stock automatically. Confirm the stock issue when production is complete.',
     'Devis ou facture avec une bobine liée':'Quote or invoice linked to a spool','Déduire la matière consommée':'Deduct consumed material','Ajouter un matériel':'Add an item',
     'Buses, plateaux, accessoires, huile et pièces d’entretien ou de réparation.':'Nozzles, build plates, accessories, oil and maintenance or repair parts.','Nom':'Name','Catégorie':'Category','Sans catégorie':'Uncategorized',
-    'Quantité initiale':'Initial quantity','Unité':'Unit','Seuil minimum':'Minimum threshold','Prix unitaire (€)':'Unit price (€)','Enregistrer le matériel':'Save item',
+    'Saisie libre; les suggestions viennent des matériels déjà enregistrés.':'Free text; suggestions come from items already in stock.','Quantité initiale':'Initial quantity','Unité':'Unit','Seuil minimum':'Minimum threshold','Prix unitaire (€)':'Unit price (€)','Enregistrer le matériel':'Save item',
     'Catégories':'Categories','Supprimer une catégorie laisse les matériels concernés sans catégorie.':'Deleting a category leaves its items uncategorized.','Nouvelle catégorie':'New category','Ajouter une catégorie':'Add category',
     'Matériels et consommables':'Materials and consumables','Rechercher un matériel':'Search materials','Matériel':'Item','Stock':'Stock','Seuil':'Threshold','Prix / unité':'Price / unit',
     'Historique de stock':'Stock history','Filtrez les mouvements par élément, catégorie de stock et type de mouvement.':'Filter movements by stock item and movement type.','Rechercher':'Search','Type d’élément':'Item type','Mouvement':'Movement','Date':'Date','Élément':'Item','Quantité':'Quantity','Référence':'Reference','Réf. fabricant':'Manufacturer reference','Réf. fabricant / SKU':'Manufacturer reference / SKU','SKU':'SKU','Auteur':'User',
@@ -183,12 +183,14 @@ function refreshFilters() {
   formCategory.value=categoryOptions.some(category=>category.name===formValue)?formValue:'';
 }
 function catalogDatalist() {
-  const filament=$('filament-catalog-options'),material=$('material-catalog-options');filament.replaceChildren();material.replaceChildren();
+  const filament=$('filament-catalog-options'),material=$('material-existing-options');filament.replaceChildren();material.replaceChildren();
   for(const product of inventory.catalog||[]){
     const label=[product.material,product.color,product.product,product.sku].filter(Boolean).join(' · ');
     const option=document.createElement('option');option.value=label;filament.append(option);
-    const other=document.createElement('option');other.value=product.product||product.material;material.append(other);
   }
+  const existingNames=new Map();
+  for(const item of inventory.materials||[]){const name=String(item.name||'').trim(),key=name.toLocaleLowerCase(locale());if(name&&!existingNames.has(key))existingNames.set(key,name);}
+  for(const name of [...existingNames.values()].sort((a,b)=>a.localeCompare(b,locale()))){const option=document.createElement('option');option.value=name;material.append(option);}
 }
 function selectCatalogProduct() {
   const value=$('filament-product').value;
