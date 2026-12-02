@@ -438,9 +438,9 @@ function paintFreshness() {
   const dates = [cat.fetched_at && `${english?'Catalogues':'Catalogues'} ${window.radisFormatDate?window.radisFormatDate(cat.fetched_at,{dateStyle:'short'}):new Date(cat.fetched_at).toLocaleDateString(localeCode())}`, elec.fetched_at && `CREG ${window.radisFormatDate?window.radisFormatDate(elec.fetched_at,{dateStyle:'short'}):new Date(elec.fetched_at).toLocaleDateString(localeCode())}`].filter(Boolean);
   $('freshness').textContent = dates.length ? dates.join(' · ') : (english?'No price data loaded':'Aucun tarif chargé');
   const warnings = [];
-  if (!(data.catalog || []).length) warnings.push(english?'No filament prices are loaded. Refresh a catalogue or enter a custom price.':'Aucun prix de filament n’est chargé. Actualisez un catalogue ou saisissez un prix personnalisé.');
+  const catalogFailed = Boolean(cat.last_error) || Object.values(cat.sources || {}).some(source=>source.status==='error');
+  if (!(data.catalog || []).length && !catalogFailed) warnings.push(english?'No filament prices are loaded. Refresh a catalogue or enter a custom price.':'Aucun prix de filament n’est chargé. Actualisez un catalogue ou saisissez un prix personnalisé.');
   if (elec.status !== 'ok' || !Object.keys(elec.rates || {}).length) warnings.push(english?'No electricity price is loaded. Refresh the source or enter a custom rate.':'Aucun tarif électrique n’est chargé. Actualisez la source ou saisissez un tarif personnel.');
-  if (cat.last_error) warnings.push(`${english?'Latest catalogue refresh failed':'Échec de la dernière actualisation des catalogues'} : ${cat.last_error}`);
   if (elec.last_error) warnings.push(`${english?'Latest CREG refresh failed':'Échec de la dernière actualisation CREG'} : ${elec.last_error}`);
   const warn = $('data-warning'); warn.classList.toggle('hidden', !warnings.length); warn.textContent = warnings.join(' ');
   const refreshing=Boolean(cat.is_refreshing)||Object.values(cat.sources||{}).some(source=>['loading','pending'].includes(source.status));
@@ -453,6 +453,22 @@ function renderCatalogStatuses() {
   const host = $('catalog-status-list'); host.replaceChildren();
   const sourceStates = data.catalog_sync?.sources || {};
   const sources = data.catalog_sources || [];
+  const failedSources = sources.filter(source => sourceStates[source.id]?.status === 'error');
+  const catalogFailed = failedSources.length || (data.catalog_sync?.last_error ? 1 : 0);
+  const indicator = $('catalog-error-indicator');
+  if (indicator) {
+    const english = data.app_settings.language === 'en';
+    indicator.classList.toggle('hidden', !catalogFailed);
+    if (catalogFailed) {
+      indicator.textContent = english ? `${catalogFailed} ${catalogFailed === 1 ? 'failure' : 'failures'}` : `${catalogFailed} ${catalogFailed === 1 ? 'échec' : 'échecs'}`;
+      const failedNames = failedSources.map(source => source.name).join(', ');
+      indicator.title = failedNames || (english ? 'Catalogue refresh failed; open the panel for details.' : 'Actualisation de catalogue échouée; ouvrez le panneau pour le détail.');
+      indicator.setAttribute('aria-label', english ? `${catalogFailed} catalogue refresh failure${catalogFailed === 1 ? '' : 's'}. Open the panel for details.` : `${catalogFailed} échec${catalogFailed === 1 ? '' : 's'} d’actualisation de catalogue. Ouvrez le panneau pour le détail.`);
+    } else {
+      indicator.removeAttribute('title');
+      indicator.removeAttribute('aria-label');
+    }
+  }
   if (!sources.length) { host.textContent = data.app_settings.language==='en'?'No catalogues configured.':'Aucun catalogue configuré.'; }
   for (const source of sources) {
     const state = sourceStates[source.id] || {status: source.enabled === false ? 'disabled' : 'not_started'};

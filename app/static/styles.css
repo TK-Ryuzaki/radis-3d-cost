@@ -67,6 +67,8 @@ main{padding-top:var(--ui-main-padding)}
 .catalog-status-card>summary:after{content:'+';margin-left:auto;color:var(--teal);font-size:20px;font-weight:700}
 .catalog-status-card[open]>summary:after{content:'−'}
 .catalog-status-card:not([open])>summary .section-title{margin-bottom:0}
+.catalog-error-indicator{display:inline-flex;align-items:center;gap:6px;flex:none;padding:6px 9px;border-radius:999px;background:#ffeded;color:#a63434;font-size:10px;font-weight:800;line-height:1.2;white-space:nowrap}
+.catalog-error-indicator:before{content:'';width:8px;height:8px;border-radius:50%;background:#c94c42}
 .source-health.status-loading,.source-health.status-pending,.source-health.status-success,.source-health.status-error{background:transparent!important;border:0;border-radius:0;padding:0}
 .budget-period{margin-bottom:16px}
 .budget-period-fields{display:grid;grid-template-columns:repeat(2,minmax(150px,220px)) auto minmax(120px,1fr);gap:12px;align-items:end}
