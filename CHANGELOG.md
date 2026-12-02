@@ -2,6 +2,12 @@
 
 Les images suivent le versionnage sémantique. Les notes de chaque version sont reprises dans une Release GitHub et restent consignées ici.
 
+## [0.4.6] - 2026-12-02
+
+### Corrigé
+
+- Les cases à cocher ont maintenant une taille compacte et s’alignent avec leur libellé, notamment dans les réglages OIDC, les restrictions IP, les utilisateurs, les devis et le stock.
+
 ## [0.4.5] - 2026-12-01
 
 ### Corrigé

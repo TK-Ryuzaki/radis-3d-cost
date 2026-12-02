@@ -177,3 +177,10 @@ main{container-type:inline-size}
 .stock-select-all input[type=checkbox],.stock-spool-select{flex:0 0 16px;width:16px;height:16px;margin:0;padding:0;accent-color:var(--teal);cursor:pointer}
 .stock-spool-label{display:flex;align-items:center;gap:8px}
 @media(max-width:560px){.stock-bulk-actions{justify-content:flex-start}.stock-bulk-actions .button{flex:1}}
+
+/* Keep native checkboxes compact and align them with their labels. */
+input[type="checkbox"]{flex:0 0 16px;width:16px;height:16px;min-height:16px;margin:0;padding:0;accent-color:var(--teal);cursor:pointer}
+input[type="checkbox"]:disabled{cursor:not-allowed}
+input[type="checkbox"]:focus-visible{outline:2px solid #137a7866;outline-offset:2px}
+label:has(> input[type="checkbox"]){display:flex;align-items:center;gap:8px;cursor:pointer}
+.authentik-config label>span:has(> input[type="checkbox"]){display:flex;align-items:center;gap:8px}
