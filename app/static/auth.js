@@ -84,16 +84,21 @@
       const version=versionData.version||'—',check=versionData.update_check||{};
       host.replaceChildren();host.title='';
       const label=document.createElement('span');label.textContent=`Version v${version}`;host.append(label);
+      const separator=()=>host.append(document.createTextNode(' · '));
+      const addLink=(href,text)=>{
+        if(!href)return;
+        const link=document.createElement('a');link.href=href;link.target='_blank';link.rel='noopener noreferrer';link.textContent=text;host.append(link);
+      };
+      if(versionData.installed_release_url){separator();addLink(versionData.installed_release_url,language==='en'?'Release notes':'Notes de version');}
       if(check.status==='update_available'&&check.release_url){
-        const link=document.createElement('a');link.href=check.release_url;link.target='_blank';link.rel='noopener noreferrer';
-        link.textContent=language==='en'?`New version v${check.latest_version} available`:`Nouvelle version v${check.latest_version} disponible`;
-        host.append(document.createTextNode(' · '),link);host.classList.add('app-version-update');
+        separator();addLink(check.release_url,language==='en'?`New version v${check.latest_version} available`:`Nouvelle version v${check.latest_version} disponible`);host.classList.add('app-version-update');
       }else if(check.status==='current'){
-        host.append(document.createTextNode(language==='en'?' · Up to date':' · À jour'));host.classList.remove('app-version-update');
+        separator();host.append(document.createTextNode(language==='en'?'Up to date':'À jour'));host.classList.remove('app-version-update');
       }else if(check.status==='unavailable'){
-        host.append(document.createTextNode(language==='en'?' · Update check unavailable':' · Vérification indisponible'));
+        separator();host.append(document.createTextNode(language==='en'?'Update check unavailable':'Vérification indisponible'));
         host.title=language==='en'?'GitHub release check unavailable.':'Vérification des versions GitHub indisponible.';host.classList.remove('app-version-update');
       }else host.classList.remove('app-version-update');
+      if(versionData.license_url){separator();addLink(versionData.license_url,language==='en'?'PolyForm Noncommercial License 1.0.0':'Licence PolyForm Noncommercial 1.0.0');}
     });
   }
   function loadAppVersion(language){

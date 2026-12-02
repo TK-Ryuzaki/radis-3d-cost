@@ -19,6 +19,7 @@ from redis import Redis
 PUBLIC_REPOSITORY = "TK-Ryuzaki/radis-3d-cost"
 PUBLIC_RELEASES_API_URL = f"https://api.github.com/repos/{PUBLIC_REPOSITORY}/releases/latest"
 PUBLIC_RELEASES_TAG_PREFIX = f"/{PUBLIC_REPOSITORY}/releases/tag/"
+PUBLIC_LICENSE_URL = "https://polyformproject.org/licenses/noncommercial/1.0.0/"
 RELEASE_STATE_KEY = "radis:public-release:state"
 RELEASE_LOCK_KEY = "radis:public-release:lock"
 RELEASE_CHECK_INTERVAL = 6 * 60 * 60
@@ -38,6 +39,15 @@ def _version_tuple(value: str) -> tuple[int, int, int] | None:
 
     match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?", value.strip())
     return tuple(int(part) for part in match.groups()) if match else None
+
+
+def public_release_url(version: str) -> str:
+    """Return this installation's release notes URL for a valid version."""
+    value = str(version or "").strip()
+    if not _version_tuple(value):
+        return ""
+    normalized = value[1:] if value.startswith("v") else value
+    return f"https://github.com/{PUBLIC_REPOSITORY}/releases/tag/v{normalized}"
 
 
 def _new_redis_connection() -> Redis:

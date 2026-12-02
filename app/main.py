@@ -56,7 +56,7 @@ from .auth import (authenticate_and_create_session, audit_event, authentik_user,
 from .passwords import hash_password, verify_password
 from .sso import normalize_oidc_fqdn, oidc_client, oidc_identity
 from .stock_import import parse_upload
-from .releases import read_public_release_cache, _version_tuple
+from .releases import PUBLIC_LICENSE_URL, public_release_url, read_public_release_cache, _version_tuple
 from redis import Redis
 
 DATA_DIR = Path(os.getenv("DATA_DIR", "/data"))
@@ -1197,7 +1197,10 @@ def auth_profile(request: Request) -> dict[str, Any]:
 
 @app.get("/api/version")
 def app_version_status() -> dict[str, Any]:
-    return {"version": app.version, "update_check": latest_app_release()}
+    return {"version": app.version,
+            "installed_release_url": public_release_url(app.version),
+            "license_url": PUBLIC_LICENSE_URL,
+            "update_check": latest_app_release()}
 
 
 @app.post("/api/auth/login")

@@ -2,6 +2,12 @@
 
 Les images suivent le versionnage sémantique. Les notes de chaque version sont reprises dans une Release GitHub et restent consignées ici.
 
+## [Prochaine version]
+
+### Ajouté
+
+- Le pied de page relie les notes de la version installée et affiche la licence PolyForm Noncommercial 1.0.0, que l’application soit à jour ou non.
+
 ## [0.6.0] - 2026-12-02
 
 ### Ajouté
