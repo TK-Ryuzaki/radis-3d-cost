@@ -464,7 +464,7 @@ function applyLocale(language) {
     'Système':'System','Contrôle après mise à jour':'Post-update check',
     'Vérifiez que PostgreSQL, les réglages, les documents et la file de tâches restent accessibles après une nouvelle version.':'Check that PostgreSQL, settings, documents and the task queue remain accessible after an update.',
     'Lancer le contrôle':'Run check','Aucun contrôle lancé.':'No check has been run.',
-    'Tâches en arrière-plan':'Background tasks','Consultez les actualisations et migrations lancées par le worker. Les tâches en échec ou partielles peuvent être relancées.':'Review worker refreshes and migrations. Failed or partial tasks can be retried.',
+    'Tâches en arrière-plan':'Background tasks','Consultez les actualisations et migrations lancées par le worker. Les tâches en échec ou partielles peuvent être relancées. Après une exécution complètement réussie, les anciennes erreurs et tâches partielles du même type sont retirées de la liste; les anciennes réussites restent visibles.':'Review worker refreshes and migrations. Failed or partial tasks can be retried. After a task of the same type completes successfully, older failed and partial entries are removed from the list; previous successful runs remain visible.',
     'Actualiser':'Refresh','Contrôle de la base, des documents et des réglages…':'Checking database, documents and settings…',
     'Base PostgreSQL':'PostgreSQL database','Réglages applicatifs':'Application settings','Documents enregistrés':'Saved documents','Worker en arrière-plan':'Background worker',
     'Relancer la tâche':'Retry task','Aucune tâche récente.':'No recent background tasks.','Erreur':'Error','Avertissement':'Warning','Sans objet':'Not applicable','OK':'OK'

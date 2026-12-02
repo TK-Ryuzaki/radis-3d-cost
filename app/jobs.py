@@ -143,6 +143,44 @@ def background_job_history(limit: int = 30) -> list[dict[str, object]]:
     return jobs
 
 
+def prune_resolved_job_history(task_kind: str, successful_job_id: str, result: object) -> int:
+    """Hide older failed/partial jobs of this kind after a complete success.
+
+    Successful history is retained. The Redis queue's own job records are left
+    to expire according to their normal RQ retention settings.
+    """
+    if (task_kind not in BACKGROUND_TASKS or not isinstance(result, dict)
+            or str(result.get("status") or "").lower() != "finished"
+            or _result_indicates_problem(result)):
+        return 0
+
+    try:
+        connection = redis_connection()
+        old_ids = connection.zrange(JOB_HISTORY_KEY, 0, -1)
+        resolved: list[bytes] = []
+        for raw_id in old_ids:
+            old_id = raw_id.decode("utf-8", errors="ignore")
+            if old_id == successful_job_id or not re.fullmatch(r"[a-f0-9]{32}", old_id):
+                continue
+            try:
+                previous = Job.fetch(old_id, connection=connection)
+            except NoSuchJobError:
+                continue
+            if str(previous.meta.get("task_kind") or "") != task_kind:
+                continue
+            status = _status_value(previous.get_status(refresh=True))
+            previous_partial = status == "finished" and _result_indicates_problem(previous.result)
+            if status in {"failed", "stopped", "canceled"} or previous_partial:
+                resolved.append(raw_id)
+        if resolved:
+            connection.zrem(JOB_HISTORY_KEY, *resolved)
+        return len(resolved)
+    except Exception:
+        # History cleanup is best effort; never turn a completed task into a failure.
+        LOGGER.exception("Impossible de nettoyer l’historique des anciennes tâches %s", task_kind)
+        return 0
+
+
 def retry_background_job(job_id: str) -> tuple[Job, bool]:
     """Requeue only a failed or partially completed, known application task."""
     connection = redis_connection()
