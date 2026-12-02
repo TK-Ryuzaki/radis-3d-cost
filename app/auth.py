@@ -9,6 +9,7 @@ import secrets
 from datetime import timedelta
 from typing import Any
 
+from psycopg.types.json import Jsonb
 from starlette.requests import Request
 
 from .database import connect_database, current_connection
@@ -158,19 +159,37 @@ def authentik_user(request: Request, settings: dict[str, Any], client_ip: str | 
             "provider": "authentik", "must_change_password": False}
 
 
-def record_external_login(username: str, provider: str, remote_ip: str, country_code: str = "", display_name: str = "", force: bool = False) -> None:
+def record_external_login(username: str, provider: str, remote_ip: str, country_code: str = "",
+                          display_name: str = "", force: bool = False,
+                          profile_claims: dict[str, Any] | None = None) -> None:
     """Keep only each identity's latest seen login/activity, not a historical IP log."""
     provider_key = provider[:20].casefold()
     activity_key = f"{provider_key}:{username[:120].casefold()}"
+    claims_json = Jsonb(profile_claims) if profile_claims is not None else None
     with connect_database() as connection:
         connection.execute(
-            """INSERT INTO radis_login_activity(username,provider,display_name,last_login_at,last_ip,country_code)
-               VALUES (%s,%s,%s,now(),%s,%s)
+            """INSERT INTO radis_login_activity(username,provider,display_name,last_login_at,last_ip,country_code,profile_claims)
+               VALUES (%s,%s,%s,now(),%s,%s,COALESCE(%s,'{}'::jsonb))
                ON CONFLICT (username) DO UPDATE SET provider=EXCLUDED.provider,display_name=EXCLUDED.display_name,last_login_at=now(),
-                 last_ip=EXCLUDED.last_ip,country_code=EXCLUDED.country_code
+                 last_ip=EXCLUDED.last_ip,country_code=EXCLUDED.country_code,
+                 profile_claims=CASE WHEN %s::jsonb IS NULL THEN radis_login_activity.profile_claims ELSE EXCLUDED.profile_claims END
                WHERE radis_login_activity.last_login_at < now() - interval '10 minutes' OR %s""",
-            (activity_key[:140], provider_key, display_name[:120], remote_ip[:80], country_code[:2].upper(), force),
+            (activity_key[:140], provider_key, display_name[:120], remote_ip[:80], country_code[:2].upper(),
+             claims_json, claims_json, force),
         )
+
+
+def external_login_profile(username: str, provider: str = "oidc") -> dict[str, Any]:
+    """Return the signed-in external user's own last verified profile claims."""
+    provider_key = provider[:20].casefold()
+    activity_key = f"{provider_key}:{username[:120].casefold()}"[:140]
+    with connect_database() as connection:
+        row = connection.execute(
+            "SELECT profile_claims FROM radis_login_activity WHERE username=%s AND provider=%s",
+            (activity_key, provider_key),
+        ).fetchone()
+    claims = row[0] if row else {}
+    return claims if isinstance(claims, dict) else {}
 
 
 def local_users() -> list[dict[str, Any]]:

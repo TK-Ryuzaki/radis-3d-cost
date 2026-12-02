@@ -54,9 +54,10 @@ from .database import CURRENT_SCHEMA_VERSION, DatabaseLock, connect_database, cu
 from .jobs import background_job_history, background_job_status, enqueue_background_task, redis_connection, retry_background_job
 from .sources import normalize_esun_url, now_iso, refresh_bambu, refresh_creg, refresh_currency_rates, validate_catalog_url
 from .auth import (authenticate_and_create_session, audit_event, authentik_user,
-                   current_auth_context, local_users, normalize_roles, normalize_username, record_external_login, revoke_session)
+                   current_auth_context, external_login_profile, local_users, normalize_roles, normalize_username,
+                   record_external_login, revoke_session)
 from .passwords import hash_password, verify_password
-from .sso import oidc_client, oidc_identity
+from .sso import normalize_oidc_fqdn, oidc_client, oidc_identity
 from .stock_import import parse_upload
 from redis import Redis
 
@@ -172,6 +173,7 @@ def seed_state() -> dict[str, Any]:
             "authentik_admin_group": "Admin", "authentik_quotes_group": "Devis",
             "authentik_billing_group": "Facturation", "authentik_stock_group": "GestionStock",
             "authentik_budget_group": "Budget", "oidc_well_known_url": "", "oidc_client_id": "",
+            "oidc_fqdn": "",
             "oidc_client_secret_encrypted": "", "oidc_groups_claim": "groups", "oidc_admin_group": "Admin",
             "oidc_quotes_group": "Devis", "oidc_billing_group": "Facturation",
             "oidc_stock_group": "GestionStock", "oidc_budget_group": "Budget",
@@ -697,6 +699,8 @@ def required_roles(path: str) -> set[str] | None:
         return {"admin"}
     if path in {"/account", "/api/auth/password", "/api/auth/logout", "/api/bootstrap"}:
         return set()
+    if path == "/api/auth/profile":
+        return set()
     if path.startswith("/static/") or path.startswith("/uploads/"):
         return set()
     return None
@@ -1104,10 +1108,18 @@ async def oidc_callback(request: Request) -> Response:
                        group_claim, received_groups, expected_groups)
         request.session.clear()
         raise HTTPException(status_code=403, detail="Aucun groupe RADIS autorisé n’est attribué à ce compte SSO.")
+    profile_claims = user.pop("profile_claims", {})
     request.session.clear()
-    request.session["radis_oidc_user"] = user
+    # Keep personal claims server-side in PostgreSQL; the signed browser session
+    # contains only the minimum identity and authorization data.
+    request.session["radis_oidc_user"] = {
+        key: user[key] for key in ("username", "display_name", "roles", "provider", "must_change_password")
+    }
     client_ip, country_code = request_ip_and_country(request, settings)
-    await anyio.to_thread.run_sync(record_external_login, user["username"], "oidc", client_ip, country_code, user["display_name"], True)
+    await anyio.to_thread.run_sync(
+        record_external_login, user["username"], "oidc", client_ip, country_code,
+        user["display_name"], True, profile_claims,
+    )
     if "quotes" in user["roles"] or "admin" in user["roles"]:
         destination = "/"
     elif "stock" in user["roles"]:
@@ -1158,6 +1170,16 @@ def auth_status(request: Request) -> dict[str, Any]:
             "user": ({"username": user["username"], "display_name": user["display_name"],
                       "roles": user["roles"], "provider": user.get("provider"),
                       "must_change_password": bool(user.get("must_change_password"))} if user else None)}
+
+
+@app.get("/api/auth/profile")
+def auth_profile(request: Request) -> dict[str, Any]:
+    user = getattr(request.state, "user", None)
+    if not user:
+        raise HTTPException(status_code=401, detail="Connexion requise.")
+    if user.get("provider") != "oidc":
+        return {"claims": {}}
+    return {"claims": external_login_profile(user["username"], "oidc")}
 
 
 @app.get("/api/version")
@@ -1761,10 +1783,11 @@ def save_settings(payload: dict[str, Any]) -> dict[str, str]:
             raise ValueError("Les scopes OIDC doivent inclure openid.")
         app_settings["oidc_scope"] = scope
         if provider == "oidc":
+            app_settings["oidc_fqdn"] = normalize_oidc_fqdn(app_settings.get("oidc_fqdn"))
             issuer = str(app_settings.get("oidc_well_known_url") or "").strip()
             parsed_issuer = urlsplit(issuer)
             if parsed_issuer.scheme != "https" or not parsed_issuer.netloc or parsed_issuer.username or parsed_issuer.password or len(issuer) > 2048:
-                raise ValueError("Saisissez l’URL HTTPS du document OIDC well-known de Synology SSO.")
+                raise ValueError("Saisissez l’URL HTTPS du document OIDC well-known du fournisseur.")
             if not str(app_settings.get("oidc_client_id") or "").strip() or len(str(app_settings.get("oidc_client_id"))) > 240:
                 raise ValueError("Saisissez un Application ID OIDC valide.")
             if not app_settings.get("oidc_client_secret_encrypted"):

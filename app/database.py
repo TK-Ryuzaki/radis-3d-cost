@@ -16,7 +16,7 @@ from psycopg.types.json import Jsonb
 
 LOGGER = logging.getLogger(__name__)
 STATE_LOCK_KEY = 784329105612
-CURRENT_SCHEMA_VERSION = 10
+CURRENT_SCHEMA_VERSION = 11
 _local = threading.local()
 
 SCHEMA = (
@@ -102,9 +102,11 @@ SCHEMA = (
         display_name TEXT NOT NULL DEFAULT '',
         last_login_at TIMESTAMPTZ NOT NULL DEFAULT now(),
         last_ip TEXT NOT NULL DEFAULT '',
-        country_code TEXT NOT NULL DEFAULT ''
+        country_code TEXT NOT NULL DEFAULT '',
+        profile_claims JSONB NOT NULL DEFAULT '{}'::jsonb
     )""",
     "ALTER TABLE radis_login_activity ADD COLUMN IF NOT EXISTS display_name TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE radis_login_activity ADD COLUMN IF NOT EXISTS profile_claims JSONB NOT NULL DEFAULT '{}'::jsonb",
     """DELETE FROM radis_login_activity AS legacy USING radis_login_activity AS namespaced
        WHERE legacy.provider IN ('authentik','oidc') AND legacy.username NOT LIKE legacy.provider || ':%'
          AND namespaced.username = legacy.provider || ':' || legacy.username""",
@@ -410,6 +412,11 @@ def initialize_database(seed_factory: Callable[[], dict[str, Any]], legacy_path:
                 "WHERE external_source <> '' AND external_id <> '' AND archived_at IS NULL"
             )
             connection.execute("INSERT INTO radis_schema_version (version) VALUES (10) ON CONFLICT DO NOTHING")
+        version_11 = connection.execute(
+            "SELECT 1 FROM radis_schema_version WHERE version=11"
+        ).fetchone()
+        if not version_11:
+            connection.execute("INSERT INTO radis_schema_version (version) VALUES (11) ON CONFLICT DO NOTHING")
         if repaired:
             LOGGER.warning("Migration stock : %s Lot/ID vide(s) ou dupliqué(s) remplacé(s), aucune bobine supprimée.", repaired)
         bootstrapped = connection.execute("SELECT 1 FROM radis_auth_bootstrap WHERE id=1").fetchone()

@@ -2,6 +2,14 @@
 
 Les images suivent le versionnage sémantique. Les notes de chaque version sont reprises dans une Release GitHub et restent consignées ici.
 
+## [Non publié]
+
+### Amélioré
+
+- OIDC demande maintenant le FQDN du répertoire; les noms et groupes finissant par ce domaine sont normalisés avant le rapprochement des rôles.
+- Le nom de compte privilégie le claim `name`; la page Compte présente en lecture seule les claims de profil et les groupes RADIS reçus, sans exposer de jetons dans le cookie de session.
+- Le fournisseur est nommé génériquement « OIDC (OpenID Connect) » et l’aide distingue l’adresse du proxy Docker de l’adresse réelle du navigateur.
+
 ## [0.4.8] - 2026-12-02
 
 ### Amélioré
