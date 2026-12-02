@@ -6,6 +6,7 @@ Les images suivent le versionnage sémantique. Les notes de chaque version sont 
 
 ### Ajouté
 
+- Paramètres > Sites externes permet de configurer l’URL Manyfold et de choisir si son raccourci s’affiche dans le header; il s’ouvre dans un nouvel onglet pour les utilisateurs connectés.
 - Le pied de page relie les notes de la version installée et affiche la licence PolyForm Noncommercial 1.0.0, que l’application soit à jour ou non.
 
 ### Corrigé

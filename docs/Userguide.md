@@ -54,6 +54,10 @@ Dans **E-mail**, configurez le serveur SMTP, le port, STARTTLS ou SSL/TLS, l’u
 
 Dans **Contact**, ajoutez l’e-mail, le téléphone et le site web à imprimer sur les nouveaux documents. L’origine HTTPS publique, dans **Identité du site**, sert aux liens temporaires d’accès invité. Réglez aussi la rétention de l’accès en ligne (1 à 365 jours). Lorsqu’un devis ou une facture est envoyé, l’e-mail contient le lien, la référence et un code d’identification aléatoire unique. L’invité doit renseigner la référence et ce code pour consulter le document ou son PDF. La rétention expire l’accès invité; elle ne supprime pas l’historique interne. Après la mise à jour qui ajoute ce code, les anciens liens deviennent invalides; renvoyez les documents concernés pour créer une nouvelle invitation. Un devis peut être enregistré sans e-mail; il ne sera alors pas envoyé.
 
+## Sites externes
+
+Dans **Paramètres → Sites externes**, saisissez l’adresse complète HTTP ou HTTPS de votre instance Manyfold et activez **Afficher le bouton Manyfold dans le header**. Le raccourci s’affiche dans le menu des utilisateurs connectés et ouvre Manyfold dans un nouvel onglet. Pour le retirer du menu, désactivez l’option; l’adresse enregistrée pourra être conservée pour une réactivation ultérieure.
+
 ## Notifications et envois en arrière-plan
 
 Dans **Paramètres → Notifications**, activez séparément les alertes de stock bas et de factures en retard. Chaque bobine peut suivre son propre poids restant ou contribuer au total d’une matière; dans le second mode, une seule alerte est créée par matière et le seuil le plus élevé des entrées configurées s’applique. Le matériel utilise son seuil minimum. Une alerte de stock reste active jusqu’à ce que le stock repasse au-dessus du seuil; une baisse ultérieure la déclenche de nouveau. Les modifications de stock recalculent les alertes immédiatement; le worker refait un contrôle quotidien de secours. Les alertes de factures concernent les factures impayées après leur échéance et disparaissent dès que la facture est payée, annulée ou que sa date est repoussée.

@@ -10,6 +10,7 @@ L’application tourne avec Docker Compose et conserve ses données sur des doss
 - Devis et factures avec PDF, historique, versions, envoi par e-mail et lien de consultation temporaire pour les clients.
 - Inventaire des bobines et du matériel, emplacements, mouvements, étiquettes QR et import/export depuis InvenTree ou Spoolman.
 - Sources de prix de filament, tarifs d’électricité, conversions monétaires et interface française ou anglaise.
+- Raccourci facultatif vers Manyfold, configurable dans les paramètres et ouvert dans un nouvel onglet.
 - Comptes utilisateurs et rôles, avec authentification locale, Authentik ou OIDC (dont Synology SSO).
 
 Le classeur Excel V4 a servi de référence aux écrans et calculs; il n’est pas utilisé par l’application.

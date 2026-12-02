@@ -147,6 +147,26 @@ def app_timezone(app_settings: dict[str, Any] | None = None) -> ZoneInfo:
         return ZoneInfo("Europe/Brussels")
 
 
+def normalize_manyfold_url(value: Any) -> str:
+    if value is not None and not isinstance(value, str):
+        raise ValueError("L’URL Manyfold doit être une adresse HTTP ou HTTPS valide, sans identifiants.")
+    url = (value or "").strip()
+    if not url:
+        return ""
+    if len(url) > 2048 or any(character.isspace() or ord(character) < 32 for character in url) or "\\" in url:
+        raise ValueError("L’URL Manyfold doit être une adresse HTTP ou HTTPS valide, sans identifiants.")
+    parsed = urlsplit(url)
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("L’URL Manyfold doit être une adresse HTTP ou HTTPS valide, sans identifiants.") from exc
+    if (parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc or not parsed.hostname
+            or parsed.username is not None or parsed.password is not None
+            or (parsed.netloc.endswith(":") and port is None)):
+        raise ValueError("L’URL Manyfold doit être une adresse HTTP ou HTTPS valide, sans identifiants.")
+    return url
+
+
 def seed_state() -> dict[str, Any]:
     return {
         "machines": {},
@@ -159,6 +179,7 @@ def seed_state() -> dict[str, Any]:
             "guest_link_days": 90, "default_vat": 0, "default_labor_eur_h": 0,
             "default_failure_rate": 0, "custom_fee_templates": [], "default_validity": "30 jours",
             "site_title": "RADIS Laboratory", "page_title": "Calculateur impression 3D",
+            "manyfold_url": "", "manyfold_button_enabled": False,
             "logo_url": "/static/logo.svg", "favicon_url": "/static/favicon.svg",
             "currency": "EUR", "language": "fr", "time_zone": "Europe/Brussels",
             "ui_font_body_px": 16, "ui_font_small_px": 11, "ui_font_table_px": 10,
@@ -1172,7 +1193,7 @@ def auth_status(request: Request) -> dict[str, Any]:
     defaults = seed_state()["app_settings"]
     public_settings = {key: settings.get(key) or defaults[key] for key in ("site_title", "page_title", "logo_url", "favicon_url")}
     appearance = {key: settings.get(key, defaults[key]) for key in ("ui_font_body_px", "ui_font_small_px", "ui_font_table_px", "ui_font_title_px", "ui_content_width_px", "ui_density")}
-    return {"provider": settings.get("auth_provider", "local"), "language": settings.get("language", "fr"),
+    response = {"provider": settings.get("auth_provider", "local"), "language": settings.get("language", "fr"),
             "time_zone": settings.get("time_zone", "Europe/Brussels"),
             "server_time": datetime.now(app_timezone(settings)).isoformat(timespec="seconds"),
             "version": app.version,
@@ -1183,6 +1204,16 @@ def auth_status(request: Request) -> dict[str, Any]:
             "user": ({"username": user["username"], "display_name": user["display_name"],
                       "roles": user["roles"], "provider": user.get("provider"),
                       "must_change_password": bool(user.get("must_change_password"))} if user else None)}
+    if user:
+        try:
+            manyfold_url = normalize_manyfold_url(settings.get("manyfold_url"))
+        except ValueError:
+            manyfold_url = ""
+        response["external_sites"] = {"manyfold": {
+            "enabled": settings.get("manyfold_button_enabled") is True and bool(manyfold_url),
+            "url": manyfold_url,
+        }}
+    return response
 
 
 @app.get("/api/auth/profile")
@@ -1688,6 +1719,14 @@ def save_settings(payload: dict[str, Any]) -> dict[str, str]:
     if not machines:
         raise HTTPException(status_code=422, detail="Ajoutez au moins une machine.")
     try:
+        manyfold_enabled = app_settings.get("manyfold_button_enabled", False)
+        if not isinstance(manyfold_enabled, bool):
+            raise ValueError("L’option du bouton Manyfold doit être une case à cocher valide.")
+        manyfold_url = normalize_manyfold_url(app_settings.get("manyfold_url", ""))
+        if manyfold_enabled and not manyfold_url:
+            raise ValueError("Renseignez une URL valide avant d’afficher le bouton Manyfold.")
+        app_settings["manyfold_button_enabled"] = manyfold_enabled
+        app_settings["manyfold_url"] = manyfold_url
         for name, values in machines.items():
             if not str(name).strip():
                 raise ValueError("Chaque machine doit avoir un nom.")
