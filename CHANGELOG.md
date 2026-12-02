@@ -12,6 +12,10 @@ Les images suivent le versionnage sémantique. Les notes de chaque version sont 
 
 - Le champ Nom des matériels accepte du texte libre et ne suggère que les matériels déjà enregistrés; le catalogue de filaments ne fournit plus de suggestions dans cette section.
 
+### Amélioré
+
+- Les liens et boutons du menu principal sont plus grands et restent confortables à lire sur ordinateur, tablette et mobile.
+
 ## [0.6.0] - 2026-12-02
 
 ### Ajouté
