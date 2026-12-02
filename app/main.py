@@ -593,7 +593,7 @@ async def lifespan(_: FastAPI):
     yield
 
 
-app = FastAPI(title="RADIS Laboratory — Calculateur impression 3D", version=os.getenv("APP_VERSION", "0.4.3"), lifespan=lifespan,
+app = FastAPI(title="RADIS Laboratory — Calculateur impression 3D", version=os.getenv("APP_VERSION", "0.5.0"), lifespan=lifespan,
               docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(UploadSizeLimitMiddleware)
 

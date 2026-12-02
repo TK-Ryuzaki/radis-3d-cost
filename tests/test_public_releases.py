@@ -10,10 +10,13 @@ from app import main as app_main
 
 class PublicReleaseCheckTests(unittest.TestCase):
     def test_latest_release_can_be_checked_without_a_github_token(self) -> None:
+        current = app_main._version_tuple(app_main.app.version)
+        self.assertIsNotNone(current)
+        newer = f"{current[0]}.{current[1]}.{current[2] + 1}"
         response = Mock()
         response.json.return_value = {
-            "tag_name": "v0.4.4",
-            "html_url": "https://github.com/TK-Ryuzaki/radis-3d-cost/releases/tag/v0.4.4",
+            "tag_name": f"v{newer}",
+            "html_url": f"https://github.com/TK-Ryuzaki/radis-3d-cost/releases/tag/v{newer}",
         }
         with patch.dict(os.environ, {"GITHUB_TOKEN": "test-secret-that-must-not-be-sent"}), \
              patch.object(app_main.requests, "get", return_value=response) as get_release:
@@ -21,7 +24,7 @@ class PublicReleaseCheckTests(unittest.TestCase):
             result = app_main.latest_app_release()
 
         self.assertEqual(result["status"], "update_available")
-        self.assertEqual(result["latest_version"], "0.4.4")
+        self.assertEqual(result["latest_version"], newer)
         args, kwargs = get_release.call_args
         self.assertEqual(args[0], app_main.PUBLIC_RELEASES_API_URL)
         self.assertEqual(app_main.PUBLIC_RELEASES_API_URL, "https://api.github.com/repos/TK-Ryuzaki/radis-3d-cost/releases/latest")

@@ -2,13 +2,25 @@
 
 Les images suivent le versionnage sémantique. Les notes de chaque version sont reprises dans une Release GitHub et restent consignées ici.
 
-## [Non publié]
+## [0.5.0] - 2026-12-02
+
+### Ajouté
+
+- La page Compte affiche en lecture seule les claims de profil OIDC et les groupes RADIS attribués à l’utilisateur connecté.
+- La page Système classe les tâches en onglets Réussies, En cours et Échecs, avec compteur et pagination responsive de cinq tâches par page.
 
 ### Amélioré
 
-- OIDC demande maintenant le FQDN du répertoire; les noms et groupes finissant par ce domaine sont normalisés avant le rapprochement des rôles.
-- Le nom de compte privilégie le claim `name`; la page Compte présente en lecture seule les claims de profil et les groupes RADIS reçus, sans exposer de jetons dans le cookie de session.
-- Le fournisseur est nommé génériquement « OIDC (OpenID Connect) » et l’aide distingue l’adresse du proxy Docker de l’adresse réelle du navigateur.
+- OIDC demande le FQDN exact du répertoire. Les installations existantes doivent le renseigner avant la prochaine connexion SSO; les suffixes LDAP configurés sont retirés des noms et groupes avant l’attribution des rôles, et le nom affiché privilégie le claim `name`.
+- Les claims de profil sont conservées côté serveur dans PostgreSQL; les claims de protocole et jetons ne sont pas inclus dans le cookie de session.
+- Le fournisseur est présenté sous le nom standard « OIDC (OpenID Connect) », sans spécialisation Synology.
+- Après une actualisation ou une migration totalement réussie, les anciens échecs et traitements partiels de même type sont retirés de la liste des tâches; les exécutions réussies restent visibles.
+- L’aide des proxies explique comment reconnaître le pair réseau direct dans les journaux, y compris si Docker ou NAT substitue une passerelle, et recommande de limiter le port publié au proxy inverse.
+
+### Sécurité
+
+- Les claims OIDC de profil sont nettoyées et limitées; les claims de protocole et les clés faisant référence aux jetons, secrets, mots de passe ou autorisations sont exclues.
+- Une migration PostgreSQL ajoute le stockage serveur des claims pour les comptes OIDC existants.
 
 ## [0.4.8] - 2026-12-02
 
