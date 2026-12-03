@@ -15,7 +15,7 @@ from html.parser import HTMLParser
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qs, quote, urljoin, urlsplit, urlunsplit
 
 import pdfplumber
 import requests
@@ -761,7 +761,8 @@ def _json_ld_products(nodes: list[str]) -> list[dict[str, Any]]:
                 visit(child)
         elif isinstance(value, dict):
             kind = value.get("@type", "")
-            if kind == "Product" or isinstance(kind, list) and "Product" in kind:
+            kinds = kind if isinstance(kind, list) else [kind]
+            if any(str(item).rsplit("/", 1)[-1].rsplit("#", 1)[-1] == "Product" for item in kinds):
                 products.append(value)
             for child in value.values():
                 if isinstance(child, (dict, list)):
@@ -780,6 +781,293 @@ def _json_ld_offers(product: dict[str, Any]) -> list[dict[str, Any]]:
     if isinstance(offers, dict):
         offers = offers.get("offers", []) if offers.get("@type") == "AggregateOffer" else [offers]
     return offers if isinstance(offers, list) else []
+
+
+WOOCOMMERCE_CATALOG_HOSTS = {
+    "fiberlogy.com", "www.fiberlogy.com", "francofil.fr", "www.francofil.fr", "nanovia.tech",
+}
+WOOCOMMERCE_PAGE_SIZE = 100
+WOOCOMMERCE_MAX_PAGES = 30
+
+
+def _woo_endpoint(source_url: str) -> tuple[str, str | None]:
+    """Return a public WooCommerce Store API endpoint and an optional category slug."""
+    parts = urlsplit(source_url)
+    path = parts.path.rstrip("/")
+    product_match = re.search(r"/product/([^/]+)$", path, re.I)
+    category_match = re.search(r"/(?:product-category|category|cat)/([^/]+)$", path, re.I)
+    category = category_match.group(1) if category_match else None
+    prefix = ""
+    if "/wp-json/" in path:
+        prefix = path.split("/wp-json/", 1)[0].rstrip("/")
+    endpoint = urlunsplit((parts.scheme, parts.netloc, f"{prefix}/wp-json/wc/store/v1/products", "", ""))
+    if product_match:
+        endpoint = f"{endpoint}/{quote(product_match.group(1), safe='')}"
+    return endpoint, category
+
+
+def _woo_request(session: requests.Session, endpoint: str, params: dict[str, Any] | None = None) -> tuple[list[dict[str, Any]] | dict[str, Any], dict[str, str]]:
+    response = _safe_get(session, endpoint, params=params, timeout=35, max_bytes=12 * 1024 * 1024)
+    try:
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, (list, dict)):
+            raise ValueError("La Store API WooCommerce a renvoyé un format inattendu.")
+        return payload, {str(key).lower(): str(value) for key, value in response.headers.items()}
+    except requests.exceptions.JSONDecodeError as exc:
+        raise ValueError("La Store API WooCommerce ne renvoie pas de données JSON lisibles.") from exc
+    finally:
+        response.close()
+
+
+def _woo_pages(session: requests.Session, endpoint: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+    products: list[dict[str, Any]] = []
+    for page in range(1, WOOCOMMERCE_MAX_PAGES + 1):
+        query = {**params, "page": page, "per_page": WOOCOMMERCE_PAGE_SIZE}
+        payload, headers = _woo_request(session, endpoint, query)
+        if not isinstance(payload, list):
+            raise ValueError("La liste WooCommerce ne contient pas une collection de produits.")
+        batch = [item for item in payload if isinstance(item, dict)]
+        products.extend(batch)
+        total_pages = headers.get("x-wp-totalpages", "")
+        if total_pages.isdigit() and int(total_pages) > WOOCOMMERCE_MAX_PAGES and page == WOOCOMMERCE_MAX_PAGES:
+            raise ValueError(f"La boutique annonce plus de {WOOCOMMERCE_MAX_PAGES * WOOCOMMERCE_PAGE_SIZE} références par flux; choisissez une catégorie de filament plus précise.")
+        if (total_pages.isdigit() and page >= int(total_pages)) or len(batch) < WOOCOMMERCE_PAGE_SIZE:
+            break
+        # Keep the public API sequential and gentle; a 429 is handed back to the worker.
+        time.sleep(0.35)
+    return products
+
+
+def _woo_price(prices: Any) -> tuple[float | None, float | None, str]:
+    if not isinstance(prices, dict):
+        return None, None, ""
+    try:
+        minor_unit = max(0, min(int(prices.get("currency_minor_unit", 2)), 6))
+        divisor = 10 ** minor_unit
+        current = float(prices.get("price")) / divisor
+        regular = float(prices.get("regular_price")) / divisor
+    except (TypeError, ValueError, OverflowError):
+        return None, None, str(prices.get("currency_code") or "").upper()
+    if not math.isfinite(current) or current <= 0:
+        return None, None, str(prices.get("currency_code") or "").upper()
+    compare = regular if math.isfinite(regular) and regular > current else None
+    return round(current, 4), round(compare, 4) if compare is not None else None, str(prices.get("currency_code") or "").upper()
+
+
+def _woo_product_search_text(product: dict[str, Any]) -> str:
+    categories = product.get("categories") if isinstance(product.get("categories"), list) else []
+    tags = product.get("tags") if isinstance(product.get("tags"), list) else []
+    labels = [str(value) for value in (product.get("name"), product.get("variation"), product.get("short_description"), product.get("description"), product.get("formatted_weight")) if value]
+    labels.extend(str(item.get("name") or item.get("slug") or "") for item in categories + tags if isinstance(item, dict))
+    return re.sub(r"<[^>]*>", " ", " ".join(labels))
+
+
+def _woo_is_filament(product: dict[str, Any]) -> bool:
+    text = _woo_product_search_text(product).casefold()
+    if re.search(r"\b(pellet|pellets|granule|granules|resin|printer|nozzle|spool holder|accessory|accessories)\b", text):
+        return False
+    return bool(re.search(r"\b(filament|pla|pet\s*[- ]?g|petg|pctg|abs|asa|tpu|pva|nylon|pc|peek|pekk|hips|polypropylene|polycarbonate)\b", text))
+
+
+def _woo_weight_g(product: dict[str, Any]) -> float | None:
+    text = _woo_product_search_text(product)
+    weight = _esun_weight(text)
+    if weight is not None:
+        return weight
+    for field in ("weight", "formatted_weight"):
+        raw = product.get(field)
+        if isinstance(raw, dict):
+            value = raw.get("value")
+            unit = str(raw.get("unitCode") or raw.get("unitText") or "").casefold()
+            try:
+                amount = float(value)
+            except (TypeError, ValueError):
+                continue
+            multiplier = {"kg": 1000, "kgm": 1000, "g": 1, "grm": 1, "lb": 453.59237, "lbr": 453.59237, "oz": 28.349523}.get(unit)
+            if multiplier:
+                return round(amount * multiplier, 1)
+        elif isinstance(raw, str):
+            match = re.search(r"(?<![\d.,])(\d+(?:[.,]\d+)?)\s*(kg|g|lb|oz)\b", raw, re.I)
+            if match:
+                amount = float(match.group(1).replace(",", "."))
+                multiplier = {"kg": 1000, "g": 1, "lb": 453.59237, "oz": 28.349523}[match.group(2).casefold()]
+                return round(amount * multiplier, 1)
+    return None
+
+
+def refresh_woocommerce(source_url: str, source_name: str, source_id: str) -> dict[str, Any]:
+    """Import public WooCommerce products and variants without credentials or per-product fan-out."""
+    base = _clean_url(source_url)
+    endpoint, category = _woo_endpoint(base)
+    session = requests.Session()
+    session.headers.update({"User-Agent": UA, "Accept": "application/json", "Accept-Language": "fr-BE,fr;q=0.8,en;q=0.7"})
+    product_path = urlsplit(endpoint).path.rsplit("/", 1)[-1]
+    if product_path != "products":
+        payload, _ = _woo_request(session, endpoint)
+        parent_products = [payload] if isinstance(payload, dict) else payload
+    else:
+        params = {"catalog_visibility": "visible"}
+        parent_products = _woo_pages(session, endpoint, {**params, **({"category": category} if category else {})})
+        if category and not parent_products:
+            # Some stores use a translated display path whose API slug is different.
+            parent_products = _woo_pages(session, endpoint, params)
+    relevant = [item for item in parent_products if _woo_is_filament(item)]
+    if not relevant:
+        raise ValueError("La boutique répond, mais aucune référence de filament publique n’a été trouvée dans la catégorie.")
+
+    parents_by_id = {str(item.get("id")): item for item in relevant if item.get("id") is not None}
+    variant_rows: list[dict[str, Any]] = []
+    parent_ids = [parent_id for parent_id, product in parents_by_id.items() if product.get("has_options") or product.get("type") == "variable"]
+    for start in range(0, len(parent_ids), 25):
+        batch_ids = parent_ids[start:start + 25]
+        time.sleep(0.35)
+        variants = _woo_pages(session, endpoint, {"type": "variation", "parent": ",".join(batch_ids)})
+        variant_rows.extend(variants)
+    variations_by_parent: dict[str, list[dict[str, Any]]] = {}
+    for variant in variant_rows:
+        parent_id = str(variant.get("parent") or "")
+        if parent_id in parents_by_id:
+            variations_by_parent.setdefault(parent_id, []).append(variant)
+
+    records: list[dict[str, Any]] = []
+    currencies: set[str] = set()
+
+    def append_record(product: dict[str, Any], variant: dict[str, Any] | None = None) -> None:
+        variant = variant or product
+        name = str(product.get("name") or "").strip()
+        variant_text = str(variant.get("variation") or variant.get("name") or "").strip()
+        search_text = f"{name} {variant_text} {_woo_product_search_text(product)}"
+        if not _woo_is_filament({**product, "variation": variant_text}):
+            return
+        weight = _woo_weight_g({**product, "variation": variant_text, "formatted_weight": variant.get("formatted_weight") or product.get("formatted_weight"), "weight": variant.get("weight") or product.get("weight")})
+        if weight is None:
+            return
+        price, compare, currency = _woo_price(variant.get("prices") or product.get("prices"))
+        if price is None:
+            return
+        if currency:
+            currencies.add(currency)
+        sku = str(variant.get("sku") or product.get("sku") or "").strip()
+        parent_id = str(product.get("id") or "")
+        variant_id = str(variant.get("id") or "")
+        product_url = str(variant.get("permalink") or product.get("permalink") or base)
+        color_match = re.search(r"(?:color|colour|couleur|farbe|coloris|teinte)\s*:\s*([^,;]+)", variant_text, re.I)
+        color = color_match.group(1).strip() if color_match else "Coloris variables"
+        fallback_key = f"{parent_id}-{variant_id or 'simple'}"
+        records.append({"key": f"{source_id}:{sku or fallback_key}", "source_id": source_id,
+                        "brand": re.sub(r"\s+(?:EU|Europe|US)$", "", source_name, flags=re.I).strip() or source_name,
+                        "material": _catalog_material(search_text), "product": name, "sku": sku, "color": color,
+                        "format": "Recharge" if re.search(r"refill|recharge|refil", search_text, re.I) else "Bobine",
+                        "weight_g": round(weight, 1), "price_eur": price, "compare_at_price_eur": compare,
+                        "available": bool(variant.get("is_in_stock", product.get("is_in_stock", True))),
+                        "url": product_url, "fetched_at": now_iso(), "source": source_name})
+
+    for product in relevant:
+        variants = variations_by_parent.get(str(product.get("id") or ""), [])
+        if variants:
+            for variant in variants:
+                append_record(product, variant)
+        elif product.get("type") != "variable" and not product.get("has_options"):
+            append_record(product)
+    if not records:
+        raise ValueError("Les fiches WooCommerce ne publient pas à la fois un poids et un prix de filament exploitables.")
+    if len(currencies) > 1:
+        raise ValueError(f"La Store API WooCommerce renvoie plusieurs devises ({', '.join(sorted(currencies))}); utilisez une URL de boutique à devise unique.")
+    records = _dedupe_catalog_records(records)
+    return {"products": records, "source": base, "fetched_at": now_iso(), "status": "ok", "count": len(records),
+            "currency": next(iter(currencies), "")}
+
+
+def _jsonld_weight_g(product: dict[str, Any]) -> float | None:
+    weight = product.get("weight") or product.get("netWeight")
+    if isinstance(weight, dict):
+        raw_value = weight.get("value") or weight.get("amount")
+        unit = str(weight.get("unitCode") or weight.get("unitText") or weight.get("unit") or "").casefold()
+        try:
+            amount = float(raw_value)
+        except (TypeError, ValueError):
+            return None
+        multiplier = {"kg": 1000, "kgm": 1000, "g": 1, "grm": 1, "lb": 453.59237, "lbr": 453.59237, "oz": 28.349523}.get(unit)
+        return round(amount * multiplier, 1) if multiplier else None
+    if isinstance(weight, str):
+        return _esun_weight(weight)
+    return None
+
+
+def refresh_structured_catalog(source_url: str, source_name: str, source_id: str) -> dict[str, Any]:
+    """Import a storefront page that publishes Schema.org Product and Offer data."""
+    base = _clean_url(source_url)
+    session = requests.Session()
+    session.headers.update({"User-Agent": UA, "Accept": "text/html,application/xhtml+xml"})
+    response = _safe_get(session, base, timeout=35)
+    try:
+        response.raise_for_status()
+        page_url, html = response.url, response.text
+    finally:
+        response.close()
+    parser = _EsunPageParser()
+    parser.feed(html)
+    products = _json_ld_products(parser.json_ld)
+    if not products and parser.meta.get("og:price:amount"):
+        products = [{"name": parser.meta.get("og:title", ""), "description": parser.meta.get("og:description", ""),
+                     "sku": parser.meta.get("sku", ""), "url": page_url,
+                     "offers": [{"price": parser.meta.get("og:price:amount"), "priceCurrency": parser.meta.get("og:price:currency", "")}]}]
+    records: list[dict[str, Any]] = []
+    currencies: set[str] = set()
+    for product in products:
+        title = str(product.get("name") or product.get("alternateName") or "").strip()
+        product_url = product.get("url") or page_url
+        if isinstance(product_url, dict):
+            product_url = product_url.get("@id") or product_url.get("url") or page_url
+        product_url = urljoin(page_url, str(product_url))
+        description = re.sub(r"<[^>]*>", " ", str(product.get("description") or ""))
+        weight = _jsonld_weight_g(product) or _esun_weight(f"{title} {product_url}", description, " ".join(parser.visible_text)[:5000])
+        if weight is None:
+            continue
+        offers = _json_ld_offers(product)
+        raw_offers = product.get("offers")
+        if not offers and isinstance(raw_offers, dict) and raw_offers.get("lowPrice") is not None:
+            offers = [{"price": raw_offers.get("lowPrice"), "priceCurrency": raw_offers.get("priceCurrency"),
+                       "availability": raw_offers.get("availability"), "sku": raw_offers.get("sku")}]
+        material = _catalog_material(title + " " + description)
+        if material == "Filament" and "filament" not in (title + " " + description + " " + product_url).casefold():
+            continue
+        for index, offer in enumerate(offers):
+            if not isinstance(offer, dict):
+                continue
+            try:
+                price = float(str(offer.get("price") or offer.get("lowPrice") or "").replace(",", "."))
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(price) or price <= 0:
+                continue
+            currency = str(offer.get("priceCurrency") or product.get("priceCurrency") or "").upper()
+            if currency:
+                currencies.add(currency)
+            sku = str(offer.get("sku") or product.get("sku") or product.get("productID") or "")
+            offer_name = str(offer.get("name") or "").strip()
+            handle = urlsplit(product_url).path.rstrip("/").rsplit("/", 1)[-1]
+            raw_brand = product.get("brand") or product.get("manufacturer") or source_name
+            if isinstance(raw_brand, list):
+                raw_brand = raw_brand[0] if raw_brand else source_name
+            if isinstance(raw_brand, dict):
+                raw_brand = raw_brand.get("name") or raw_brand.get("@id") or source_name
+            records.append({"key": f"{source_id}:{sku or handle}-{index}", "source_id": source_id,
+                            "brand": re.sub(r"\s+(?:EU|Europe|US)$", "", str(raw_brand), flags=re.I).strip() or source_name,
+                            "material": material, "product": title, "sku": sku,
+                            "color": str(offer.get("color") or product.get("color") or offer_name or "Coloris variables"),
+                            "format": "Recharge" if re.search(r"refill|recharge|refil", title + " " + offer_name, re.I) else "Bobine",
+                            "weight_g": round(weight, 1), "price_eur": round(price, 2), "compare_at_price_eur": None,
+                            "available": str(offer.get("availability") or "").casefold().endswith("instock"),
+                            "url": product_url, "fetched_at": now_iso(), "source": source_name})
+    if not records:
+        raise ValueError("La page ne publie pas de références avec prix et poids dans ses données produit publiques.")
+    if len(currencies) > 1:
+        raise ValueError(f"La page renvoie plusieurs devises ({', '.join(sorted(currencies))}); utilisez une région de boutique unique.")
+    records = _dedupe_catalog_records(records)
+    return {"products": records, "source": page_url, "fetched_at": now_iso(), "status": "ok", "count": len(records),
+            "currency": next(iter(currencies), "")}
 
 
 def _esun_weight(title: str, description: str = "", visible_text: str = "") -> float | None:
@@ -983,6 +1271,8 @@ def refresh_bambu(source_url: str | None = None, source_name: str = "Bambu Lab E
         return refresh_arianeplast(url, source_name, source_id)
     if host in {"www.esun3dstoreeu.com", "esun3dstoreeu.com", "eu.esun3dstore.com", "eu.esun3d.com", "www.esun3d.com", "esun3d.com"}:
         return refresh_esun(url, source_name, source_id)
+    if host in WOOCOMMERCE_CATALOG_HOSTS:
+        return refresh_woocommerce(url, source_name, source_id)
     session = requests.Session()
     session.headers.update({"User-Agent": UA, "Accept-Language": "en-BE,en;q=0.9", "Accept": "text/html,application/json;q=0.9,*/*;q=0.8"})
     parts = urlsplit(url)
@@ -1054,19 +1344,108 @@ def refresh_bambu(source_url: str | None = None, source_name: str = "Bambu Lab E
     return {"products": records, "source": url, "fetched_at": now_iso(), "status": "ok", "count": len(records)}
 
 
-CATALOG_DISCOVERY_SEEDS: dict[str, dict[str, str]] = {
-    "bambu": {"name": "Bambu Lab EU", "url": "https://bambulab-eu.myshopify.com/en-be/collections/bambu-lab-3d-printer-filament", "region": "Europe", "currency": "EUR"},
-    "bambu lab": {"name": "Bambu Lab EU", "url": "https://bambulab-eu.myshopify.com/en-be/collections/bambu-lab-3d-printer-filament", "region": "Europe", "currency": "EUR"},
-    "bambulab": {"name": "Bambu Lab EU", "url": "https://bambulab-eu.myshopify.com/en-be/collections/bambu-lab-3d-printer-filament", "region": "Europe", "currency": "EUR"},
-    "sunlu": {"name": "SUNLU Europe", "url": "https://fr.store.sunlu.com/en/collections/3d-printer-filament", "region": "Europe", "currency": "EUR"},
-    "esun": {"name": "eSUN Europe", "url": "https://eu.esun3d.com/filaments", "region": "Europe", "currency": "EUR"},
-    "e sun": {"name": "eSUN Europe", "url": "https://eu.esun3d.com/filaments", "region": "Europe", "currency": "EUR"},
-    "polymaker": {"name": "Polymaker Europe", "url": "https://shop.polymaker.com/en-eu/collections/polymaker-3d-printer-filament", "region": "Europe", "currency": "EUR"},
+def refresh_catalog_source(source_url: str, source_name: str, source_id: str) -> dict[str, Any]:
+    """Use a native adapter, then public WooCommerce or Schema.org product data."""
+    try:
+        return refresh_bambu(source_url=source_url, source_name=source_name, source_id=source_id)
+    except CatalogRateLimitedError:
+        raise
+    except (requests.RequestException, ValueError) as storefront_error:
+        host = (urlsplit(source_url).hostname or "").lower()
+        woo_error: Exception | None = None
+        if host not in WOOCOMMERCE_CATALOG_HOSTS:
+            try:
+                return refresh_woocommerce(source_url, source_name, source_id)
+            except CatalogRateLimitedError:
+                raise
+            except (requests.RequestException, ValueError) as exc:
+                woo_error = exc
+        try:
+            return refresh_structured_catalog(source_url, source_name, source_id)
+        except CatalogRateLimitedError:
+            raise
+        except (requests.RequestException, ValueError) as structured_error:
+            woo_message = f" Store API WooCommerce : {str(woo_error)[:200]}" if woo_error else ""
+            raise ValueError(
+                f"Aucun flux de catalogue pris en charge n’a abouti. Boutique : {str(storefront_error)[:200]}{woo_message} "
+                f"Données produit structurées : {str(structured_error)[:240]}"
+            ) from structured_error
+
+
+def _catalog_brand_key(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", value.casefold()).strip()
+
+
+# Brand aliases are kept separate from source adapters: recognizing a name does
+# not imply that every manufacturer's shop exposes a complete public catalogue.
+# Supported public formats currently include Shopify, eSUN/Magento, ArianePlast/
+# PrestaShop, WooCommerce Store API and Schema.org product data.
+CATALOG_DISCOVERY_BRANDS: tuple[dict[str, Any], ...] = (
+    {"name": "Bambu Lab EU", "aliases": ("Bambu Lab", "Bambu", "Bambulab"), "url": "https://bambulab-eu.myshopify.com/en-be/collections/bambu-lab-3d-printer-filament", "region": "Europe", "currency": "EUR"},
+    {"name": "SUNLU Europe", "aliases": ("SUNLU",), "url": "https://fr.store.sunlu.com/en/collections/3d-printer-filament", "region": "Europe", "currency": "EUR"},
+    {"name": "eSUN Europe", "aliases": ("eSUN", "e sun"), "url": "https://eu.esun3d.com/filaments", "region": "Europe", "currency": "EUR"},
+    {"name": "Polymaker Europe", "aliases": ("Polymaker", "Panchroma"), "url": "https://shop.polymaker.com/en-eu/collections/polymaker-3d-printer-filament", "region": "Europe", "currency": "EUR"},
+    {"name": "Overture Europe", "aliases": ("Overture",), "url": "https://overture3d.com/en-eu/collections/compare-filament", "region": "Europe", "currency": "EUR"},
+    {"name": "Hatchbox US", "aliases": ("Hatchbox",), "url": "https://www.hatchbox3d.com/collections/all-filaments", "region": "États-Unis", "currency": "USD"},
+    {"name": "Eryone", "aliases": ("Eryone",), "url": "https://eryone3d.com/collections/filament", "region": "International", "currency": "USD"},
+    {"name": "Geeetech", "aliases": ("Geeetech",), "url": "https://www.geeetech.com/collections/general-filaments", "region": "International", "currency": "USD"},
+    {"name": "JAYO", "aliases": ("Jayo",), "url": "https://store.jayo3d.com/collections/filament", "region": "International", "currency": "USD"},
+    {"name": "Creality Europe", "aliases": ("Creality",), "url": "https://creality3dofficial.eu/collections/filaments", "region": "Europe", "currency": "EUR"},
+    {"name": "ELEGOO Europe", "aliases": ("Elegoo",), "url": "https://eu.elegoo.com/collections/filaments", "region": "Europe", "currency": "EUR"},
+    {"name": "Anycubic Europe", "aliases": ("Anycubic",), "url": "https://eu.anycubic3d.com/collections/filaments", "region": "Europe", "currency": "EUR"},
+    {"name": "Flashforge Europe", "aliases": ("Flashforge",), "url": "https://eu.flashforge.com/en-eu/collections/filament", "region": "Europe", "currency": "EUR"},
+    {"name": "Raise3D Europe", "aliases": ("Raise3D",), "url": "https://eushop.raise3d.com/collections/filaments", "region": "Europe", "currency": "EUR"},
+    {"name": "Fillamentum Europe", "aliases": ("Fillamentum",), "url": "https://shop.fillamentum.com/collections/all", "region": "Europe", "currency": "EUR"},
+    {"name": "ArianePlast", "aliases": ("ArianePlast", "Ariane Plast"), "url": "https://www.arianeplast.com/fr/brand/2-arianeplast", "region": "France", "currency": "EUR"},
+    {"name": "Recreus Europe", "aliases": ("Recreus",), "url": "https://recreus.com/en/collections/filaments", "region": "Europe", "currency": "EUR"},
+    {"name": "3DXTech US", "aliases": ("3DXTech", "3DX Tech"), "url": "https://www.3dxtech.com/collections/all", "region": "États-Unis", "currency": "USD"},
+    {"name": "Protopasta US", "aliases": ("Protopasta", "Proto-pasta", "Proto Pasta"), "url": "https://proto-pasta.com/collections/all", "region": "États-Unis", "currency": "USD"},
+    {"name": "Amolen US", "aliases": ("Amolen",), "url": "https://www.amolen.com/collections/all-product", "region": "États-Unis", "currency": "USD"},
+    {"name": "Cookiecad US", "aliases": ("Cookiecad",), "url": "https://cookiecad.com/collections/3d-printer-filament-1kg-spools", "region": "États-Unis", "currency": "USD"},
+    {"name": "Prusament", "aliases": ("Prusament",), "url": "https://www.prusa3d.com/category/prusament/", "region": "Europe", "currency": ""},
+    {"name": "UltiMaker", "aliases": ("UltiMaker", "Ultimaker"), "url": "https://store.ultimaker.com/3d-printer-materials", "region": "", "currency": ""},
+    {"name": "Zortrax", "aliases": ("Zortrax",), "url": "https://store.zortrax.com/materials", "region": "Europe", "currency": ""},
+    {"name": "FormFutura", "aliases": ("FormFutura", "Form Futura"), "url": "https://www.formfutura.com/shop", "region": "Europe", "currency": ""},
+    {"name": "ColorFabb", "aliases": ("ColorFabb", "Color Fabb"), "url": "https://colorfabb.com/filaments", "region": "Europe", "currency": ""},
+    {"name": "Fiberlogy Europe", "aliases": ("Fiberlogy",), "url": "https://fiberlogy.com/en/store/", "region": "Europe", "currency": ""},
+    {"name": "Spectrum Filaments", "aliases": ("Spectrum Filaments", "Spectrum"), "url": "https://shop.spectrumfilaments.com/collections/all", "region": "Europe", "currency": ""},
+    {"name": "Rosa3D", "aliases": ("Rosa3D", "ROSA3D"), "url": "https://www.rosa3d.pl/en/filaments", "region": "Europe", "currency": ""},
+    {"name": "Extrudr Europe", "aliases": ("Extrudr",), "url": "https://extrudr.com/en/at/collection/filament/", "region": "Europe", "currency": "EUR"},
+    {"name": "Francofil France", "aliases": ("Francofil",), "url": "https://francofil.fr/en/product-category/filaments/", "region": "France", "currency": ""},
+    {"name": "Dailyfil", "aliases": ("Dailyfil",), "url": "", "region": "", "currency": ""},
+    {"name": "Reflow", "aliases": ("Reflow",), "url": "", "region": "", "currency": ""},
+    {"name": "BASF Forward AM", "aliases": ("BASF Forward AM", "Forward AM"), "url": "", "region": "", "currency": ""},
+    {"name": "Nanovia France", "aliases": ("Nanovia",), "url": "https://nanovia.tech/en/cat/filament-en/", "region": "France", "currency": ""},
+    {"name": "Kimya", "aliases": ("Kimya",), "url": "", "region": "", "currency": ""},
+    {"name": "MatterHackers US", "aliases": ("MatterHackers", "Matter Hackers"), "url": "https://www.matterhackers.com/store/b/filament", "region": "États-Unis", "currency": "USD"},
+    {"name": "Taulman3D", "aliases": ("Taulman3D", "Taulman 3D"), "url": "", "region": "", "currency": ""},
+    {"name": "NinjaTek US", "aliases": ("NinjaTek", "Ninja Tek"), "url": "https://ninjatek.com/shop/", "region": "États-Unis", "currency": "USD"},
+    {"name": "igus US", "aliases": ("Igus", "IGUS"), "url": "https://www.igus.com/3d-printing-material/3d-printer-filament", "region": "États-Unis", "currency": "USD"},
+)
+
+CATALOG_BRAND_PROFILES: dict[str, dict[str, Any]] = {
+    _catalog_brand_key(alias): profile
+    for profile in CATALOG_DISCOVERY_BRANDS
+    for alias in profile["aliases"]
 }
+CATALOG_DISCOVERY_SEEDS: dict[str, dict[str, str]] = {
+    alias: {"name": str(profile["name"]), "url": str(profile["url"]),
+            "region": str(profile["region"]), "currency": str(profile["currency"])}
+    for alias, profile in CATALOG_BRAND_PROFILES.items() if profile.get("url")
+}
+
+
+def _is_catalog_product_path(path: str) -> bool:
+    return bool(re.search(r"/(?:products?/|product-eng-\d+|eng_m_[^/]+|\d+-[^/]+\.html)(?:[^/]*)$", path, re.I))
+
+
+def _is_catalog_collection_path(path: str) -> bool:
+    return bool(re.search(r"/(?:collections?|product-category|category|cat|store|shop|materials?)(?:/|$)|(?:^|[/_-])(?:filaments?|materials?)(?:[-_/]|$)", path, re.I))
 
 _CATALOG_CURRENCIES = {
     "EUR": ("€", "Europe"), "USD": ("$", "États-Unis"), "GBP": ("£", "Royaume-Uni"),
     "CHF": ("CHF", "Suisse"), "CAD": ("CA$", "Canada"), "AUD": ("AU$", "Australie"), "JPY": ("¥", "Japon"),
+    "PLN": ("zł", "Pologne"),
 }
 
 
@@ -1078,6 +1457,8 @@ def _catalog_market(url: str, hint: dict[str, str] | None = None) -> tuple[str, 
             market_locale = re.search(r"/(?:[a-z]{2})-([a-z]{2})(?:/|$)", urlsplit(url).path.lower())
             if region == "Europe" and market_locale and market_locale.group(1) == "be":
                 region = "Belgique"
+            elif currency == "PLN" and region == "Europe":
+                region = "Pologne"
             return currency, _CATALOG_CURRENCIES[currency][0], region or _CATALOG_CURRENCIES[currency][1]
     parts = urlsplit(url)
     path = parts.path.lower()
@@ -1151,13 +1532,13 @@ def discover_catalog_sources(query: str, configured_sources: list[dict[str, Any]
         base_url = validate_catalog_url(value)
         name = urlsplit(base_url).hostname or "Catalogue"
     else:
-        normalized = re.sub(r"[^a-z0-9]+", " ", value.casefold()).strip()
-        known_key = next((key for key in CATALOG_DISCOVERY_SEEDS
-                          if normalized == re.sub(r"[^a-z0-9]+", " ", key)
-                          or normalized.startswith(re.sub(r"[^a-z0-9]+", " ", key) + " ")), "")
+        normalized = _catalog_brand_key(value)
+        known_key = next((key for key in sorted(CATALOG_BRAND_PROFILES, key=len, reverse=True)
+                          if normalized == key or normalized.startswith(key + " ")), "")
+        known_profile = CATALOG_BRAND_PROFILES.get(known_key)
         configured = None
         for item in configured_sources or []:
-            source_name = re.sub(r"[^a-z0-9]+", " ", str(item.get("name") or "").casefold()).strip()
+            source_name = _catalog_brand_key(str(item.get("name") or ""))
             if source_name and (normalized in source_name or source_name in normalized):
                 configured = item
                 break
@@ -1165,17 +1546,23 @@ def discover_catalog_sources(query: str, configured_sources: list[dict[str, Any]
             base_url = validate_catalog_url(str(configured["url"]))
             hint = {key: str(configured.get(key) or "") for key in ("currency", "region")}
             name = str(configured.get("name") or value)
-        elif known_key:
-            hint = CATALOG_DISCOVERY_SEEDS[known_key]
-            base_url = validate_catalog_url(hint["url"])
-            name = hint["name"]
+        elif known_profile and known_profile.get("url"):
+            hint = {key: str(known_profile.get(key) or "") for key in ("currency", "region")}
+            base_url = validate_catalog_url(str(known_profile["url"]))
+            name = str(known_profile["name"])
+        elif known_profile:
+            raise ValueError(
+                f"{known_profile['name']} est reconnu, mais nous n’avons pas encore confirmé de flux public automatisable pour sa boutique. "
+                "Collez l’URL HTTPS publique d’une collection ou d’une fiche produit. Les formats pris en charge comprennent "
+                "Shopify, la Store API publique WooCommerce, eSUN/Magento, ArianePlast/PrestaShop et les fiches Schema.org."
+            )
         else:
-            raise ValueError("Cette marque n’est pas encore reconnue. Collez l’URL HTTPS publique de sa page catalogue.")
+            raise ValueError("Cette marque n’est pas dans la liste reconnue. Collez l’URL HTTPS publique de sa page catalogue.")
 
     parts = urlsplit(base_url)
     root = urlunsplit((parts.scheme, parts.netloc, "/", "", ""))
     candidate_urls: list[str] = []
-    if re.search(r"/(?:collections|products)/", parts.path, re.I) or parts.hostname in {
+    if _is_catalog_collection_path(parts.path) or _is_catalog_product_path(parts.path) or parts.hostname in {
         "eu.esun3d.com", "www.arianeplast.com", "arianeplast.com"
     }:
         candidate_urls.append(urlunsplit((parts.scheme, parts.netloc, parts.path, "", "")))
@@ -1194,16 +1581,18 @@ def discover_catalog_sources(query: str, configured_sources: list[dict[str, Any]
     sitemap_candidates: list[str] = []
     for candidate in paths:
         path = urlsplit(candidate).path.lower()
-        if not re.search(r"/(?:collections|products)/", path, re.I) or not any(term in path for term in terms):
+        if not (_is_catalog_collection_path(path) or _is_catalog_product_path(path)) or not any(term in path for term in terms):
             continue
         normalized = urlunsplit((urlsplit(candidate).scheme, urlsplit(candidate).netloc, urlsplit(candidate).path, "", ""))
         if normalized not in candidate_urls and normalized not in sitemap_candidates:
             sitemap_candidates.append(normalized)
     # Collections provide broader coverage; individual product pages can fill gaps
     # when a manufacturer keeps products such as PETG Basic outside the main range.
-    collections = sorted((item for item in sitemap_candidates if "/collections/" in urlsplit(item).path), key=str.casefold)[:1]
-    products = sorted((item for item in sitemap_candidates if "/products/" in urlsplit(item).path),
-                      key=lambda item: ("petg-basic" not in urlsplit(item).path.lower(), item.casefold()))[:5]
+    collections = sorted((item for item in sitemap_candidates if _is_catalog_collection_path(urlsplit(item).path)), key=str.casefold)[:1]
+    products = sorted(
+        (item for item in sitemap_candidates if _is_catalog_product_path(urlsplit(item).path)),
+        key=lambda item: ("petg-basic" not in urlsplit(item).path.lower(), item.casefold()),
+    )[:5]
     candidate_urls = list(dict.fromkeys(candidate_urls + collections + products))[:7]
     candidates: list[dict[str, Any]] = []
     errors = list(sitemap_errors)
@@ -1217,13 +1606,15 @@ def discover_catalog_sources(query: str, configured_sources: list[dict[str, Any]
         return (product_parts.hostname or "").lower(), product_path
 
     for index, candidate_url in enumerate([] if retry_after_seconds else candidate_urls):
-        kind = "product" if "/products/" in urlsplit(candidate_url).path else "collection"
+        kind = "product" if _is_catalog_product_path(urlsplit(candidate_url).path) else "collection"
         if kind == "product" and product_identity(candidate_url) in covered_products:
             continue
         candidate_id = f"catalog-preview-{index + 1}"
         try:
-            preview = refresh_bambu(candidate_url, name, candidate_id)
-            currency, symbol, region = _catalog_market(candidate_url, hint)
+            preview = refresh_catalog_source(candidate_url, name, candidate_id)
+            currency_hint = str(preview.get("currency") or (hint or {}).get("currency") or "")
+            market_hint = {**(hint or {}), "currency": currency_hint}
+            currency, symbol, region = _catalog_market(candidate_url, market_hint)
             if kind == "collection":
                 covered_products.update(product_identity(str(product.get("url") or ""))
                                         for product in preview.get("products", []) if product.get("url"))

@@ -2,6 +2,16 @@
 
 Les images suivent le versionnage sémantique. Les notes de chaque version sont reprises dans une Release GitHub et restent consignées ici.
 
+## [0.6.2] - 2026-12-03
+
+### Amélioré
+
+- La recherche de catalogues reconnaît désormais les 41 marques demandées. Des liens de boutique officiels sont préremplis pour Bambu Lab, SUNLU, eSUN, Polymaker (y compris Panchroma), Overture, Hatchbox, Eryone, Geeetech, JAYO, Creality, ELEGOO, Anycubic, Flashforge, Raise3D, Fillamentum, ArianePlast, Recreus, 3DXTech, Protopasta, Amolen, Cookiecad, Fiberlogy, Francofil, Nanovia, Prusament, UltiMaker, Zortrax, FormFutura, ColorFabb, Spectrum, Rosa3D, Extrudr, MatterHackers, NinjaTek et igus.
+- Des adaptateurs WooCommerce publics prennent en charge Fiberlogy, Francofil et Nanovia, avec lecture paginée des produits et variantes, extraction des prix/devise et du poids, et filtre des granulés et consommables hors filament.
+- Une détection WooCommerce générique et une lecture de secours des offres Schema.org élargissent la prise en charge quand une boutique ne propose pas de flux Shopify, eSUN/Magento ou ArianePlast/PrestaShop.
+- La devise PLN est disponible pour les prix d’achat de catalogues et convertie en EUR avec les taux BCE; elle n’est pas ajoutée aux devis ni factures.
+- Les autres marques reconnues ne sont plus confondues avec une saisie inconnue : l’assistant demande une URL publique lorsqu’aucun profil de boutique fiable n’est préconfiguré et rappelle les plateformes d’import prises en charge.
+
 ## [0.6.1] - 2026-12-03
 
 ### Ajouté

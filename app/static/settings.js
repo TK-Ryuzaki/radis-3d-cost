@@ -81,7 +81,7 @@ function renderCatalogs() {
     const region = field('Marché / région', source.region || ''); region.input.classList.add('catalog-region'); region.input.placeholder='Europe, Belgique, États-Unis…';
     const currency = document.createElement('label'); currency.textContent = 'Devise des prix';
     const currencySelect = document.createElement('select');
-    for (const [value, label] of [['', 'À confirmer'], ['EUR', 'EUR (€)'], ['USD', 'USD ($)'], ['GBP', 'GBP (£)'], ['CHF', 'CHF'], ['CAD', 'CAD (CA$)'], ['AUD', 'AUD (AU$)'], ['JPY', 'JPY (¥)']]) {
+    for (const [value, label] of [['', 'Auto / À confirmer'], ['EUR', 'EUR (€)'], ['USD', 'USD ($)'], ['GBP', 'GBP (£)'], ['CHF', 'CHF'], ['CAD', 'CAD (CA$)'], ['AUD', 'AUD (AU$)'], ['JPY', 'JPY (¥)'], ['PLN', 'PLN (zł)']]) {
       const option = document.createElement('option'); option.value = value; option.textContent = label; currencySelect.append(option);
     }
     currencySelect.value = source.currency === '' ? '' : (source.currency || 'EUR'); currency.append(currencySelect);
@@ -108,7 +108,7 @@ function renderCatalogDiscoveryResults(result) {
     const kindLabel=candidate.kind==='product'?(en?'Product page':'Fiche produit'):(en?'Collection':'Collection');
     heading.textContent = `${candidate.name || 'Catalogue'} · ${kindLabel}${itemLabel?` · ${itemLabel}`:''}`;
     const url = document.createElement('code'); url.className = 'catalog-discovery-url'; url.textContent = candidate.url || '';
-    const regionNames=en?{'Belgique':'Belgium','États-Unis':'United States','Royaume-Uni':'United Kingdom','Suisse':'Switzerland','Canada':'Canada','Australie':'Australia','Japon':'Japan','À confirmer':'To confirm'}:{};
+    const regionNames=en?{'Belgique':'Belgium','États-Unis':'United States','Royaume-Uni':'United Kingdom','Suisse':'Switzerland','Canada':'Canada','Australie':'Australia','Japon':'Japan','Pologne':'Poland','À confirmer':'To confirm'}:{};
     const market=regionNames[candidate.region]||candidate.region||(en?'market to confirm':'marché à confirmer');
     const details = document.createElement('p'); details.textContent = `${Number(candidate.references || 0)} ${en ? 'priced references' : 'références tarifées'} · ${candidate.currency ? `${candidate.currency} (${candidate.currency_symbol || candidate.currency})` : (en ? 'currency to confirm' : 'devise à confirmer')} · ${market}`;
     const add = document.createElement('button'); add.type = 'button'; add.className = 'button button-light'; add.textContent = en ? 'Add this source' : 'Ajouter cette source';
@@ -634,7 +634,7 @@ function applyLocale(language) {
     'Calculateur impression 3D':'3D Printing Cost Calculator','Aperçu du logo':'Logo preview','Aperçu du favicon':'Favicon preview',
     'Laisser vide pour conserver':'Leave blank to keep the saved value.',
     'USD — Dollar américain':'USD — US dollar','GBP — Livre sterling':'GBP — Pound sterling','CHF — Franc suisse':'CHF — Swiss franc',
-    'CAD — Dollar canadien':'CAD — Canadian dollar','AUD — Dollar australien':'AUD — Australian dollar','JPY — Yen japonais':'JPY — Japanese yen',
+    'CAD — Dollar canadien':'CAD — Canadian dollar','AUD — Dollar australien':'AUD — Australian dollar','JPY — Yen japonais':'JPY — Japanese yen','Pologne':'Poland','Auto / À confirmer':'Auto / To confirm',
     'Valeurs utilisées par défaut pour les nouveaux devis et le calculateur.':'Defaults for new quotes and the calculator.',
     'Coordonnées imprimées sur les nouvelles factures. Le nom légal et l’adresse sont requis pour émettre une facture.':'Details printed on new invoices. The legal name and address are required to issue an invoice.',
     'Logo, titres et favicon affichés sur les pages et documents.':'Logo, titles and favicon displayed on pages and documents.',

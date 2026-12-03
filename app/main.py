@@ -50,7 +50,7 @@ from .pricing import calculate, prepare_calculation_inputs
 from .database import CURRENT_SCHEMA_VERSION, DatabaseLock, connect_database, current_connection, initialize_database, read_persisted_document, read_persisted_state, write_persisted_state
 from .jobs import background_job_history, background_job_status, enqueue_background_task, redis_connection, retry_background_job
 from .sources import (CatalogRateLimitedError, discover_catalog_sources, normalize_esun_url,
-                      now_iso, refresh_bambu, refresh_creg, refresh_currency_rates, validate_catalog_url)
+                      now_iso, refresh_catalog_source, refresh_creg, refresh_currency_rates, validate_catalog_url)
 from .auth import (authenticate_and_create_session, audit_event, authentik_user,
                    current_auth_context, external_login_profile, local_users, normalize_roles, normalize_username,
                    record_external_login, revoke_session)
@@ -529,8 +529,11 @@ def refresh_sources(source_ids: list[str] | None = None) -> dict[str, Any]:
         record_progress(f"{source_name} : actualisation en cours.", source_id)
         LOGGER.info("Catalogue %s: actualisation démarrée (%s)", source_name, source.get("url", ""))
         try:
-            fresh = refresh_bambu(source_url=source["url"], source_name=source_name, source_id=source_id)
-            currency = str(source.get("currency") or "EUR").upper()
+            fresh = refresh_catalog_source(source_url=source["url"], source_name=source_name, source_id=source_id)
+            currency = str(fresh.get("currency") or source.get("currency") or "").upper()
+            if not currency:
+                raise ValueError(f"Devise non détectée pour {source_name}; choisissez-la dans Paramètres avant d’actualiser ce catalogue.")
+            source["currency"] = currency
             if currency != "EUR":
                 rate = float(current_currency_rates.get(currency) or 0)
                 if not math.isfinite(rate) or rate <= 0:
@@ -1863,7 +1866,7 @@ def save_settings(payload: dict[str, Any]) -> dict[str, str]:
                 raise ValueError("Chaque catalogue doit avoir un nom et une URL.")
             source["url"] = validate_catalog_url(normalize_esun_url(source["url"]))
             source["currency"] = str(source.get("currency", "EUR")).strip().upper()
-            if source["currency"] not in {"EUR", "USD", "GBP", "CHF", "CAD", "AUD", "JPY"}:
+            if source["currency"] not in {"", "EUR", "USD", "GBP", "CHF", "CAD", "AUD", "JPY", "PLN"}:
                 raise ValueError("Choisissez la devise utilisée par les prix de ce catalogue.")
             source["region"] = str(source.get("region") or "").strip()[:80]
             if not source.get("id"):
