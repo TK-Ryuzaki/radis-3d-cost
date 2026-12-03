@@ -249,10 +249,15 @@ def retry_background_job(job_id: str) -> tuple[Job, bool]:
     unique_key = ""
     if task_kind == "catalog-discovery" and task_args and isinstance(task_args[0], str):
         unique_key = hashlib.sha256(task_args[0].casefold().encode("utf-8")).hexdigest()[:32]
-    job, already_active = enqueue_background_task(
-        str(definition["task_path"]), task_kind, int(definition["timeout"]),
-        unique_key=unique_key, task_args=task_args
-    )
+    if unique_key or task_args:
+        job, already_active = enqueue_background_task(
+            str(definition["task_path"]), task_kind, int(definition["timeout"]),
+            unique_key=unique_key, task_args=task_args
+        )
+    else:
+        job, already_active = enqueue_background_task(
+            str(definition["task_path"]), task_kind, int(definition["timeout"])
+        )
     job.meta["retry_of"] = previous.id
     job.save_meta()
     return job, already_active

@@ -26,6 +26,7 @@ UA = "RADIS-3D-Cost/0.1 (catalogue and public tariff refresh)"
 REGIONS = {"Belgique": 0, "Flandre": 1, "Bruxelles": 2, "Wallonie": 3}
 LOGGER = logging.getLogger(__name__)
 HTTP_429_MAX_DELAY_SECONDS = 24 * 60 * 60
+HTTP_429_MAX_INLINE_WAIT_SECONDS = 60
 
 
 class CatalogRateLimitedError(ValueError):
@@ -73,7 +74,7 @@ def _safe_get(
         _assert_public_https(current)
         response = session.get(current, params=params, timeout=timeout, allow_redirects=False, stream=True)
         if response.status_code == 429:
-            delay = _retry_after_seconds(response, 0)
+            delay = _worker_rate_limit_delay(response)
             host = urlsplit(current).hostname or "source"
             LOGGER.warning("HTTP 429 pour %s; reprise différée de %.1f s", host, delay)
             response.close()
@@ -101,10 +102,10 @@ def _safe_get(
     raise ValueError("Trop de redirections lors du chargement du catalogue.")
 
 
-def _retry_after_seconds(response: requests.Response, attempt: int) -> float:
+def _parse_retry_after(response: requests.Response, attempt: int) -> float:
     raw_delay = response.headers.get("Retry-After", "").strip()
     if not raw_delay:
-        delay = 300.0 * (2 ** attempt)
+        delay = float(2 ** (attempt + 1))
     else:
         try:
             delay = float(raw_delay)
@@ -117,8 +118,24 @@ def _retry_after_seconds(response: requests.Response, attempt: int) -> float:
             except (TypeError, ValueError, OverflowError):
                 delay = 300.0 * (2 ** attempt)
     if not math.isfinite(delay):
-        delay = 300.0 * (2 ** attempt)
+        delay = float(2 ** (attempt + 1))
     return max(1.0, min(delay, HTTP_429_MAX_DELAY_SECONDS))
+
+
+def _retry_after_seconds(response: requests.Response, attempt: int) -> float | None:
+    """Return a short retry interval, or None when an inline retry is too soon."""
+    delay = _parse_retry_after(response, attempt)
+    if delay > HTTP_429_MAX_INLINE_WAIT_SECONDS:
+        return None
+    return delay
+
+
+def _worker_rate_limit_delay(response: requests.Response) -> float:
+    """Resolve Retry-After for the worker without sleeping in the request thread."""
+    if not response.headers.get("Retry-After", "").strip():
+        return 300.0
+    short_delay = _retry_after_seconds(response, 0)
+    return short_delay if short_delay is not None else _parse_retry_after(response, 0)
 
 
 def parse_currency_rates(xml_content: bytes, source: str) -> dict[str, Any]:
