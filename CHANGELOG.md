@@ -2,6 +2,15 @@
 
 Les images suivent le versionnage sémantique. Les notes de chaque version sont reprises dans une Release GitHub et restent consignées ici.
 
+## [0.6.3] - 2026-12-03
+
+### Corrigé
+
+- Prusament est importé depuis son API GraphQL publique avec pagination; les références reconnues enregistrent leur poids, prix EUR, couleur et disponibilité.
+- UltiMaker utilise son API Magento GraphQL publique et importe les filaments et variantes tarifés avec SKU, devise et poids indiqué sur les fiches.
+- ColorFabb utilise les pages Magento publiques paginées, y compris les prix, tailles de bobine, SKU et disponibilités des variantes configurables. L’import ne fait pas une requête supplémentaire par produit.
+- Les réponses HTTP 429 des API GraphQL suivent la même reprise différée par le worker que les autres catalogues; le dernier catalogue valide est conservé pendant l’attente.
+
 ## [0.6.2] - 2026-12-03
 
 ### Amélioré
