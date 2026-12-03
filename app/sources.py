@@ -15,7 +15,7 @@ from html.parser import HTMLParser
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, quote, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qs, quote, urlencode, urljoin, urlsplit, urlunsplit
 
 import pdfplumber
 import requests
@@ -100,6 +100,52 @@ def _safe_get(
         response.close()
         current = urljoin(response.url, response.headers["Location"])
     raise ValueError("Trop de redirections lors du chargement du catalogue.")
+
+
+def _safe_post_json(
+    session: requests.Session,
+    url: str,
+    payload: dict[str, Any],
+    *,
+    timeout: int = 35,
+    max_bytes: int = 8 * 1024 * 1024,
+) -> dict[str, Any]:
+    """POST bounded JSON only to the validated source host, respecting HTTP 429."""
+    _assert_public_https(url)
+    response = session.post(
+        url, json=payload, timeout=timeout, allow_redirects=False, stream=True,
+        headers={"Accept": "application/json", "Content-Type": "application/json"},
+    )
+    try:
+        if response.status_code == 429:
+            delay = _worker_rate_limit_delay(response)
+            host = urlsplit(url).hostname or "source"
+            LOGGER.warning("HTTP 429 pour %s; reprise différée de %.1f s", host, delay)
+            raise CatalogRateLimitedError(
+                f"Le fournisseur limite temporairement les requêtes (HTTP 429); nouvelle tentative après {int(delay)} s.",
+                delay,
+            )
+        if 300 <= response.status_code < 400:
+            raise ValueError("L’API JSON redirige la requête; vérifiez l’URL publique de la source.")
+        declared = response.headers.get("Content-Length")
+        if declared and declared.isdigit() and int(declared) > max_bytes:
+            raise ValueError("La réponse JSON de la source dépasse la limite autorisée.")
+        body = bytearray()
+        for chunk in response.iter_content(64 * 1024):
+            body.extend(chunk)
+            if len(body) > max_bytes:
+                raise ValueError("La réponse JSON de la source dépasse la limite autorisée.")
+        response._content = bytes(body)
+        response._content_consumed = True
+        response.raise_for_status()
+        result = response.json()
+        if not isinstance(result, dict):
+            raise ValueError("L’API de la boutique a renvoyé un format JSON inattendu.")
+        return result
+    except requests.exceptions.JSONDecodeError as exc:
+        raise ValueError("L’API de la boutique n’a pas renvoyé de JSON lisible.") from exc
+    finally:
+        response.close()
 
 
 def _parse_retry_after(response: requests.Response, attempt: int) -> float:
@@ -413,6 +459,109 @@ class _ArianeProductParser(HTMLParser):
             self._card["price_parts"].append(data)
 
 
+class _ColorFabbMagentoParser(HTMLParser):
+    """Read Magento product cards and their public configurable-product JSON."""
+
+    VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.products: list[dict[str, Any]] = []
+        self.page_links: list[str] = []
+        self.currency = ""
+        self._card: dict[str, Any] | None = None
+        self._card_depth = 0
+        self._anchor_capture = False
+        self._anchor_parts: list[str] = []
+        self._script_capture = False
+        self._script_parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        values = dict(attrs)
+        classes = set((values.get("class") or "").split())
+        href = str(values.get("href") or "")
+        if tag == "meta":
+            key = str(values.get("property") or values.get("name") or "").lower()
+            if key in {"product:price:currency", "og:price:currency"} and values.get("content"):
+                self.currency = str(values["content"]).upper()
+        if tag == "a" and re.search(r"[?&]p=\d+(?:&|$)", href, re.I):
+            self.page_links.append(href)
+
+        is_card = tag == "li" and "product-item" in classes and self._card is None
+        if is_card:
+            self._card = {
+                "name_parts": [], "href": "", "image_alt": "", "sku": "", "product_id": "",
+                "price_incl": None, "price_excl": None, "config_scripts": [], "text_parts": [],
+            }
+            self._card_depth = 1
+        elif self._card is not None and tag not in self.VOID_TAGS:
+            self._card_depth += 1
+
+        if self._card is None:
+            return
+        if values.get("data-product-sku") and not self._card["sku"]:
+            self._card["sku"] = str(values["data-product-sku"])
+        if values.get("data-product-id") and not self._card["product_id"]:
+            self._card["product_id"] = str(values["data-product-id"])
+        if tag == "img" and values.get("alt") and not self._card["image_alt"]:
+            self._card["image_alt"] = str(values["alt"])
+        if tag == "a" and "product-item-link" in classes:
+            self._card["href"] = href
+            self._anchor_capture = True
+            self._anchor_parts = []
+        amount = values.get("data-price-amount")
+        if amount is not None:
+            label = str(values.get("data-label") or "").casefold()
+            class_text = str(values.get("class") or "").casefold()
+            if "incl" in label or "including-tax" in class_text:
+                self._card["price_incl"] = str(amount)
+            elif "excl" in label or "excluding-tax" in class_text:
+                self._card["price_excl"] = str(amount)
+        if tag == "script" and "text/x-magento-init" in str(values.get("type") or "").lower():
+            self._script_capture = True
+            self._script_parts = []
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "script" and self._script_capture:
+            if self._card is not None and self._script_parts:
+                self._card["config_scripts"].append("".join(self._script_parts))
+            self._script_capture = False
+            self._script_parts = []
+        if tag == "a" and self._anchor_capture:
+            if self._card is not None:
+                self._card["name_parts"] = self._anchor_parts[:]
+            self._anchor_capture = False
+            self._anchor_parts = []
+        if self._card is None or tag in self.VOID_TAGS:
+            return
+        if tag == "li" and self._card_depth == 1:
+            name = " ".join(" ".join(self._card["name_parts"]).split())
+            self._card["name"] = name or self._card["image_alt"]
+            if self._card["name"] and self._card["href"]:
+                self.products.append(self._card)
+            self._card = None
+            self._card_depth = 0
+            self._anchor_capture = False
+            self._script_capture = False
+        else:
+            self._card_depth -= 1
+
+    def handle_data(self, data: str) -> None:
+        if self._script_capture:
+            self._script_parts.append(data)
+        if self._anchor_capture:
+            self._anchor_parts.append(data)
+        if self._card is not None and not self._script_capture:
+            self._card["text_parts"].append(data)
+        if self._card is not None and not self._script_capture and not self.currency:
+            if "€" in data:
+                self.currency = "EUR"
+            elif "£" in data:
+                self.currency = "GBP"
+            elif "US$" in data or "USD" in data:
+                self.currency = "USD"
+
+
 def _magento_json_configs(script_contents: list[str]) -> list[dict[str, Any]]:
     configs: list[dict[str, Any]] = []
 
@@ -481,6 +630,423 @@ def _ariane_weight(value: str) -> float | None:
 def _catalog_material(title: str) -> str:
     match = re.search(r"(?<![A-Z0-9])(?:E)?(PET-G|PETG|PCTG|PLA|ABS|ASA|TPU|PVA|PA(?:\d+)?|PC|HIPS|NYLON|PVB|PEEK)(?![A-Z])", title, re.I)
     return match.group(1).upper().replace("PET-G", "PETG") if match else "Filament"
+
+
+def _catalog_weight_g(text: str) -> float | None:
+    weight = _esun_weight(text)
+    if weight is not None:
+        return weight
+    match = re.search(r"(?<![\d.,])(\d+(?:[.,]\d+)?)\s*(kg|grams?|gr|g)\b", text, re.I)
+    if not match:
+        return None
+    amount = float(match.group(1).replace(",", "."))
+    return round(amount * (1000 if match.group(2).casefold() == "kg" else 1), 1)
+
+
+def _catalog_format(text: str) -> str:
+    if re.search(r"refil|refill|recharge", text, re.I):
+        return "Recharge"
+    if re.search(r"sample|échantillon|echantillon", text, re.I):
+        return "Échantillon"
+    return "Bobine"
+
+
+PRUSA_CATALOG_QUERY = """query RadisPrusamentCategory($urlSlug: String!, $first: Int!, $afterCursor: String, $currency: String!, $country: String!) {
+  category(urlSlug: $urlSlug) {
+    id
+    name
+    products(first: $first, after: $afterCursor) {
+      totalCount
+      pageInfo { endCursor }
+      edges {
+        node {
+          __typename
+          uuid
+          slug
+          name
+          inStock
+          availability { name }
+          price(priceOptionInput: { currencyCode: $currency, vatCountryCode: $country }) {
+            priceWithVat
+            priceWithoutVat
+          }
+          parameters {
+            name
+            ... on ColorParameter { values { text } }
+          }
+        }
+      }
+    }
+  }
+}"""
+
+
+def refresh_prusament(source_url: str, source_name: str, source_id: str) -> dict[str, Any]:
+    """Import Prusa's public GraphQL category pages, including cursor pagination."""
+    base = validate_catalog_url(source_url)
+    parts = urlsplit(base)
+    url_slug = parts.path.lstrip("/")
+    if not url_slug.endswith("/"):
+        url_slug += "/"
+    graphql_url = urlunsplit((parts.scheme, parts.netloc, "/graphql/", "", ""))
+    session = requests.Session()
+    session.headers.update({
+        "User-Agent": UA, "Origin": f"{parts.scheme}://{parts.netloc}",
+        "Referer": base, "Accept-Language": "en-BE,en;q=0.8", "Accept": "application/json",
+    })
+    records: list[dict[str, Any]] = []
+    seen_cursors: set[str] = set()
+    cursor: str | None = None
+    total_count: int | None = None
+    page_size = 100
+    max_pages = 30
+    for page in range(max_pages):
+        payload = _safe_post_json(session, graphql_url, {
+            "query": PRUSA_CATALOG_QUERY,
+            "variables": {
+                "urlSlug": url_slug, "first": page_size, "afterCursor": cursor,
+                "currency": "EUR", "country": "BE",
+            },
+        })
+        errors = payload.get("errors")
+        if errors:
+            message = "; ".join(str(item.get("message") or "GraphQL error") for item in errors if isinstance(item, dict))
+            raise ValueError(f"API GraphQL publique Prusa : {message[:400] or 'requête refusée'}.")
+        category = (payload.get("data") or {}).get("category") or {}
+        connection = category.get("products") or {}
+        if total_count is None:
+            try:
+                total_count = int(connection.get("totalCount") or 0)
+            except (TypeError, ValueError):
+                total_count = 0
+        edges = connection.get("edges") if isinstance(connection.get("edges"), list) else []
+        if not edges and not records:
+            raise ValueError("La catégorie Prusa répond, mais ne contient pas de références publiques.")
+        for edge in edges:
+            node = edge.get("node") if isinstance(edge, dict) else None
+            if not isinstance(node, dict):
+                continue
+            title = str(node.get("name") or node.get("defaultName") or "").strip()
+            combined = f"{title} {node.get('slug') or ''}"
+            if not title or re.search(r"\b(resin|printer|nozzle|accessor(?:y|ies))\b", combined, re.I):
+                continue
+            if not re.search(r"\b(filament|pla|pet\s*[- ]?g|petg|abs|asa|tpu|pva|nylon|pc|peek|pvb|hips)\b", combined, re.I):
+                continue
+            weight = _catalog_weight_g(combined)
+            price_data = node.get("price") if isinstance(node.get("price"), dict) else {}
+            try:
+                price = float(str(price_data.get("priceWithVat") or "").replace(",", "."))
+            except (TypeError, ValueError):
+                continue
+            if weight is None or not math.isfinite(price) or price <= 0:
+                continue
+            product_slug = str(node.get("slug") or "")
+            product_url = urljoin(f"{parts.scheme}://{parts.netloc}/", product_slug)
+            uuid = str(node.get("uuid") or "")
+            parameters = node.get("parameters") if isinstance(node.get("parameters"), list) else []
+            color = next((str(value.get("text") or "").strip()
+                          for parameter in parameters if isinstance(parameter, dict)
+                          and "color" in str(parameter.get("name") or "").casefold()
+                          for value in (parameter.get("values") or []) if isinstance(value, dict)
+                          and value.get("text")), "Coloris variables")
+            available = bool(node.get("inStock"))
+            records.append({
+                "key": f"{source_id}:{uuid or product_slug}", "source_id": source_id,
+                "brand": re.sub(r"\s+(?:EU|Europe|Belgium|Belgique)$", "", source_name, flags=re.I).strip() or "Prusament",
+                "material": _catalog_material(title), "product": title, "sku": "", "color": color,
+                "format": _catalog_format(title), "weight_g": weight,
+                "price_eur": round(price, 2), "compare_at_price_eur": None,
+                "available": available, "url": product_url,
+                "fetched_at": now_iso(), "source": source_name,
+            })
+        page_info = connection.get("pageInfo") if isinstance(connection.get("pageInfo"), dict) else {}
+        next_cursor = str(page_info.get("endCursor") or "")
+        if not next_cursor or next_cursor == cursor or next_cursor in seen_cursors:
+            break
+        if total_count and len(edges) < page_size:
+            break
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+        if total_count and len(seen_cursors) * page_size >= total_count:
+            break
+        if page + 1 >= max_pages:
+            raise ValueError(f"Le catalogue Prusa dépasse la limite de sécurité de {max_pages * page_size} références par actualisation.")
+        time.sleep(0.25)
+    if not records:
+        raise ValueError("La catégorie Prusa ne publie aucune référence de filament avec prix et poids exploitables.")
+    records = _dedupe_catalog_records(records)
+    return {"products": records, "source": base, "fetched_at": now_iso(), "status": "ok",
+            "count": len(records), "currency": "EUR"}
+
+
+ULTIMAKER_CATALOG_QUERY = """query RadisUltiMakerProducts($search: String!, $pageSize: Int!, $currentPage: Int!) {
+  products(search: $search, pageSize: $pageSize, currentPage: $currentPage) {
+    total_count
+    page_info { current_page page_size total_pages }
+    items {
+      __typename
+      name
+      sku
+      url_key
+      stock_status
+      categories { name }
+      price_range { minimum_price { final_price { value currency } regular_price { value currency } } }
+      ... on PhysicalProductInterface { weight }
+      ... on ConfigurableProduct {
+        variants {
+          attributes { label code value_index }
+          product {
+            __typename name sku url_key stock_status categories { name }
+            price_range { minimum_price { final_price { value currency } regular_price { value currency } } }
+            ... on PhysicalProductInterface { weight }
+          }
+        }
+      }
+    }
+  }
+}"""
+
+
+def refresh_ultimaker(source_url: str, source_name: str, source_id: str) -> dict[str, Any]:
+    """Read UltiMaker/MakerBot's public Magento GraphQL product search."""
+    base = validate_catalog_url(source_url)
+    parts = urlsplit(base)
+    endpoint = urlunsplit((parts.scheme, parts.netloc, "/graphql", "", ""))
+    session = requests.Session()
+    session.headers.update({"User-Agent": UA, "Accept-Language": "en-US,en;q=0.8", "Accept": "application/json"})
+    rows: list[dict[str, Any]] = []
+    total_pages = 1
+    total_count = 0
+    for page in range(1, 21):
+        payload = _safe_post_json(session, endpoint, {
+            "query": ULTIMAKER_CATALOG_QUERY,
+            "variables": {"search": "filament", "pageSize": 100, "currentPage": page},
+        })
+        errors = payload.get("errors")
+        if errors:
+            message = "; ".join(str(item.get("message") or "GraphQL error") for item in errors if isinstance(item, dict))
+            raise ValueError(f"API Magento GraphQL UltiMaker : {message[:400] or 'requête refusée'}.")
+        connection = (payload.get("data") or {}).get("products") or {}
+        info = connection.get("page_info") if isinstance(connection.get("page_info"), dict) else {}
+        try:
+            total_count = int(connection.get("total_count") or total_count)
+            total_pages = max(1, min(int(info.get("total_pages") or 1), 20))
+        except (TypeError, ValueError):
+            total_pages = 1
+        items = connection.get("items") if isinstance(connection.get("items"), list) else []
+        rows.extend(item for item in items if isinstance(item, dict))
+        if page >= total_pages or len(items) < 100:
+            break
+        if page == 20:
+            raise ValueError("Le catalogue UltiMaker dépasse la limite de sécurité de 2 000 références par actualisation.")
+        time.sleep(0.25)
+
+    records: list[dict[str, Any]] = []
+    currencies: set[str] = set()
+    material_pattern = re.compile(r"(?<![A-Z0-9])(?:PLA|PET\s*[- ]?G|PETG|PCTG|ABS|ASA|TPU|PVA|PA(?:\d+)?|NYLON|PC|PPS|PEEK|HIPS|PVB)(?![A-Z])", re.I)
+
+    def append_product(parent: dict[str, Any], product: dict[str, Any], attribute_values: list[dict[str, Any]] | None = None) -> None:
+        title = str(product.get("name") or parent.get("name") or "").strip()
+        categories = product.get("categories") if isinstance(product.get("categories"), list) else parent.get("categories", [])
+        category_text = " ".join(str(item.get("name") or "") for item in categories if isinstance(item, dict))
+        searchable = f"{title} {category_text}"
+        if (not title or not any("material" in str(item.get("name") or "").casefold() for item in categories if isinstance(item, dict))
+                or not material_pattern.search(searchable) and "filament" not in title.casefold()
+                or re.search(r"\b(filament maker|cleaning|printer|nozzle|accessor(?:y|ies)|\d+\s*[- ]?pack|bundle)\b", title, re.I)):
+            return
+        weight = _catalog_weight_g(title)
+        if weight is None:
+            weight = _catalog_weight_g(str(parent.get("name") or ""))
+        if weight is None:
+            return
+        price_range = product.get("price_range") if isinstance(product.get("price_range"), dict) else parent.get("price_range", {})
+        minimum = price_range.get("minimum_price") if isinstance(price_range, dict) else {}
+        minimum = minimum if isinstance(minimum, dict) else {}
+        final = minimum.get("final_price") if isinstance(minimum.get("final_price"), dict) else {}
+        regular = minimum.get("regular_price") if isinstance(minimum.get("regular_price"), dict) else {}
+        try:
+            price = float(final.get("value"))
+        except (TypeError, ValueError):
+            return
+        currency = str(final.get("currency") or regular.get("currency") or "").upper()
+        if currency:
+            currencies.add(currency)
+        if not math.isfinite(price) or price <= 0:
+            return
+        try:
+            compare = float(regular.get("value"))
+        except (TypeError, ValueError):
+            compare = None
+        if compare is None or not math.isfinite(compare) or compare <= price:
+            compare = None
+        attributes = attribute_values or []
+        color = next((str(item.get("label") or "").strip() for item in attributes
+                      if isinstance(item, dict) and any(mark in str(item.get("code") or item.get("label") or "").casefold()
+                                                         for mark in ("color", "colour", "farbe"))
+                      and item.get("label")), "Coloris variables")
+        sku = str(product.get("sku") or parent.get("sku") or "").strip()
+        url_key = str(product.get("url_key") or parent.get("url_key") or "").strip()
+        product_url = urljoin(f"{parts.scheme}://{parts.netloc}/", url_key) if url_key else base
+        identity = sku or url_key or title
+        records.append({
+            "key": f"{source_id}:{identity}", "source_id": source_id,
+            "brand": source_name, "material": _catalog_material(searchable), "product": title,
+            "sku": sku, "color": color, "format": _catalog_format(searchable), "weight_g": weight,
+            "price_eur": round(price, 2), "compare_at_price_eur": round(compare, 2) if compare else None,
+            "available": str(product.get("stock_status") or parent.get("stock_status") or "").upper() == "IN_STOCK",
+            "url": product_url, "fetched_at": now_iso(), "source": source_name,
+        })
+
+    for product in rows:
+        variants = product.get("variants") if isinstance(product.get("variants"), list) else []
+        if variants:
+            for variant in variants:
+                if isinstance(variant, dict) and isinstance(variant.get("product"), dict):
+                    append_product(product, variant["product"], variant.get("attributes"))
+        else:
+            append_product(product, product)
+    if not records:
+        raise ValueError(f"L’API Magento UltiMaker annonce {total_count} produits, mais aucun filament avec poids et prix exploitables n’a été trouvé.")
+    if len(currencies) > 1:
+        raise ValueError(f"La boutique UltiMaker renvoie plusieurs devises ({', '.join(sorted(currencies))}); utilisez une URL régionale unique.")
+    records = _dedupe_catalog_records(records)
+    return {"products": records, "source": base, "fetched_at": now_iso(), "status": "ok",
+            "count": len(records), "currency": next(iter(currencies), "")}
+
+
+def _colorfabb_weight(name: str, url: str, option_values: dict[str, str]) -> float | None:
+    for label, value in option_values.items():
+        if "weight" in label.casefold():
+            weight = _catalog_weight_g(value)
+            if weight is not None:
+                return weight
+    return _catalog_weight_g(" ".join([name, url, *option_values.values()]))
+
+
+def _colorfabb_records_for_card(card: dict[str, Any], source_name: str, source_id: str,
+                                currency: str, source_url: str) -> list[dict[str, Any]]:
+    name = str(card.get("name") or "").strip()
+    product_url = urljoin(source_url, str(card.get("href") or ""))
+    configs = _magento_json_configs(card.get("config_scripts") or [])
+    records: list[dict[str, Any]] = []
+    handled_ids: set[str] = set()
+    for config in configs:
+        option_prices = config.get("optionPrices") if isinstance(config.get("optionPrices"), dict) else {}
+        sku_map = config.get("sku") if isinstance(config.get("sku"), dict) else {}
+        salable_ids = {
+            str(variant_id)
+            for options in (config.get("salable") or {}).values() if isinstance(options, dict)
+            for variant_ids in options.values() if isinstance(variant_ids, list)
+            for variant_id in variant_ids
+        }
+        for variant_id, price_info in option_prices.items():
+            if not isinstance(price_info, dict):
+                continue
+            values = _magento_option_values(config, str(variant_id))
+            weight = _colorfabb_weight(name, product_url, values)
+            final = price_info.get("finalPrice") if isinstance(price_info.get("finalPrice"), dict) else {}
+            old = price_info.get("oldPrice") if isinstance(price_info.get("oldPrice"), dict) else {}
+            try:
+                price = float(final.get("amount"))
+            except (TypeError, ValueError):
+                continue
+            if weight is None or not math.isfinite(price) or price <= 0:
+                continue
+            try:
+                compare = float(old.get("amount"))
+            except (TypeError, ValueError):
+                compare = None
+            if compare is None or not math.isfinite(compare) or compare <= price:
+                compare = None
+            sku = str(sku_map.get(str(variant_id)) or card.get("sku") or "").strip()
+            key = sku or f"{card.get('product_id') or name}-{variant_id}"
+            color = next((value for label, value in values.items()
+                          if any(mark in label.casefold() for mark in ("color", "colour", "farbe"))), "Coloris variables")
+            records.append({
+                "key": f"{source_id}:{key}", "source_id": source_id,
+                "brand": source_name, "material": _catalog_material(name), "product": name,
+                "sku": sku, "color": color, "format": _catalog_format(f"{name} {' '.join(values.values())}"),
+                "weight_g": weight, "price_eur": round(price, 2),
+                "compare_at_price_eur": round(compare, 2) if compare else None,
+                "available": variant_id in salable_ids if salable_ids else True,
+                "url": product_url, "fetched_at": now_iso(), "source": source_name,
+            })
+            handled_ids.add(str(variant_id))
+        if handled_ids:
+            break
+    if records:
+        return records
+    weight = _colorfabb_weight(name, product_url, {})
+    if weight is None:
+        # Standard colorFabb filament reels are 750 g; configurable pages override
+        # this with Magento's public Spool Weight option where another size exists.
+        weight = 750.0
+    price = _price_amount(card.get("price_incl") or card.get("price_excl"))
+    if price is None or price <= 0:
+        return []
+    sku = str(card.get("sku") or "").strip()
+    key = sku or str(card.get("product_id") or product_url)
+    return [{
+        "key": f"{source_id}:{key}", "source_id": source_id,
+        "brand": source_name, "material": _catalog_material(name), "product": name,
+        "sku": sku, "color": "Coloris variables", "format": _catalog_format(name),
+        "weight_g": weight, "price_eur": round(price, 2), "compare_at_price_eur": None,
+        "available": not bool(re.search(r"\b(out of stock|sold out|unavailable)\b", " ".join(card.get("text_parts") or []), re.I)),
+        "url": product_url, "fetched_at": now_iso(), "source": source_name,
+    }]
+
+
+def refresh_colorfabb(source_url: str, source_name: str, source_id: str) -> dict[str, Any]:
+    """Import ColorFabb Magento catalog cards and all spool sizes without product fan-out."""
+    base = validate_catalog_url(source_url)
+    parts = urlsplit(base)
+    session = requests.Session()
+    session.headers.update({"User-Agent": UA, "Accept-Language": "en-US,en;q=0.8", "Accept": "text/html,application/xhtml+xml"})
+    base_query = parse_qs(parts.query, keep_blank_values=True)
+    base_query.pop("p", None)
+    page_url = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(base_query, doseq=True), ""))
+    first = _safe_get(session, page_url, timeout=35)
+    try:
+        first.raise_for_status()
+        parser = _ColorFabbMagentoParser()
+        parser.feed(first.text)
+    finally:
+        first.close()
+    if not parser.products:
+        raise ValueError("La page ColorFabb ne contient pas de liste Magento exploitable; utilisez une catégorie de filaments publique.")
+    max_page = 1
+    for link in parser.page_links:
+        values = parse_qs(urlsplit(urljoin(page_url, link)).query).get("p", [])
+        for value in values:
+            if str(value).isdigit():
+                max_page = max(max_page, int(value))
+    if max_page > 50:
+        raise ValueError(f"La catégorie ColorFabb annonce {max_page} pages; choisissez une catégorie matière plus précise (limite 50).")
+    all_cards = list(parser.products)
+    for page in range(2, max_page + 1):
+        query = dict(base_query)
+        query["p"] = [str(page)]
+        current_url = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query, doseq=True), ""))
+        response = _safe_get(session, current_url, timeout=35)
+        try:
+            response.raise_for_status()
+            page_parser = _ColorFabbMagentoParser()
+            page_parser.feed(response.text)
+        finally:
+            response.close()
+        if not page_parser.products:
+            break
+        all_cards.extend(page_parser.products)
+        time.sleep(0.35)
+    currency = parser.currency or "EUR"
+    records: list[dict[str, Any]] = []
+    for card in all_cards:
+        records.extend(_colorfabb_records_for_card(card, source_name, source_id, currency, base))
+    records = _dedupe_catalog_records(records)
+    if not records:
+        raise ValueError("La boutique ColorFabb répond, mais ses produits ne publient aucun prix et poids exploitables.")
+    return {"products": records, "source": base, "fetched_at": now_iso(), "status": "ok",
+            "count": len(records), "currency": currency}
 
 
 def refresh_arianeplast(source_url: str, source_name: str, source_id: str) -> dict[str, Any]:
@@ -1346,6 +1912,13 @@ def refresh_bambu(source_url: str | None = None, source_name: str = "Bambu Lab E
 
 def refresh_catalog_source(source_url: str, source_name: str, source_id: str) -> dict[str, Any]:
     """Use a native adapter, then public WooCommerce or Schema.org product data."""
+    host = (urlsplit(source_url).hostname or "").lower()
+    if host in {"prusa3d.com", "www.prusa3d.com"}:
+        return refresh_prusament(source_url, source_name, source_id)
+    if host in {"store.ultimaker.com", "www.store.ultimaker.com"}:
+        return refresh_ultimaker(source_url, source_name, source_id)
+    if host in {"colorfabb.com", "www.colorfabb.com"}:
+        return refresh_colorfabb(source_url, source_name, source_id)
     try:
         return refresh_bambu(source_url=source_url, source_name=source_name, source_id=source_id)
     except CatalogRateLimitedError:
