@@ -153,8 +153,8 @@
           try{const response=await nativeFetch('/api/auth/status',{cache:'no-store'});if(response.ok)applyManyfoldLink((await response.json()).external_sites);}catch{}
         };
         if(english&&nav.querySelector('#logout-button'))nav.querySelector('#logout-button').textContent='Sign out';
-        for(const link of nav.querySelectorAll('[data-access]'))if(!status.user.roles.includes('admin')&&!status.user.roles.includes(link.dataset.access))link.classList.add('hidden');
-        for(const link of nav.querySelectorAll('[data-access-any]')){const allowed=link.dataset.accessAny.split(',').map(value=>value.trim());if(!status.user.roles.includes('admin')&&!allowed.some(role=>status.user.roles.includes(role)))link.classList.add('hidden');}
+        for(const link of document.querySelectorAll('[data-access]'))if(!status.user.roles.includes('admin')&&!status.user.roles.includes(link.dataset.access))link.classList.add('hidden');
+        for(const link of document.querySelectorAll('[data-access-any]')){const allowed=link.dataset.accessAny.split(',').map(value=>value.trim());if(!status.user.roles.includes('admin')&&!allowed.some(role=>status.user.roles.includes(role)))link.classList.add('hidden');}
         const alertsLink=nav.querySelector('a[href="/notifications"]');if(alertsLink){nativeFetch('/api/notifications',{cache:'no-store'}).then(response=>response.ok?response.json():null).then(result=>{const count=result?.alerts?.length||0;if(count){const badge=document.createElement('span');badge.className='nav-alert-count';badge.textContent=String(count);badge.setAttribute('aria-label',english?`${count} active alerts`:`${count} alertes actives`);alertsLink.append(' ',badge);}}).catch(()=>{});}
         const refreshEmailDeliveryBadges=()=>nativeFetch('/api/email-delivery-alerts',{cache:'no-store'}).then(response=>response.ok?response.json():null).then(result=>{
           for(const [href,countValue,kind] of [['/quotes',result?.quotes||0,'quotes'],['/invoices',result?.invoices||0,'invoices']]){

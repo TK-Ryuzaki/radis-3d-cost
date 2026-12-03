@@ -5,13 +5,27 @@ from __future__ import annotations
 from .jobs import prune_resolved_job_history, release_active_job
 
 
-def refresh_sources_task(job_id: str, active_key: str) -> dict[str, object]:
+def refresh_sources_task(job_id: str, active_key: str, source_ids: list[str] | None = None) -> dict[str, object]:
     from .main import refresh_sources
 
     try:
-        result = refresh_sources()
+        result = refresh_sources(source_ids)
         prune_resolved_job_history("catalog-refresh", job_id, result)
         return result
+    finally:
+        release_active_job(active_key, job_id)
+
+
+def discover_catalogs_task(job_id: str, active_key: str, query: str) -> dict[str, object]:
+    from .main import read_state
+    from .sources import discover_catalog_sources
+
+    try:
+        configured = read_state(include_documents=False).get("catalog_sources", [])
+        return discover_catalog_sources(query, configured if isinstance(configured, list) else [])
+    except Exception as exc:
+        return {"status": "partial", "query": query, "candidates": [], "candidate_count": 0,
+                "rate_limited_count": 0, "rate_limited": False, "errors": [str(exc)[:500]]}
     finally:
         release_active_job(active_key, job_id)
 

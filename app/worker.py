@@ -82,6 +82,44 @@ def enqueue_refresh() -> None:
         LOGGER.exception("Impossible de mettre l’actualisation en file")
 
 
+def enqueue_rate_limited_catalogs() -> None:
+    """Queue only catalogues whose persisted Retry-After pause has elapsed."""
+    from .main import LOCK, read_state
+
+    try:
+        now = datetime.now(timezone.utc)
+        with LOCK:
+            state = read_state(include_documents=False)
+            sources = state.get("catalog_sources", [])
+            source_states = state.get("catalog_sync", {}).get("sources", {})
+            if not isinstance(sources, list) or not isinstance(source_states, dict):
+                return
+            due_ids = []
+            for source in sources:
+                source_id = str(source.get("id", source.get("name", "catalogue")))
+                previous = source_states.get(source_id, {})
+                retry_at = _parse_utc(previous.get("retry_at")) if isinstance(previous, dict) else None
+                last_attempt = _parse_utc(previous.get("last_attempt")) if isinstance(previous, dict) else None
+                if (source.get("enabled", True) and isinstance(previous, dict)
+                        and previous.get("rate_limited") is True
+                        and (retry_at or now) <= now
+                        # If a worker process dies during the retry before it can
+                        # persist another Retry-After, do not hammer the shop once
+                        # per scheduler tick using the old expired deadline.
+                        and (last_attempt is None or now - last_attempt >= timedelta(minutes=5))):
+                    due_ids.append(source_id)
+        if not due_ids:
+            return
+        job, already_active = enqueue_background_task(
+            "app.tasks.refresh_sources_task", "catalog-refresh", 3600,
+            task_args=(due_ids,),
+        )
+        LOGGER.info("Reprise après HTTP 429 mise en file pour %s catalogue(s) (job=%s, déjà active=%s)",
+                    len(due_ids), job.id, already_active)
+    except Exception:
+        LOGGER.exception("Impossible de remettre en file les catalogues limités par HTTP 429")
+
+
 def main() -> None:
     logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
     DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -96,6 +134,10 @@ def main() -> None:
     scheduler = BackgroundScheduler(timezone=app_timezone(settings))
     scheduler.add_job(
         enqueue_refresh, "interval", hours=1, id="catalog-refresh-check",
+        replace_existing=True, max_instances=1, coalesce=True,
+    )
+    scheduler.add_job(
+        enqueue_rate_limited_catalogs, "interval", minutes=1, id="catalog-rate-limit-retry",
         replace_existing=True, max_instances=1, coalesce=True,
     )
     scheduler.add_job(

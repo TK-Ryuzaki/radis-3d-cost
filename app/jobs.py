@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 from redis import Redis
@@ -26,6 +27,11 @@ BACKGROUND_TASKS: dict[str, dict[str, object]] = {
     "catalog-refresh": {
         "task_path": "app.tasks.refresh_sources_task",
         "label": "Actualisation des catalogues, tarifs et devises",
+        "timeout": 3600,
+    },
+    "catalog-discovery": {
+        "task_path": "app.tasks.discover_catalogs_task",
+        "label": "Recherche de catalogues de filament",
         "timeout": 3600,
     },
     "document-migration": {
@@ -161,6 +167,14 @@ def prune_resolved_job_history(task_kind: str, successful_job_id: str, result: o
 
     try:
         connection = redis_connection()
+        successful_scope: set[str] | None = None
+        if task_kind == "catalog-refresh":
+            try:
+                successful_job = Job.fetch(successful_job_id, connection=connection)
+                if len(successful_job.args) > 2 and isinstance(successful_job.args[2], (list, tuple)):
+                    successful_scope = {str(item) for item in successful_job.args[2]}
+            except NoSuchJobError:
+                return 0
         old_ids = connection.zrange(JOB_HISTORY_KEY, 0, -1)
         resolved: list[bytes] = []
         for raw_id in old_ids:
@@ -173,6 +187,15 @@ def prune_resolved_job_history(task_kind: str, successful_job_id: str, result: o
                 continue
             if str(previous.meta.get("task_kind") or "") != task_kind:
                 continue
+            if task_kind == "catalog-refresh" and successful_scope is not None:
+                previous_scope = None
+                if len(previous.args) > 2 and isinstance(previous.args[2], (list, tuple)):
+                    previous_scope = {str(item) for item in previous.args[2]}
+                # A scoped success can resolve a previous retry for the same
+                # source set (or a subset), but cannot clear a full refresh or
+                # a failure that covered additional catalogues.
+                if previous_scope is None or not previous_scope.issubset(successful_scope):
+                    continue
             status = _status_value(previous.get_status(refresh=True))
             previous_partial = status == "finished" and _result_indicates_problem(previous.result)
             if status in {"failed", "stopped", "canceled"} or previous_partial:
@@ -201,13 +224,34 @@ def retry_background_job(job_id: str) -> tuple[Job, bool]:
         raise ValueError("Cette tâche n’est pas en échec et ne nécessite pas de relance.")
 
     task_kind = str(previous.meta.get("task_kind") or "")
-    if task_kind not in {"catalog-refresh", "document-migration"}:
+    if task_kind not in {"catalog-refresh", "catalog-discovery", "document-migration"}:
         raise ValueError("Cette tâche doit être relancée depuis son écran de suivi.")
+    if task_kind == "catalog-discovery" and isinstance(result, dict) and result.get("rate_limited"):
+        try:
+            delay = max(0, min(int(result.get("retry_after_seconds") or 0), 24 * 60 * 60))
+            completed_at = previous.ended_at
+            if completed_at and completed_at.tzinfo is None:
+                completed_at = completed_at.replace(tzinfo=timezone.utc)
+            if delay and completed_at and datetime.now(timezone.utc) < completed_at + timedelta(seconds=delay):
+                raise ValueError("La boutique a demandé une pause. Attendez l’expiration de Retry-After avant de relancer cette recherche.")
+        except (TypeError, ValueError):
+            raise
     definition = BACKGROUND_TASKS.get(task_kind)
     if not definition or previous.func_name != definition["task_path"]:
         raise ValueError("Le type de cette tâche ne peut pas être relancé depuis l’interface.")
+    task_args: tuple[object, ...] = ()
+    if task_kind == "catalog-refresh" and len(previous.args) > 2:
+        previous_ids = previous.args[2]
+        if isinstance(previous_ids, (list, tuple)) and all(isinstance(item, str) for item in previous_ids):
+            task_args = (list(previous_ids),)
+    elif task_kind == "catalog-discovery" and len(previous.args) > 2 and isinstance(previous.args[2], str):
+        task_args = (previous.args[2],)
+    unique_key = ""
+    if task_kind == "catalog-discovery" and task_args and isinstance(task_args[0], str):
+        unique_key = hashlib.sha256(task_args[0].casefold().encode("utf-8")).hexdigest()[:32]
     job, already_active = enqueue_background_task(
-        str(definition["task_path"]), task_kind, int(definition["timeout"])
+        str(definition["task_path"]), task_kind, int(definition["timeout"]),
+        unique_key=unique_key, task_args=task_args
     )
     job.meta["retry_of"] = previous.id
     job.save_meta()
@@ -273,7 +317,7 @@ def _result_summary(result: object) -> dict[str, object] | None:
     if not isinstance(result, dict):
         return None
     summary: dict[str, object] = {}
-    for key in ("status", "catalog_count", "updated_quote_count", "updated_invoice_count",
+    for key in ("status", "catalog_count", "candidate_count", "rate_limited_count", "retry_after_seconds", "updated_quote_count", "updated_invoice_count",
                 "blocked_invoice_count", "quote_pdf_version", "invoice_pdf_version",
                 "imported", "duplicates", "renumbered_lots", "skipped_unavailable", "filename"):
         value = result.get(key)
@@ -314,7 +358,7 @@ def _serialize_job(job: Job, *, refresh: bool, include_result: bool) -> dict[str
     partial = status == "finished" and _result_indicates_problem(result)
     task_kind = str(job.meta.get("task_kind") or "")
     definition = BACKGROUND_TASKS.get(task_kind)
-    retryable = bool(task_kind in {"catalog-refresh", "document-migration"} and definition and job.func_name == definition["task_path"] and
+    retryable = bool(task_kind in {"catalog-refresh", "catalog-discovery", "document-migration"} and definition and job.func_name == definition["task_path"] and
                      (status in {"failed", "stopped", "canceled"} or partial))
     payload: dict[str, object] = {
         "job_id": job.id,

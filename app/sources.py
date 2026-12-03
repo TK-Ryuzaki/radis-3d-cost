@@ -12,7 +12,7 @@ import time
 from email.utils import parsedate_to_datetime
 from html import unescape
 from html.parser import HTMLParser
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urljoin, urlsplit, urlunsplit
@@ -25,12 +25,15 @@ from defusedxml import ElementTree as ET
 UA = "RADIS-3D-Cost/0.1 (catalogue and public tariff refresh)"
 REGIONS = {"Belgique": 0, "Flandre": 1, "Bruxelles": 2, "Wallonie": 3}
 LOGGER = logging.getLogger(__name__)
-HTTP_429_MAX_RETRIES = 3
-HTTP_429_MAX_WAIT_SECONDS = 60
+HTTP_429_MAX_DELAY_SECONDS = 24 * 60 * 60
 
 
 class CatalogRateLimitedError(ValueError):
-    """The supplier still returns HTTP 429 after bounded retries."""
+    """A supplier asked us to pause requests; the worker should retry later."""
+
+    def __init__(self, message: str, retry_after_seconds: float = 300) -> None:
+        super().__init__(message)
+        self.retry_after_seconds = max(1.0, min(float(retry_after_seconds), HTTP_429_MAX_DELAY_SECONDS))
 
 
 def _assert_public_https(url: str) -> None:
@@ -67,23 +70,17 @@ def _safe_get(
 ) -> requests.Response:
     current = url
     for _ in range(6):
-        for attempt in range(HTTP_429_MAX_RETRIES + 1):
-            _assert_public_https(current)
-            response = session.get(current, params=params, timeout=timeout, allow_redirects=False, stream=True)
-            if response.status_code != 429:
-                break
-            if attempt >= HTTP_429_MAX_RETRIES:
-                LOGGER.warning("HTTP 429 après %s essais pour %s", attempt + 1, urlsplit(current).hostname or "source")
-                break
-            delay = _retry_after_seconds(response, attempt)
-            if delay is None:
-                LOGGER.warning("HTTP 429 demande une attente supérieure à %ss pour %s; nouvelle tentative abandonnée",
-                               HTTP_429_MAX_WAIT_SECONDS, urlsplit(current).hostname or "source")
-                break
-            LOGGER.info("HTTP 429 pour %s; nouvelle tentative dans %.1f s (%s/%s)",
-                        urlsplit(current).hostname or "source", delay, attempt + 1, HTTP_429_MAX_RETRIES)
+        _assert_public_https(current)
+        response = session.get(current, params=params, timeout=timeout, allow_redirects=False, stream=True)
+        if response.status_code == 429:
+            delay = _retry_after_seconds(response, 0)
+            host = urlsplit(current).hostname or "source"
+            LOGGER.warning("HTTP 429 pour %s; reprise différée de %.1f s", host, delay)
             response.close()
-            time.sleep(delay)
+            raise CatalogRateLimitedError(
+                f"Le fournisseur limite temporairement les requêtes (HTTP 429); nouvelle tentative après {int(delay)} s.",
+                delay,
+            )
         params = None
         if response.status_code not in {301, 302, 303, 307, 308} or not response.headers.get("Location"):
             declared = response.headers.get("Content-Length")
@@ -104,10 +101,10 @@ def _safe_get(
     raise ValueError("Trop de redirections lors du chargement du catalogue.")
 
 
-def _retry_after_seconds(response: requests.Response, attempt: int) -> float | None:
+def _retry_after_seconds(response: requests.Response, attempt: int) -> float:
     raw_delay = response.headers.get("Retry-After", "").strip()
     if not raw_delay:
-        delay = float(2 ** (attempt + 1))
+        delay = 300.0 * (2 ** attempt)
     else:
         try:
             delay = float(raw_delay)
@@ -118,10 +115,10 @@ def _retry_after_seconds(response: requests.Response, attempt: int) -> float | N
                     retry_at = retry_at.replace(tzinfo=timezone.utc)
                 delay = (retry_at - datetime.now(timezone.utc)).total_seconds()
             except (TypeError, ValueError, OverflowError):
-                delay = float(2 ** (attempt + 1))
-    if not math.isfinite(delay) or delay > HTTP_429_MAX_WAIT_SECONDS:
-        return None
-    return max(1.0, delay)
+                delay = 300.0 * (2 ** attempt)
+    if not math.isfinite(delay):
+        delay = 300.0 * (2 ** attempt)
+    return max(1.0, min(delay, HTTP_429_MAX_DELAY_SECONDS))
 
 
 def parse_currency_rates(xml_content: bytes, source: str) -> dict[str, Any]:
@@ -600,6 +597,28 @@ def _shopify_html_product(product_url: str, html: str) -> dict[str, Any] | None:
 
 def _products_from_shopify_pages(session: requests.Session, collection_url: str) -> list[dict[str, Any]]:
     """Use Shopify's bulk collection feed when available, then public product pages."""
+    parts = urlsplit(collection_url)
+    product_match = re.search(r"/products/([^/]+?)(?:\.js)?/?$", parts.path, re.I)
+    if product_match:
+        handle = product_match.group(1)
+        product_path = re.sub(r"/products/[^/]+?(?:\.js)?/?$", f"/products/{handle}.js", parts.path, flags=re.I)
+        product_api_url = urlunsplit((parts.scheme, parts.netloc, product_path, "", ""))
+        response = _safe_get(session, product_api_url, timeout=25, max_bytes=8 * 1024 * 1024)
+        try:
+            if response.status_code != 200:
+                response.raise_for_status()
+                raise ValueError(f"La fiche Shopify répond avec HTTP {response.status_code}.")
+            product = response.json()
+        except requests.exceptions.JSONDecodeError as exc:
+            raise ValueError("La fiche Shopify ne renvoie pas de données produit JSON lisibles.") from exc
+        finally:
+            response.close()
+        if not isinstance(product, dict) or not isinstance(product.get("variants"), list):
+            raise ValueError("La fiche Shopify ne contient pas de variantes tarifées exploitables.")
+        product["_prices_in_cents"] = True
+        product["_source_url"] = urlunsplit((parts.scheme, parts.netloc, re.sub(r"\.js$", "", parts.path), "", ""))
+        return [product]
+
     collection_path = re.sub(r"/products\.json/?$", "", urlsplit(collection_url).path)
     if not collection_path.endswith("/"):
         collection_path += "/"
@@ -960,6 +979,8 @@ def refresh_bambu(source_url: str | None = None, source_name: str = "Bambu Lab E
     url = urlunsplit((urlsplit(url).scheme, urlsplit(url).netloc, collection_path, "", ""))
     try:
         products = _products_from_shopify_pages(session, url)
+    except CatalogRateLimitedError:
+        raise
     except (requests.RequestException, ValueError) as exc:
         raise ValueError(f"Pages publiques/API produit Shopify ({url}): {exc}") from exc
     records: list[dict[str, Any]] = []
@@ -1014,6 +1035,207 @@ def refresh_bambu(source_url: str | None = None, source_name: str = "Bambu Lab E
         raise ValueError("Le flux Bambu Lab ne contient aucun filament tarifé exploitable; les données existantes sont conservées.")
     records = _dedupe_catalog_records(records)
     return {"products": records, "source": url, "fetched_at": now_iso(), "status": "ok", "count": len(records)}
+
+
+CATALOG_DISCOVERY_SEEDS: dict[str, dict[str, str]] = {
+    "bambu": {"name": "Bambu Lab EU", "url": "https://bambulab-eu.myshopify.com/en-be/collections/bambu-lab-3d-printer-filament", "region": "Europe", "currency": "EUR"},
+    "bambu lab": {"name": "Bambu Lab EU", "url": "https://bambulab-eu.myshopify.com/en-be/collections/bambu-lab-3d-printer-filament", "region": "Europe", "currency": "EUR"},
+    "bambulab": {"name": "Bambu Lab EU", "url": "https://bambulab-eu.myshopify.com/en-be/collections/bambu-lab-3d-printer-filament", "region": "Europe", "currency": "EUR"},
+    "sunlu": {"name": "SUNLU Europe", "url": "https://fr.store.sunlu.com/en/collections/3d-printer-filament", "region": "Europe", "currency": "EUR"},
+    "esun": {"name": "eSUN Europe", "url": "https://eu.esun3d.com/filaments", "region": "Europe", "currency": "EUR"},
+    "e sun": {"name": "eSUN Europe", "url": "https://eu.esun3d.com/filaments", "region": "Europe", "currency": "EUR"},
+    "polymaker": {"name": "Polymaker Europe", "url": "https://shop.polymaker.com/en-eu/collections/polymaker-3d-printer-filament", "region": "Europe", "currency": "EUR"},
+}
+
+_CATALOG_CURRENCIES = {
+    "EUR": ("€", "Europe"), "USD": ("$", "États-Unis"), "GBP": ("£", "Royaume-Uni"),
+    "CHF": ("CHF", "Suisse"), "CAD": ("CA$", "Canada"), "AUD": ("AU$", "Australie"), "JPY": ("¥", "Japon"),
+}
+
+
+def _catalog_market(url: str, hint: dict[str, str] | None = None) -> tuple[str, str, str]:
+    if hint:
+        currency = str(hint.get("currency") or "").upper()
+        region = str(hint.get("region") or "")
+        if currency in _CATALOG_CURRENCIES:
+            market_locale = re.search(r"/(?:[a-z]{2})-([a-z]{2})(?:/|$)", urlsplit(url).path.lower())
+            if region == "Europe" and market_locale and market_locale.group(1) == "be":
+                region = "Belgique"
+            return currency, _CATALOG_CURRENCIES[currency][0], region or _CATALOG_CURRENCIES[currency][1]
+    parts = urlsplit(url)
+    path = parts.path.lower()
+    query = parse_qs(parts.query)
+    query_currency = str((query.get("currency") or query.get("currency_code") or [""])[0]).upper()
+    if query_currency in _CATALOG_CURRENCIES:
+        country = str((query.get("country") or query.get("market") or [""])[0]).upper()
+        query_region = {"BE": "Belgique", "EU": "Europe", "US": "États-Unis", "GB": "Royaume-Uni",
+                        "UK": "Royaume-Uni", "CH": "Suisse", "CA": "Canada", "AU": "Australie", "JP": "Japon"}.get(country)
+        return query_currency, _CATALOG_CURRENCIES[query_currency][0], query_region or _CATALOG_CURRENCIES[query_currency][1]
+    locale_markets = {
+        "be": ("EUR", "€", "Belgique"), "eu": ("EUR", "€", "Europe"),
+        "us": ("USD", "$", "États-Unis"), "gb": ("GBP", "£", "Royaume-Uni"),
+        "uk": ("GBP", "£", "Royaume-Uni"), "ch": ("CHF", "CHF", "Suisse"),
+        "ca": ("CAD", "CA$", "Canada"), "au": ("AUD", "AU$", "Australie"),
+    }
+    locale = re.search(r"/(?:[a-z]{2})-([a-z]{2})(?:/|$)", path)
+    if locale and locale.group(1) in locale_markets:
+        return locale_markets[locale.group(1)]
+    host = (parts.hostname or "").lower()
+    if host in {"fr.store.sunlu.com", "www.arianeplast.com", "arianeplast.com"}:
+        return ("EUR", "€", "Europe") if "sunlu.com" in host else ("EUR", "€", "Belgique")
+    if host.endswith(".eu") or host.startswith("eu."):
+        return "EUR", "€", "Europe"
+    if host.endswith(".be"):
+        return "EUR", "€", "Belgique"
+    return "", "À confirmer", "À confirmer"
+
+
+def _catalog_sitemap_urls(session: requests.Session, root: str, limit: int = 5) -> list[str]:
+    """Read a small same-host slice of public sitemaps without following off-site links."""
+    pending = [urljoin(root, "sitemap.xml")]
+    seen_sitemaps: set[str] = set()
+    found: list[str] = []
+    host = (urlsplit(root).hostname or "").lower()
+    while pending and len(seen_sitemaps) < limit:
+        sitemap_url = pending.pop(0)
+        if sitemap_url in seen_sitemaps or (urlsplit(sitemap_url).hostname or "").lower() != host:
+            continue
+        seen_sitemaps.add(sitemap_url)
+        try:
+            response = _safe_get(session, sitemap_url, timeout=20, max_bytes=5 * 1024 * 1024)
+            if response.status_code != 200:
+                response.close()
+                continue
+            try:
+                document = ET.fromstring(response.content, forbid_dtd=True, forbid_entities=True, forbid_external=True)
+            finally:
+                response.close()
+        except CatalogRateLimitedError:
+            raise
+        except (requests.RequestException, ValueError, ET.ParseError):
+            continue
+        locations = [str(element.text or "").strip() for element in document.iter() if element.tag.lower().endswith("loc")]
+        is_index = document.tag.lower().endswith("sitemapindex")
+        if is_index:
+            pending.extend(url for url in locations if (urlsplit(url).hostname or "").lower() == host)
+        else:
+            found.extend(url for url in locations if (urlsplit(url).hostname or "").lower() == host)
+    return found
+
+
+def discover_catalog_sources(query: str, configured_sources: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Find and preview public filament catalogues for an administrator."""
+    value = query.strip()
+    if not value or len(value) > 500:
+        raise ValueError("Saisissez une marque connue ou une URL HTTPS publique.")
+    hint: dict[str, str] | None = None
+    provided_url = value.lower().startswith("https://")
+    if provided_url:
+        base_url = validate_catalog_url(value)
+        name = urlsplit(base_url).hostname or "Catalogue"
+    else:
+        normalized = re.sub(r"[^a-z0-9]+", " ", value.casefold()).strip()
+        known_key = next((key for key in CATALOG_DISCOVERY_SEEDS
+                          if normalized == re.sub(r"[^a-z0-9]+", " ", key)
+                          or normalized.startswith(re.sub(r"[^a-z0-9]+", " ", key) + " ")), "")
+        configured = None
+        for item in configured_sources or []:
+            source_name = re.sub(r"[^a-z0-9]+", " ", str(item.get("name") or "").casefold()).strip()
+            if source_name and (normalized in source_name or source_name in normalized):
+                configured = item
+                break
+        if configured and str(configured.get("url") or "").startswith("https://"):
+            base_url = validate_catalog_url(str(configured["url"]))
+            hint = {key: str(configured.get(key) or "") for key in ("currency", "region")}
+            name = str(configured.get("name") or value)
+        elif known_key:
+            hint = CATALOG_DISCOVERY_SEEDS[known_key]
+            base_url = validate_catalog_url(hint["url"])
+            name = hint["name"]
+        else:
+            raise ValueError("Cette marque n’est pas encore reconnue. Collez l’URL HTTPS publique de sa page catalogue.")
+
+    parts = urlsplit(base_url)
+    root = urlunsplit((parts.scheme, parts.netloc, "/", "", ""))
+    candidate_urls: list[str] = []
+    if re.search(r"/(?:collections|products)/", parts.path, re.I) or parts.hostname in {
+        "eu.esun3d.com", "www.arianeplast.com", "arianeplast.com"
+    }:
+        candidate_urls.append(urlunsplit((parts.scheme, parts.netloc, parts.path, "", "")))
+
+    sitemap_errors: list[str] = []
+    sitemap_retry_after_seconds = 0
+    session = requests.Session()
+    session.headers.update({"User-Agent": UA, "Accept": "application/xml,text/xml,*/*;q=0.8"})
+    try:
+        paths = _catalog_sitemap_urls(session, root)
+    except CatalogRateLimitedError as exc:
+        paths = []
+        sitemap_errors.append(str(exc))
+        sitemap_retry_after_seconds = int(exc.retry_after_seconds)
+    terms = ("filament", "pla", "petg", "abs", "asa", "tpu", "nylon", "pva", "polymaker")
+    sitemap_candidates: list[str] = []
+    for candidate in paths:
+        path = urlsplit(candidate).path.lower()
+        if not re.search(r"/(?:collections|products)/", path, re.I) or not any(term in path for term in terms):
+            continue
+        normalized = urlunsplit((urlsplit(candidate).scheme, urlsplit(candidate).netloc, urlsplit(candidate).path, "", ""))
+        if normalized not in candidate_urls and normalized not in sitemap_candidates:
+            sitemap_candidates.append(normalized)
+    # Collections provide broader coverage; individual product pages can fill gaps
+    # when a manufacturer keeps products such as PETG Basic outside the main range.
+    collections = sorted((item for item in sitemap_candidates if "/collections/" in urlsplit(item).path), key=str.casefold)[:1]
+    products = sorted((item for item in sitemap_candidates if "/products/" in urlsplit(item).path),
+                      key=lambda item: ("petg-basic" not in urlsplit(item).path.lower(), item.casefold()))[:5]
+    candidate_urls = list(dict.fromkeys(candidate_urls + collections + products))[:7]
+    candidates: list[dict[str, Any]] = []
+    errors = list(sitemap_errors)
+    retry_after_seconds = sitemap_retry_after_seconds
+    covered_products: set[tuple[str, str]] = set()
+
+    def product_identity(product_url: str) -> tuple[str, str]:
+        product_parts = urlsplit(product_url)
+        product_path = re.sub(r"^/[a-z]{2}(?:-[a-z]{2})?(?=/)", "", product_parts.path, flags=re.I)
+        product_path = re.sub(r"\.js$", "", product_path, flags=re.I).rstrip("/").lower()
+        return (product_parts.hostname or "").lower(), product_path
+
+    for index, candidate_url in enumerate([] if retry_after_seconds else candidate_urls):
+        kind = "product" if "/products/" in urlsplit(candidate_url).path else "collection"
+        if kind == "product" and product_identity(candidate_url) in covered_products:
+            continue
+        candidate_id = f"catalog-preview-{index + 1}"
+        try:
+            preview = refresh_bambu(candidate_url, name, candidate_id)
+            currency, symbol, region = _catalog_market(candidate_url, hint)
+            if kind == "collection":
+                covered_products.update(product_identity(str(product.get("url") or ""))
+                                        for product in preview.get("products", []) if product.get("url"))
+                candidates = [candidate for candidate in candidates
+                              if candidate.get("kind") != "product" or product_identity(str(candidate.get("url") or "")) not in covered_products]
+            item_label = str((preview.get("products") or [{}])[0].get("product") or "").strip() if kind == "product" else ""
+            if not item_label:
+                item_label = urlsplit(candidate_url).path.rstrip("/").rsplit("/", 1)[-1].replace("-", " ").replace("_", " ").title()
+            candidates.append({
+                "name": name, "url": preview.get("source", candidate_url),
+                "kind": kind, "label": f"{kind.title()} · {item_label}",
+                "references": int(preview.get("count") or len(preview.get("products") or [])),
+                "currency": currency, "currency_symbol": symbol, "region": region,
+            })
+        except CatalogRateLimitedError as exc:
+            errors.append(f"{candidate_url}: {exc}")
+            retry_after_seconds = int(exc.retry_after_seconds)
+            break
+        except Exception as exc:
+            errors.append(f"{candidate_url}: {str(exc)[:400]}")
+    if not candidate_urls:
+        errors.append("Aucune URL de collection ou de produit n’a été trouvée dans le sitemap de ce domaine.")
+    status = "partial" if errors else "finished"
+    if not candidates and errors:
+        status = "partial"
+    rate_limited_count = sum(1 for error in errors if "HTTP 429" in error or "limite temporairement" in error)
+    return {"status": status, "query": value, "candidates": candidates, "candidate_count": len(candidates),
+            "errors": errors[:10], "rate_limited_count": rate_limited_count,
+            "rate_limited": rate_limited_count > 0, "retry_after_seconds": retry_after_seconds}
 
 
 def _number(token: str) -> float:

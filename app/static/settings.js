@@ -5,6 +5,7 @@ let settingsLoaded = false;
 let backgroundJobRecords = [];
 let backgroundJobTab = null;
 let backgroundJobTabManual = false;
+let catalogDiscoveryResult = null;
 const backgroundJobPages = {finished: 1, running: 1, failed: 1};
 const BACKGROUND_JOBS_PER_PAGE = 5;
 const fx = () => Number(settings.currency_rates?.rates?.[$('currency')?.value || settings.app_settings.currency || 'EUR'] || 1);
@@ -23,6 +24,7 @@ function localizedSettingsError(message, english=$('language')?.value==='en') {
     'La facture de machine ne peut pas dépasser 10 Mo.':'A machine invoice cannot exceed 10 MB.','Le fichier PDF est invalide.':'The PDF file is invalid.',
     'Formats acceptés : PDF, JPEG, PNG ou WebP.':'Supported formats: PDF, JPEG, PNG or WebP.','La facture de machine est introuvable.':'Machine invoice not found.',
     'Vérifiez les machines, catalogues et tarifs configurés.':'Check the configured printers, catalogues and rates.',
+    'Choisissez la devise utilisée par les prix de ce catalogue.':'Choose the currency used by this catalogue’s prices.',
     'Ajoutez au moins une machine.':'Add at least one printer.','Devise non prise en charge.':'Currency is not supported.',
     'Aucun taux BCE disponible pour cette devise. Actualisez d’abord les sources.':'No ECB rate is available for this currency. Refresh the sources first.',
     'Langue non prise en charge.':'Language is not supported.','Le fuseau horaire ne peut dépasser 80 caractères.':'The time zone cannot exceed 80 characters.',
@@ -75,9 +77,89 @@ function renderCatalogs() {
   for (const source of settings.catalog_sources) {
     const row = document.createElement('div'); row.className = 'settings-row catalog-row'; row.dataset.id = source.id || '';
     const name = field('Nom du catalogue', source.name); const url = field('URL du catalogue', source.url);
+    name.input.classList.add('catalog-name');
+    const region = field('Marché / région', source.region || ''); region.input.classList.add('catalog-region'); region.input.placeholder='Europe, Belgique, États-Unis…';
+    const currency = document.createElement('label'); currency.textContent = 'Devise des prix';
+    const currencySelect = document.createElement('select');
+    for (const [value, label] of [['', 'À confirmer'], ['EUR', 'EUR (€)'], ['USD', 'USD ($)'], ['GBP', 'GBP (£)'], ['CHF', 'CHF'], ['CAD', 'CAD (CA$)'], ['AUD', 'AUD (AU$)'], ['JPY', 'JPY (¥)']]) {
+      const option = document.createElement('option'); option.value = value; option.textContent = label; currencySelect.append(option);
+    }
+    currencySelect.value = source.currency === '' ? '' : (source.currency || 'EUR'); currency.append(currencySelect);
     const enabled = field('Actif', '', 'checkbox'); enabled.input.checked = source.enabled !== false;
-    row.append(name.wrapper, url.wrapper, enabled.wrapper, removeButton(row)); host.append(row);
+    enabled.input.classList.add('catalog-enabled');
+    row.append(name.wrapper, url.wrapper, region.wrapper, currency, enabled.wrapper, removeButton(row)); host.append(row);
   }
+}
+
+function renderCatalogDiscoveryResults(result) {
+  catalogDiscoveryResult = result;
+  const host = $('catalog-discovery-results'); host.replaceChildren();
+  const en = $('language').value === 'en';
+  const candidates = Array.isArray(result?.candidates) ? result.candidates : [];
+  if (!candidates.length) {
+    const empty = document.createElement('p'); empty.className = 'field-note';
+    empty.textContent = en ? 'No catalogues with priced filament references were found.' : 'Aucun catalogue contenant des références de filament tarifées n’a été trouvé.';
+    host.append(empty);
+  }
+  for (const candidate of candidates) {
+    const card = document.createElement('article'); card.className = 'catalog-discovery-result';
+    const heading = document.createElement('h4');
+    const itemLabel=String(candidate.label||'').split(' · ').slice(1).join(' · ');
+    const kindLabel=candidate.kind==='product'?(en?'Product page':'Fiche produit'):(en?'Collection':'Collection');
+    heading.textContent = `${candidate.name || 'Catalogue'} · ${kindLabel}${itemLabel?` · ${itemLabel}`:''}`;
+    const url = document.createElement('code'); url.className = 'catalog-discovery-url'; url.textContent = candidate.url || '';
+    const regionNames=en?{'Belgique':'Belgium','États-Unis':'United States','Royaume-Uni':'United Kingdom','Suisse':'Switzerland','Canada':'Canada','Australie':'Australia','Japon':'Japan','À confirmer':'To confirm'}:{};
+    const market=regionNames[candidate.region]||candidate.region||(en?'market to confirm':'marché à confirmer');
+    const details = document.createElement('p'); details.textContent = `${Number(candidate.references || 0)} ${en ? 'priced references' : 'références tarifées'} · ${candidate.currency ? `${candidate.currency} (${candidate.currency_symbol || candidate.currency})` : (en ? 'currency to confirm' : 'devise à confirmer')} · ${market}`;
+    const add = document.createElement('button'); add.type = 'button'; add.className = 'button button-light'; add.textContent = en ? 'Add this source' : 'Ajouter cette source';
+    add.onclick = () => {
+      settings.catalog_sources = readRows('.catalog-row', 'catalog');
+      const existing = settings.catalog_sources.find(source => source.url.replace(/\/$/, '').toLowerCase() === String(candidate.url || '').replace(/\/$/, '').toLowerCase());
+      if (existing) {
+        $('catalog-discovery-status').textContent = en ? 'This URL is already in the settings list.' : 'Cette URL figure déjà dans la liste des paramètres.';
+        return;
+      }
+      settings.catalog_sources.push({id: crypto.randomUUID(), name: candidate.name || '', url: candidate.url || '', enabled: true, currency: candidate.currency || '', region: candidate.region || ''});
+      renderCatalogs(); applyLocale($('language').value || 'fr');
+      $('catalog-discovery-status').textContent = en ? 'Added to the settings form. Save the settings to use it.' : 'Ajouté au formulaire. Enregistrez les paramètres pour l’utiliser.';
+    };
+    card.append(heading, url, details, add); host.append(card);
+  }
+  const errors = Array.isArray(result?.errors) ? result.errors : [];
+  for (const message of errors) {
+    const error = document.createElement('p'); error.className = 'catalog-discovery-error'; error.textContent = message; host.append(error);
+  }
+}
+
+async function discoverCatalogs() {
+  const en = $('language').value === 'en', button = $('catalog-discovery-start');
+  const query = $('catalog-discovery-query').value.trim();
+  if (!query) { $('catalog-discovery-status').textContent = en ? 'Enter a brand or public HTTPS URL.' : 'Saisissez une marque ou une URL HTTPS publique.'; return; }
+  catalogDiscoveryResult = null;
+  button.disabled = true; $('catalog-discovery-results').replaceChildren();
+  $('catalog-discovery-status').textContent = en ? 'Searching in the worker…' : 'Recherche en cours dans le worker…';
+  try {
+    const response = await fetch('/api/catalogs/discover', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({query})});
+    const queued = await response.json();
+    if (!response.ok) throw new Error(queued.detail || (en ? 'Could not start the search.' : 'Impossible de lancer la recherche.'));
+    let result = null;
+    for (let attempt = 0; attempt < 900; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 2000));
+      const statusResponse = await fetch(`/api/jobs/${encodeURIComponent(queued.job_id)}`);
+      const job = await statusResponse.json();
+      if (!statusResponse.ok) throw new Error(job.detail || (en ? 'Could not read the search status.' : 'Impossible de lire l’état de la recherche.'));
+      if (job.status === 'finished') { result = job.result; break; }
+      if (['failed','stopped','canceled'].includes(job.status)) throw new Error(job.error || (en ? 'The search task failed.' : 'La recherche a échoué.'));
+      $('catalog-discovery-status').textContent = en ? `Searching… ${job.status}` : `Recherche… ${job.status}`;
+    }
+    if (!result) throw new Error(en ? 'The search is still running. Check Background tasks in System settings.' : 'La recherche continue. Consultez les tâches en arrière-plan dans les paramètres Système.');
+    renderCatalogDiscoveryResults(result);
+    $('catalog-discovery-status').textContent = result.rate_limited
+      ? (en ? `The shop limited requests. Retry from System settings after at least ${Number(result.retry_after_seconds || 0)} seconds.` : `La boutique a limité les requêtes. Relancez la tâche depuis Système après au moins ${Number(result.retry_after_seconds || 0)} secondes.`)
+      : (en ? `${Number(result.candidate_count || 0)} catalogue candidate(s) found.` : `${Number(result.candidate_count || 0)} catalogue(s) proposé(s).`);
+  } catch (error) {
+    $('catalog-discovery-status').textContent = error.message;
+  } finally { button.disabled = false; }
 }
 function renderTariffs() {
   const host = $('tariff-list'); host.replaceChildren();
@@ -137,7 +219,7 @@ function renderMachines() {
 function readRows(selector, type) {
   return [...document.querySelectorAll(selector)].map(row => {
     const inputs = [...row.querySelectorAll('input')];
-    if (type === 'catalog') return {id: row.dataset.id, name: inputs[0].value.trim(), url: inputs[1].value.trim(), enabled: inputs[2].checked};
+    if (type === 'catalog') return {id: row.dataset.id, name: row.querySelector('.catalog-name').value.trim(), url: inputs.find(input=>input.type==='text'&&input!==row.querySelector('.catalog-name'))?.value.trim()||'', currency: row.querySelector('select')?.value || '', region: row.querySelector('.catalog-region')?.value.trim()||'', enabled: row.querySelector('.catalog-enabled').checked};
     if (type === 'tariff') return {id: row.dataset.id, country: inputs[0].value.trim(), region: inputs[1].value.trim(), price_eur_kwh: Number(inputs[2].value)/fx()};
     const previous=settings.machines[row.dataset.name]||{};
     const value=key=>row.querySelector(`[data-machine-field="${key}"]`)?.value||'';
@@ -284,7 +366,9 @@ async function init() {
     await refreshDocumentMaintenance();
     await loadBackgroundJobs();
   } catch { $('settings-status').textContent = 'Impossible de charger les réglages.'; }
-  $('add-catalog').onclick = () => { settings.catalog_sources = readRows('.catalog-row', 'catalog'); settings.catalog_sources.push({id: crypto.randomUUID(), name:'', url:'', enabled:true}); renderCatalogs(); applyLocale($('language').value||'fr'); };
+  $('add-catalog').onclick = () => { settings.catalog_sources = readRows('.catalog-row', 'catalog'); settings.catalog_sources.push({id: crypto.randomUUID(), name:'', url:'', enabled:true, currency:'EUR', region:''}); renderCatalogs(); applyLocale($('language').value||'fr'); };
+  $('catalog-discovery-start').onclick = discoverCatalogs;
+  $('catalog-discovery-query').addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); discoverCatalogs(); } });
   $('add-tariff').onclick = () => { settings.manual_tariffs = readRows('.tariff-row', 'tariff'); settings.manual_tariffs.push({id:crypto.randomUUID(),country:'',region:'',price_eur_kwh:0}); renderTariffs(); applyLocale($('language').value||'fr'); };
   $('add-default-fee').onclick = () => { settings.app_settings.custom_fee_templates=readDefaultFeeTemplates();settings.app_settings.custom_fee_templates.push({name:'',price_eur:0});renderDefaultFees();applyLocale($('language').value||'fr'); };
   $('add-machine').onclick = () => { settings.machines = Object.fromEntries(readRows('.machine-row', 'machine').map(item => [item.name, item.machine])); const machine = Object.keys(settings.machines).length + 1; settings.machines[`Nouvelle machine ${machine}`] = {power_w:0,purchase_eur:0,life_hours:1,maintenance_eur_h:0}; renderMachines(); applyLocale($('language').value||'fr'); };
@@ -405,7 +489,7 @@ function renderBackgroundJobs(jobs) {
   for(const job of pageJobs){
     const card=document.createElement('article');card.className='background-job';
     const heading=document.createElement('div');heading.className='background-job-heading';
-    const title=document.createElement('h4');const englishTaskLabels={'catalog-refresh':'Refresh catalogues, rates and currency','document-migration':'Migrate document PDFs','document-email':'Send a quote or invoice','stock-import':'Import filament stock','stock-export':'Export filament stock'};title.textContent=en?(englishTaskLabels[job.task_kind]||'Background task'):(job.task_label||'Tâche en arrière-plan');
+    const title=document.createElement('h4');const englishTaskLabels={'catalog-refresh':'Refresh catalogues, rates and currency','catalog-discovery':'Search filament catalogues','document-migration':'Migrate document PDFs','document-email':'Send a quote or invoice','stock-import':'Import filament stock','stock-export':'Export filament stock'};title.textContent=en?(englishTaskLabels[job.task_kind]||'Background task'):(job.task_label||'Tâche en arrière-plan');
     const taskResultStatus=job.summary?.status,uncertain=taskResultStatus==='uncertain',failedResult=taskResultStatus==='failed';const badge=document.createElement('span');badge.className='job-status';badge.dataset.status=uncertain?'uncertain':failedResult?'failed':job.partial?'partial':job.status;badge.textContent=uncertain?(en?'Uncertain':'Incertain'):failedResult?(en?'Task failed':'Échec de la tâche'):job.partial?(en?'Partial':'Partielle'):(statuses[job.status]||job.status);
     heading.append(title,badge);card.append(heading);
     const meta=document.createElement('div');meta.className='background-job-meta';meta.textContent=`${en?'Queued':'Mise en file'}: ${jobDate(job.enqueued_at,en)} · ${en?'Started':'Début'}: ${jobDate(job.started_at,en)}${job.ended_at?` · ${en?'Ended':'Fin'}: ${jobDate(job.ended_at,en)}`:''}${job.retry_of?` · ${en?'Retry of':'Relance de'} ${job.retry_of}`:''}`;card.append(meta);
@@ -413,6 +497,9 @@ function renderBackgroundJobs(jobs) {
     if(job.error){const error=document.createElement('p');error.className='job-error';error.textContent=`${en?'Error':'Erreur'}: ${job.error}`;card.append(error);}
     const summary=job.summary||{};const summaryBits=[];
     if(summary.catalog_count!==undefined)summaryBits.push(`${summary.catalog_count} ${en?'filament references':'références filament'}`);
+    if(summary.candidate_count!==undefined)summaryBits.push(`${summary.candidate_count} ${en?'catalogue candidate(s)':'catalogue(s) candidat(s)'}`);
+    if(summary.rate_limited_count)summaryBits.push(`${summary.rate_limited_count} ${en?'rate-limited request(s)':'requête(s) limitée(s)'}`);
+    if(summary.retry_after_seconds)summaryBits.push(`${en?'Retry after':'Reprise après'} ${summary.retry_after_seconds} ${en?'seconds':'secondes'}`);
     if(summary.updated_quote_count!==undefined)summaryBits.push(`${summary.updated_quote_count} ${en?'quotes updated':'devis mis à jour'}`);
     if(summary.updated_invoice_count!==undefined)summaryBits.push(`${summary.updated_invoice_count} ${en?'invoices updated':'factures mises à jour'}`);
     if(summary.blocked_invoice_count)summaryBits.push(`${summary.blocked_invoice_count} ${en?'invoice(s) blocked':'facture(s) bloquée(s)'}`);
@@ -581,6 +668,14 @@ function applyLocale(language) {
     'Base PostgreSQL':'PostgreSQL database','Réglages applicatifs':'Application settings','Documents enregistrés':'Saved documents','Worker en arrière-plan':'Background worker',
     'Relancer la tâche':'Retry task','Aucune tâche récente.':'No recent background tasks.','Erreur':'Error','Avertissement':'Warning','Sans objet':'Not applicable','OK':'OK'
   });
+  Object.assign(enMap, {
+    'Découvrir un catalogue':'Discover a catalogue',
+    'Indiquez une marque connue ou l’URL HTTPS publique d’une boutique pour rechercher ses collections et fiches produit.':'Enter a supported brand or the public HTTPS URL of a shop to find its collections and product pages.',
+    'Marque ou URL':'Brand or URL','Rechercher les catalogues':'Search catalogues','Bambu Lab, SUNLU ou https://boutique.example/collections/filament':'Bambu Lab, SUNLU or https://shop.example/collections/filament',
+    'La recherche s’exécute dans le worker. Les résultats indiquent le nombre de références tarifées, la devise et le marché détectés. Pour les autres marques, collez une URL publique HTTPS.':'The worker performs the search. Results show the number of priced references, detected currency and market. For other brands, paste a public HTTPS URL.',
+    'Marché à confirmer':'Market to confirm','Marché / région':'Market / region','Europe, Belgique, États-Unis…':'Europe, Belgium, United States…','Devise des prix':'Price currency','À confirmer':'To confirm',
+    'Les actualisations manuelles sont réservées aux Admins. Les prix non-EUR sont convertis en EUR depuis les taux BCE. Gardez cette ligne et son identifiant lorsque l’URL change : l’ancien catalogue reste utilisable si la nouvelle adresse échoue; après réussite, les références disparues sont archivées.':'Manual refreshes are Admin-only. Non-EUR prices are converted to EUR using ECB rates. Keep this row and its ID when changing the URL: the previous catalogue remains available if the new address fails; after a successful refresh, missing references are archived.'
+  });
   const map = en ? enMap : Object.fromEntries(Object.entries(enMap).map(([fr,english])=>[english,fr]));
   const walker=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);
   while(walker.nextNode()){const node=walker.currentNode;if(node.__frText===undefined)node.__frText=node.nodeValue;const source=node.__frText.trim();let translated=map[source];if(en&&!translated){translated=source.replace(/^Prix achat/, 'Purchase price').replace(/^Entretien \(/, 'Maintenance (').replace(/^Prix (EUR|USD|GBP|CHF|CAD|AUD|JPY)\/kWh/, 'Rate $1/kWh').replace(/^Prix \((EUR|USD|GBP|CHF|CAD|AUD|JPY)\)$/, 'Price ($1)');}if(translated)node.nodeValue=node.__frText.replace(source,translated);else if(!en)node.nodeValue=node.__frText;}
@@ -599,6 +694,7 @@ function applyLocale(language) {
   if($('quote-title').value==='Devis — Impression 3D'||$('quote-title').value==='3D Printing Quote')$('quote-title').value=en?'3D Printing Quote':'Devis — Impression 3D';
   if($('invoice-title').value==='Facture — Impression 3D'||$('invoice-title').value==='3D Printing Invoice')$('invoice-title').value=en?'3D Printing Invoice':'Facture — Impression 3D';
   if($('page-title').value==='Calculateur impression 3D'||$('page-title').value==='3D Printing Cost Calculator')$('page-title').value=en?'3D Printing Cost Calculator':'Calculateur impression 3D';
+  if(catalogDiscoveryResult)renderCatalogDiscoveryResults(catalogDiscoveryResult);
   $('time-zone').placeholder=en?'Europe/Brussels or UTC':'Europe/Brussels ou UTC';
 }
 async function uploadAsset(kind) {

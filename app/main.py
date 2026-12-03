@@ -16,7 +16,7 @@ import ipaddress
 import secrets
 import anyio
 from contextlib import asynccontextmanager
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from email.message import EmailMessage
 from email.utils import formataddr, parseaddr
 from html import escape
@@ -49,7 +49,8 @@ from reportlab.platypus import Flowable, Image as PDFImage, KeepTogether, Paragr
 from .pricing import calculate, prepare_calculation_inputs
 from .database import CURRENT_SCHEMA_VERSION, DatabaseLock, connect_database, current_connection, initialize_database, read_persisted_document, read_persisted_state, write_persisted_state
 from .jobs import background_job_history, background_job_status, enqueue_background_task, redis_connection, retry_background_job
-from .sources import normalize_esun_url, now_iso, refresh_bambu, refresh_creg, refresh_currency_rates, validate_catalog_url
+from .sources import (CatalogRateLimitedError, discover_catalog_sources, normalize_esun_url,
+                      now_iso, refresh_bambu, refresh_creg, refresh_currency_rates, validate_catalog_url)
 from .auth import (authenticate_and_create_session, audit_event, authentik_user,
                    current_auth_context, external_login_profile, local_users, normalize_roles, normalize_username,
                    record_external_login, revoke_session)
@@ -209,7 +210,7 @@ def seed_state() -> dict[str, Any]:
         "catalog_sources": [{
             "id": "bambu-eu", "name": "Bambu Lab EU",
             "url": os.getenv("BAMBU_COLLECTION_URL", "https://bambulab-eu.myshopify.com/en-be/collections/bambu-lab-3d-printer-filament"),
-            "enabled": True,
+            "enabled": True, "currency": "EUR", "region": "Europe",
         }],
         "manual_tariffs": [], "catalog": [],
         "catalog_sync": {"status": "pending", "message": "Aucun prix de filament chargé. Actualisez les catalogues pour récupérer les tarifs courants.", "fetched_at": None},
@@ -397,12 +398,15 @@ def invoice_payment_details(invoice: dict[str, Any]) -> dict[str, Any]:
     return details if isinstance(details, dict) else {}
 
 
-def refresh_sources() -> dict[str, Any]:
+def refresh_sources(source_ids: list[str] | None = None) -> dict[str, Any]:
     with LOCK:
         state = read_state(include_documents=False)
+        saved_currency_rates = state.get("currency_rates", {}).get("rates", {"EUR": 1})
         sources = [dict(source) for source in state.get("catalog_sources", seed_state()["catalog_sources"])]
         for source in sources:
             source["url"] = normalize_esun_url(source.get("url", "")) if source.get("url") else source.get("url", "")
+        selected_ids = {str(source.get("id", source.get("name", "catalogue"))) for source in sources} if source_ids is None else {str(item) for item in source_ids}
+        target_sources = [source for source in sources if str(source.get("id", source.get("name", "catalogue"))) in selected_ids]
         state["catalog_sources"] = sources
         started_at = now_iso()
         log_id = uuid4().hex
@@ -421,24 +425,49 @@ def refresh_sources() -> dict[str, Any]:
             source_id = source.get("id", source.get("name", "catalogue"))
             previous = previous_source_states.get(source_id, {})
             previous = previous if isinstance(previous, dict) else {}
-            source_states[source_id] = {
-                **previous,
-                "name": source.get("name", source_id),
-                "url": source.get("url", ""),
-                "status": "pending" if source.get("enabled", True) else "disabled",
-                "last_attempt": started_at,
-                "last_error": None,
-            }
+            if source_id in selected_ids:
+                retry_at = None
+                if previous.get("rate_limited") is True and previous.get("retry_at"):
+                    try:
+                        retry_at = datetime.fromisoformat(str(previous["retry_at"]).replace("Z", "+00:00"))
+                        if retry_at.tzinfo is None:
+                            retry_at = retry_at.replace(tzinfo=timezone.utc)
+                    except (TypeError, ValueError):
+                        retry_at = None
+                defer_retry = retry_at is not None and retry_at.astimezone(timezone.utc) > datetime.now(timezone.utc)
+                source_states[source_id] = {
+                    **previous,
+                    "name": source.get("name", source_id),
+                    "url": source.get("url", ""),
+                    "status": ("error" if defer_retry else "pending") if source.get("enabled", True) else "disabled",
+                    "last_attempt": started_at,
+                    "last_error": previous.get("last_error") if defer_retry else None,
+                }
+            else:
+                source_states[source_id] = {**previous, "name": source.get("name", source_id), "url": source.get("url", "")}
         catalog_sync["sources"] = source_states
         catalog_sync["is_refreshing"] = True
-        catalog_sync["last_attempt"] = started_at
+        if source_ids is None:
+            # Scoped worker retries do not count as a full catalogue attempt.
+            catalog_sync["last_attempt"] = started_at
         write_state(state)
 
     fresh_records: list[dict[str, Any]] = []
     errors: list[str] = []
     failed_ids: list[str] = []
     duplicate_source_ids: list[str] = []
-    enabled_sources = [source for source in sources if source.get("enabled", True)]
+    enabled_sources = [source for source in target_sources if source.get("enabled", True)]
+    currency_result: dict[str, Any] | None = None
+    currency_error: str | None = None
+    current_currency_rates = saved_currency_rates if isinstance(saved_currency_rates, dict) else {"EUR": 1}
+    if source_ids is None:
+        try:
+            currency_result = refresh_currency_rates()
+            current_currency_rates = currency_result.get("rates", current_currency_rates)
+            LOGGER.info("Taux de change BCE actualisés (%s)", currency_result.get("period"))
+        except Exception as exc:
+            currency_error = str(exc)
+            LOGGER.warning("Taux BCE: actualisation impossible: %s", exc)
 
     def record_progress(message: str, source_id: str | None = None) -> None:
         with LOCK:
@@ -459,10 +488,26 @@ def refresh_sources() -> dict[str, Any]:
     seen_source_urls: dict[tuple[str, str], str] = {}
     for source in sources:
         source_id = source.get("id", source.get("name", "catalogue"))
+        if source_id not in selected_ids:
+            continue
         source_name = source.get("name", source_id)
         if not source.get("enabled", True):
             LOGGER.info("Catalogue %s: désactivé", source_name)
             record_progress(f"{source_name} : catalogue désactivé.", source_id)
+            continue
+        retry_at = None
+        if source_states[source_id].get("rate_limited") is True and source_states[source_id].get("retry_at"):
+            try:
+                retry_at = datetime.fromisoformat(str(source_states[source_id]["retry_at"]).replace("Z", "+00:00"))
+                if retry_at.tzinfo is None:
+                    retry_at = retry_at.replace(tzinfo=timezone.utc)
+            except (TypeError, ValueError):
+                retry_at = None
+        if retry_at is not None and retry_at.astimezone(timezone.utc) > datetime.now(timezone.utc):
+            source_states[source_id]["status"] = "error"
+            errors.append(f"{source_name}: HTTP 429; reprise automatique prévue après {source_states[source_id]['retry_at']}.")
+            failed_ids.append(source_id)
+            record_progress(f"{source_name} : reprise différée jusqu’au {source_states[source_id]['retry_at']} après limitation HTTP 429.", source_id)
             continue
         parsed_source_url = urlsplit(str(source.get("url", "")).strip().replace("\\", ""))
         canonical_host = (parsed_source_url.hostname or "").lower()
@@ -485,48 +530,71 @@ def refresh_sources() -> dict[str, Any]:
         LOGGER.info("Catalogue %s: actualisation démarrée (%s)", source_name, source.get("url", ""))
         try:
             fresh = refresh_bambu(source_url=source["url"], source_name=source_name, source_id=source_id)
+            currency = str(source.get("currency") or "EUR").upper()
+            if currency != "EUR":
+                rate = float(current_currency_rates.get(currency) or 0)
+                if not math.isfinite(rate) or rate <= 0:
+                    raise ValueError(f"Taux BCE indisponible pour convertir {currency} en EUR; le dernier catalogue valide est conservé.")
+                for product in fresh["products"]:
+                    product["price_eur"] = round(float(product["price_eur"]) / rate, 2)
+                    if product.get("compare_at_price_eur") is not None:
+                        product["compare_at_price_eur"] = round(float(product["compare_at_price_eur"]) / rate, 2)
             fresh_records.extend(fresh["products"])
             source["url"] = fresh.get("source", source["url"])
             source_states[source_id].update({
                 "name": source_name,
                 "url": source["url"],
+                "last_success_url": source["url"],
                 "status": "success",
                 "count": fresh["count"],
                 "last_success": fresh["fetched_at"],
                 "last_error": None,
+                "rate_limited": False,
+                "retry_at": None,
+                "rate_limit_attempts": 0,
             })
             record_progress(f"{source_name} : succès, {fresh['count']} références chargées.", source_id)
             LOGGER.info("Catalogue %s: actualisation réussie (%s références)", source_name, fresh["count"])
+        except CatalogRateLimitedError as exc:
+            error = str(exc)
+            errors.append(f"{source_name}: {error}")
+            failed_ids.append(source_id)
+            try:
+                attempts = int(source_states[source_id].get("rate_limit_attempts") or 0) + 1
+            except (TypeError, ValueError):
+                attempts = 1
+            backoff = min(300 * (2 ** min(attempts - 1, 10)), 6 * 60 * 60)
+            delay = min(max(float(exc.retry_after_seconds), float(backoff)), 24 * 60 * 60)
+            retry_at = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat(timespec="seconds")
+            source_states[source_id].update({"status": "error", "last_error": error, "rate_limited": True,
+                                             "rate_limit_attempts": attempts, "retry_after_seconds": int(delay),
+                                             "retry_at": retry_at})
+            record_progress(f"{source_name} : limitée temporairement (HTTP 429); reprise automatique prévue après {retry_at}.", source_id)
+            LOGGER.warning("Catalogue %s limité (HTTP 429); reprise prévue dans %.0f s", source_name, delay)
         except Exception as exc:
             error = str(exc)
             errors.append(f"{source_name}: {error}")
             failed_ids.append(source_id)
-            source_states[source_id].update({"status": "error", "last_error": error})
+            source_states[source_id].update({"status": "error", "last_error": error, "rate_limited": False, "retry_at": None})
             record_progress(f"{source_name} : échec — {error}", source_id)
             LOGGER.warning("Catalogue %s: actualisation impossible: %s", source_name, error)
 
     electricity_result: dict[str, Any] | None = None
     electricity_error: str | None = None
-    try:
-        electricity_result = refresh_creg()
-    except Exception as exc:
-        electricity_error = str(exc)
-        LOGGER.warning("CREG: actualisation impossible: %s", exc)
-
-    currency_result: dict[str, Any] | None = None
-    currency_error: str | None = None
-    try:
-        currency_result = refresh_currency_rates()
-        LOGGER.info("Taux de change BCE actualisés (%s)", currency_result.get("period"))
-    except Exception as exc:
-        currency_error = str(exc)
-        LOGGER.warning("Taux BCE: actualisation impossible: %s", exc)
+    if source_ids is None:
+        try:
+            electricity_result = refresh_creg()
+        except Exception as exc:
+            electricity_error = str(exc)
+            LOGGER.warning("CREG: actualisation impossible: %s", exc)
 
     with LOCK:
         state = read_state(include_documents=False)
         if fresh_records:
             successful_keys = {item["key"] for item in fresh_records}
             successful_sources = {item["source_id"] for item in fresh_records}
+            touched_source_ids = {str(source.get("id", source.get("name", "catalogue"))) for source in target_sources}
+            enabled_source_ids = {str(source.get("id", source.get("name", "catalogue"))) for source in sources if source.get("enabled", True)}
             archived_by_key = {
                 item.get("key"): {**item, "available": False}
                 for item in state.get("catalog", [])
@@ -539,8 +607,27 @@ def refresh_sources() -> dict[str, Any]:
                 for item in state.get("catalog", [])
                 if item.get("source_id", "bambu-eu") in failed_ids
             }
+            untouched_by_key = {
+                item.get("key"): item
+                for item in state.get("catalog", [])
+                if item.get("source_id", "bambu-eu") not in touched_source_ids
+                and item.get("source_id", "bambu-eu") in enabled_source_ids
+            }
+            removed_source_by_key = {
+                item.get("key"): {**item, "available": False}
+                for item in state.get("catalog", [])
+                if item.get("source_id", "bambu-eu") not in enabled_source_ids
+            }
             fresh_by_key = {item["key"]: item for item in fresh_records}
-            state["catalog"] = list(fresh_by_key.values()) + list(archived_by_key.values()) + list(preserved_by_key.values())
+            state["catalog"] = (list(fresh_by_key.values()) + list(archived_by_key.values()) +
+                                 list(preserved_by_key.values()) + list(untouched_by_key.values()) +
+                                 list(removed_source_by_key.values()))
+        else:
+            enabled_source_ids = {str(source.get("id", source.get("name", "catalogue"))) for source in sources if source.get("enabled", True)}
+            state["catalog"] = [
+                {**item, "available": False} if item.get("source_id", "bambu-eu") not in enabled_source_ids else item
+                for item in state.get("catalog", [])
+            ]
         if duplicate_source_ids:
             for item in state.get("catalog", []):
                 if item.get("source_id", "bambu-eu") in duplicate_source_ids:
@@ -553,21 +640,38 @@ def refresh_sources() -> dict[str, Any]:
         catalog_sync = state.setdefault("catalog_sync", {})
         if not isinstance(catalog_sync, dict):
             catalog_sync = state["catalog_sync"] = {}
-        catalog_sync["source"] = ", ".join(source.get("name", "") for source in enabled_sources)
+        catalog_sync["source"] = ", ".join(source.get("name", "") for source in sources if source.get("enabled", True))
         catalog_sync["sources"] = source_states
+        current_source_errors = [str(item.get("last_error")) for item in source_states.values()
+                                 if item.get("status") == "error" and item.get("last_error")]
+        attempted_source_errors = [str(source_states[source_id].get("last_error")) for source_id in selected_ids
+                                   if source_id in source_states and source_states[source_id].get("status") == "error"
+                                   and source_states[source_id].get("last_error")]
         if fresh_records:
-            catalog_sync.update({"fetched_at": now_iso(), "status": "partial" if errors or duplicate_source_ids else "ok", "count": len(fresh_records)})
+            if source_ids is None:
+                # Only a full refresh can advance the timestamp used to decide
+                # when the next automatic full refresh is due.
+                catalog_sync.update({"fetched_at": now_iso(), "status": "partial" if current_source_errors or duplicate_source_ids else "ok", "count": len(fresh_records)})
+            else:
+                # A deferred retry refreshes only selected sources. Preserve the
+                # full-refresh timestamp and report the total available catalogue,
+                # not just the subset fetched by this task.
+                catalog_sync.update({
+                    "status": "partial" if current_source_errors or duplicate_source_ids else "ok",
+                    "count": sum(1 for item in state.get("catalog", []) if item.get("available", True)),
+                })
         elif errors:
-            catalog_sync["status"] = "error"
+            if source_ids is None:
+                catalog_sync["status"] = "error"
         elif not enabled_sources:
             catalog_sync["status"] = "disabled"
         catalog_sync["is_refreshing"] = False
-        catalog_sync["last_error"] = " | ".join(errors) if errors else None
+        catalog_sync["last_error"] = " | ".join(current_source_errors) if current_source_errors else None
 
         if electricity_result is not None:
             state["electricity"] = electricity_result
             electricity_message = f"CREG : succès, tarifs {electricity_result.get('period', '')}."
-        else:
+        elif electricity_error:
             state["electricity"] = {
                 **state.get("electricity", {}),
                 "last_error": electricity_error,
@@ -577,7 +681,7 @@ def refresh_sources() -> dict[str, Any]:
         if currency_result is not None:
             state["currency_rates"] = currency_result
             currency_message = f"Taux de change BCE : succès, période {currency_result.get('period') or 'courante'}."
-        else:
+        elif currency_error:
             state["currency_rates"] = {
                 **state.get("currency_rates", {}),
                 "status": "error",
@@ -588,13 +692,17 @@ def refresh_sources() -> dict[str, Any]:
 
         log_entry = next((item for item in state.get("refresh_log", []) if item.get("id") == log_id), None)
         if log_entry is not None:
-            log_entry.setdefault("messages", []).extend([electricity_message, currency_message])
-            partial = bool(errors or duplicate_source_ids or electricity_error or currency_error or not enabled_sources)
+            if source_ids is None:
+                log_entry.setdefault("messages", []).extend([electricity_message, currency_message])
+            run_source_errors = current_source_errors if source_ids is None else attempted_source_errors
+            partial = bool(errors or duplicate_source_ids or run_source_errors or electricity_error or currency_error or not enabled_sources)
             log_entry["status"] = "error" if errors and not fresh_records else "partial" if partial else "success"
             log_entry["completed_at"] = now_iso()
         write_state(state)
 
     result_errors = list(errors)
+    if source_ids is not None:
+        result_errors = attempted_source_errors
     if duplicate_source_ids:
         result_errors.extend(
             f"{source_states[source_id].get('name', source_id)} : URL de catalogue dupliquée."
@@ -701,6 +809,8 @@ def required_roles(path: str) -> set[str] | None:
         return {"quotes", "billing"}
     if path.startswith("/api/stock/import-jobs/") or path.startswith("/api/stock/export-jobs/") or path.startswith("/api/stock/exports/"):
         return {"stock"}
+    if path.startswith("/api/catalogs/"):
+        return {"admin"}
     if path == "/stock" or path.startswith("/api/stock"):
         if path == "/api/stock/filament-options":
             return {"quotes"}
@@ -1752,6 +1862,10 @@ def save_settings(payload: dict[str, Any]) -> dict[str, str]:
             if not source.get("name", "").strip() or not source.get("url", "").strip() or len(source["name"]) > 100 or len(source["url"]) > 2048:
                 raise ValueError("Chaque catalogue doit avoir un nom et une URL.")
             source["url"] = validate_catalog_url(normalize_esun_url(source["url"]))
+            source["currency"] = str(source.get("currency", "EUR")).strip().upper()
+            if source["currency"] not in {"EUR", "USD", "GBP", "CHF", "CAD", "AUD", "JPY"}:
+                raise ValueError("Choisissez la devise utilisée par les prix de ce catalogue.")
+            source["region"] = str(source.get("region") or "").strip()[:80]
             if not source.get("id"):
                 source["id"] = uuid4().hex[:12]
         for tariff in tariffs:
@@ -1994,6 +2108,19 @@ def save_settings(payload: dict[str, Any]) -> dict[str, str]:
         state = read_state(include_documents=False)
         previous_provider = state.get("app_settings", {}).get("auth_provider", "local")
         state["machines"] = machines
+        previous_catalogs = {str(item.get("id", item.get("name", "catalogue"))): item
+                             for item in state.get("catalog_sources", []) if isinstance(item, dict)}
+        catalog_states = state.get("catalog_sync", {}).get("sources", {})
+        if isinstance(catalog_states, dict):
+            for source in catalogs:
+                source_id = str(source.get("id", source.get("name", "catalogue")))
+                previous = previous_catalogs.get(source_id, {})
+                if previous and (previous.get("url") != source.get("url") or previous.get("currency", "EUR") != source.get("currency", "EUR")):
+                    current_source_state = catalog_states.get(source_id)
+                    if isinstance(current_source_state, dict):
+                        current_source_state.update({"url": source.get("url", ""), "status": "pending",
+                                                     "last_error": None, "rate_limited": False, "retry_at": None,
+                                                     "rate_limit_attempts": 0})
         state["catalog_sources"] = catalogs
         state["manual_tariffs"] = tariffs
         state["app_settings"] = {**state.get("app_settings", seed_state()["app_settings"]), **app_settings}
@@ -2045,6 +2172,26 @@ def refresh_endpoint() -> dict[str, str]:
         raise HTTPException(status_code=503, detail="La file Redis est indisponible; actualisation non lancée.") from exc
     return {"status": "started", "job_id": job.id,
             "message": "Actualisation déjà en cours." if already_active else "Actualisation lancée; les données valides restent visibles pendant le traitement."}
+
+
+@app.post("/api/catalogs/discover", status_code=202)
+def discover_catalogs_endpoint(payload: dict[str, Any]) -> dict[str, str]:
+    query = str(payload.get("query") or "").strip()
+    if not query or len(query) > 500:
+        raise HTTPException(status_code=422, detail="Saisissez une marque connue ou une URL HTTPS publique.")
+    query_key = hashlib.sha256(query.casefold().encode("utf-8")).hexdigest()[:32]
+    try:
+        job, already_active = enqueue_background_task(
+            "app.tasks.discover_catalogs_task", "catalog-discovery", 3600,
+            unique_key=query_key, task_args=(query,),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        LOGGER.exception("Recherche de catalogues impossible à mettre en file")
+        raise HTTPException(status_code=503, detail="La file Redis est indisponible; recherche non lancée.") from exc
+    return {"status": "started", "job_id": job.id,
+            "message": "Recherche déjà en cours." if already_active else "Recherche lancée dans le worker."}
 
 
 @app.get("/api/jobs/{job_id}")

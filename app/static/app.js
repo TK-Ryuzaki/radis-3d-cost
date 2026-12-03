@@ -476,7 +476,7 @@ function renderCatalogStatuses() {
     const name = document.createElement('b'); name.textContent = source.name;
     const badge = document.createElement('span'); badge.className = `catalog-status-badge status-${state.status}`;
     const labels=data.app_settings.language==='en'?{pending:'Pending',loading:'Refreshing…',success:'Current',error:'Failed',disabled:'Disabled',duplicate:'Duplicate URL',not_started:'Not refreshed yet'}:{pending:'En attente',loading:'Actualisation…',success:'À jour',error:'Échec',disabled:'Désactivé',duplicate:'URL en double',not_started:'Pas encore actualisé'};
-    badge.textContent = labels[state.status] || state.status;
+    badge.textContent = state.rate_limited ? (data.app_settings.language==='en'?'Retry scheduled':'Reprise planifiée') : (labels[state.status] || state.status);
     row.append(name, badge);
     const detail = document.createElement('span'); detail.className = 'catalog-status-detail';
     if (state.status === 'error') {
@@ -484,7 +484,9 @@ function renderCatalogStatuses() {
       const lastSuccess = state.last_success
         ? (window.radisFormatDate ? window.radisFormatDate(state.last_success,{dateStyle:'short',timeStyle:'short'}) : new Date(state.last_success).toLocaleString(localeCode()))
         : (english ? 'no previous success' : 'aucun succès précédent');
-      detail.textContent = `${state.last_error || (english ? 'Unknown error' : 'Erreur inconnue')} · ${english ? 'Last success' : 'Dernier succès'} : ${lastSuccess}`;
+      const retryAt=state.rate_limited&&state.retry_at?` · ${english?'Retry after':'Reprise après'} ${window.radisFormatDate?window.radisFormatDate(state.retry_at,{dateStyle:'short',timeStyle:'short'}):new Date(state.retry_at).toLocaleString(localeCode())}`:'';
+      const previousSource=state.last_success_url&&state.url&&state.last_success_url!==state.url?` · ${english?'Last valid URL':'Dernière URL valide'}: ${state.last_success_url}`:'';
+      detail.textContent = `${state.last_error || (english ? 'Unknown error' : 'Erreur inconnue')} · ${english ? 'Last success' : 'Dernier succès'} : ${lastSuccess}${retryAt}${previousSource}`;
     }
     else if (state.status === 'duplicate') detail.textContent = data.app_settings.language==='en'?`Duplicate of ${state.duplicate_of}`:`Même URL que ${state.duplicate_of}`;
     else if (state.count != null) detail.textContent = `${state.count} ${data.app_settings.language==='en'?'items':'références'}${state.last_success ? ` · ${window.radisFormatDate?window.radisFormatDate(state.last_success,{dateStyle:'short',timeStyle:'short'}):new Date(state.last_success).toLocaleString(localeCode())}` : ''}`;

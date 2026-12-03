@@ -2,18 +2,23 @@
 
 Les images suivent le versionnage sémantique. Les notes de chaque version sont reprises dans une Release GitHub et restent consignées ici.
 
-## [Prochaine version]
+## [0.6.1] - 2026-12-03
 
 ### Ajouté
 
 - Paramètres > Sites externes permet de configurer l’URL Manyfold et de choisir si son raccourci s’affiche dans le header; il s’ouvre dans un nouvel onglet pour les utilisateurs connectés.
 - Le pied de page relie les notes de la version installée et affiche la licence PolyForm Noncommercial 1.0.0, que l’application soit à jour ou non.
+- Paramètres > Catalogues propose une recherche asynchrone par marque ou URL publique. Elle inspecte le sitemap et affiche les collections/fiches produit reconnues, leur nombre de références tarifées, la devise et le marché avant ajout.
+- Les fiches Shopify peuvent être ajoutées directement comme source, ce qui permet d’intégrer un produit absent de sa collection principale, comme PETG Basic.
 
 ### Corrigé
 
 - Le champ Nom des matériels accepte du texte libre et ne suggère que les matériels déjà enregistrés; le catalogue de filaments ne fournit plus de suggestions dans cette section.
 - En cas d’échec d’actualisation, l’état du catalogue indique aussi la date et l’heure de sa dernière réussite connue.
 - Les échecs de catalogue sont signalés par un voyant dans l’en-tête du panneau; ils ne sont plus répétés dans le bandeau orange de la page principale.
+- Les utilisateurs non-Admins ne voient plus le bouton d’actualisation manuelle des catalogues. Les endpoints de recherche et d’actualisation restent protégés côté serveur.
+- Les HTTP 429 interrompent les requêtes vers la boutique et programment une reprise dans le worker selon `Retry-After`, avec temporisation croissante si le fournisseur limite encore les accès. La reprise ne recharge que les sources concernées et conserve les derniers prix valides.
+- Après une modification d’URL sur la même ligne, l’ancien catalogue est conservé si la nouvelle adresse échoue. Après réussite, les anciennes références absentes sont archivées; les sources retirées ou désactivées sont conservées indisponibles.
 
 ### Amélioré
 
