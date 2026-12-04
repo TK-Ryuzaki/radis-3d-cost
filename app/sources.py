@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import ipaddress
 import math
 import os
+import random
 import re
 import socket
 import time
@@ -73,13 +74,13 @@ def _safe_get(
     for _ in range(6):
         _assert_public_https(current)
         response = session.get(current, params=params, timeout=timeout, allow_redirects=False, stream=True)
-        if response.status_code == 429:
+        if _is_rate_limited_response(response):
             delay = _worker_rate_limit_delay(response)
             host = urlsplit(current).hostname or "source"
-            LOGGER.warning("HTTP 429 pour %s; reprise différée de %.1f s", host, delay)
+            LOGGER.warning("Limitation fournisseur pour %s; délai annoncé ou de secours: %.1f s", host, delay)
             response.close()
             raise CatalogRateLimitedError(
-                f"Le fournisseur limite temporairement les requêtes (HTTP 429); nouvelle tentative après {int(delay)} s.",
+                "Le fournisseur limite temporairement les requêtes; le worker reprendra selon l’échéance affichée.",
                 delay,
             )
         params = None
@@ -117,12 +118,12 @@ def _safe_post_json(
         headers={"Accept": "application/json", "Content-Type": "application/json"},
     )
     try:
-        if response.status_code == 429:
+        if _is_rate_limited_response(response):
             delay = _worker_rate_limit_delay(response)
             host = urlsplit(url).hostname or "source"
-            LOGGER.warning("HTTP 429 pour %s; reprise différée de %.1f s", host, delay)
+            LOGGER.warning("Limitation fournisseur pour %s; délai annoncé ou de secours: %.1f s", host, delay)
             raise CatalogRateLimitedError(
-                f"Le fournisseur limite temporairement les requêtes (HTTP 429); nouvelle tentative après {int(delay)} s.",
+                "Le fournisseur limite temporairement les requêtes; le worker reprendra selon l’échéance affichée.",
                 delay,
             )
         if 300 <= response.status_code < 400:
@@ -148,11 +149,72 @@ def _safe_post_json(
         response.close()
 
 
+def _rate_limit_header(response: requests.Response, *names: str) -> str:
+    headers = response.headers
+    for name in names:
+        value = headers.get(name, "")
+        if value is not None and str(value).strip():
+            return str(value).strip()
+    return ""
+
+
+def _x_rate_limit_reset_seconds(response: requests.Response) -> float | None:
+    """Read X-RateLimit-Reset / RateLimit-Reset as an epoch or delta in seconds."""
+    raw_reset = _rate_limit_header(response, "X-RateLimit-Reset", "RateLimit-Reset")
+    if not raw_reset:
+        return None
+    delay: float | None = None
+    try:
+        reset_value = float(raw_reset)
+        if math.isfinite(reset_value):
+            if reset_value >= 1_000_000_000_000:  # tolerate millisecond epochs
+                reset_value /= 1000
+            if reset_value >= 1_000_000_000:  # conventional Unix timestamp
+                delay = reset_value - datetime.now(timezone.utc).timestamp()
+            elif 0 < reset_value <= HTTP_429_MAX_DELAY_SECONDS:
+                delay = reset_value  # some providers expose a relative reset interval
+    except ValueError:
+        try:
+            reset_at = parsedate_to_datetime(raw_reset)
+            if reset_at.tzinfo is None:
+                reset_at = reset_at.replace(tzinfo=timezone.utc)
+            delay = (reset_at - datetime.now(timezone.utc)).total_seconds()
+        except (TypeError, ValueError, OverflowError):
+            try:
+                reset_at = datetime.fromisoformat(raw_reset.replace("Z", "+00:00"))
+                if reset_at.tzinfo is None:
+                    reset_at = reset_at.replace(tzinfo=timezone.utc)
+                delay = (reset_at - datetime.now(timezone.utc)).total_seconds()
+            except (TypeError, ValueError, OverflowError):
+                return None
+    if delay is None or not math.isfinite(delay) or delay <= 0:
+        return None
+    return min(delay, HTTP_429_MAX_DELAY_SECONDS)
+
+
+def _rate_limit_remaining(response: requests.Response) -> float | None:
+    raw_remaining = _rate_limit_header(response, "X-RateLimit-Remaining", "RateLimit-Remaining")
+    if not raw_remaining:
+        return None
+    try:
+        value = float(raw_remaining)
+    except ValueError:
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _is_rate_limited_response(response: requests.Response) -> bool:
+    """Recognize 429s and provider 403s that explicitly report an exhausted quota."""
+    if response.status_code == 429:
+        return True
+    remaining = _rate_limit_remaining(response)
+    return response.status_code == 403 and remaining is not None and remaining <= 0
+
+
 def _parse_retry_after(response: requests.Response, attempt: int) -> float:
-    raw_delay = response.headers.get("Retry-After", "").strip()
-    if not raw_delay:
-        delay = float(2 ** (attempt + 1))
-    else:
+    raw_delay = _rate_limit_header(response, "Retry-After")
+    delays: list[float] = []
+    if raw_delay:
         try:
             delay = float(raw_delay)
         except ValueError:
@@ -163,6 +225,17 @@ def _parse_retry_after(response: requests.Response, attempt: int) -> float:
                 delay = (retry_at - datetime.now(timezone.utc)).total_seconds()
             except (TypeError, ValueError, OverflowError):
                 delay = 300.0 * (2 ** attempt)
+        if math.isfinite(delay):
+            delays.append(max(1.0, delay))
+    reset_delay = _x_rate_limit_reset_seconds(response)
+    if reset_delay is not None:
+        delays.append(reset_delay)
+    if delays:
+        return min(max(delays), HTTP_429_MAX_DELAY_SECONDS)
+    if raw_delay:
+        delay = 300.0 * (2 ** attempt)
+    else:
+        delay = float(2 ** (attempt + 1))
     if not math.isfinite(delay):
         delay = float(2 ** (attempt + 1))
     return max(1.0, min(delay, HTTP_429_MAX_DELAY_SECONDS))
@@ -177,11 +250,27 @@ def _retry_after_seconds(response: requests.Response, attempt: int) -> float | N
 
 
 def _worker_rate_limit_delay(response: requests.Response) -> float:
-    """Resolve Retry-After for the worker without sleeping in the request thread."""
-    if not response.headers.get("Retry-After", "").strip():
+    """Resolve provider rate-limit headers for the worker without sleeping inline."""
+    if not _rate_limit_header(response, "Retry-After") and _x_rate_limit_reset_seconds(response) is None:
         return 300.0
     short_delay = _retry_after_seconds(response, 0)
     return short_delay if short_delay is not None else _parse_retry_after(response, 0)
+
+
+def catalog_rate_limit_delay(attempts: int, retry_after_seconds: float) -> float:
+    """Return exponential worker backoff with additive jitter, never before Retry-After."""
+    try:
+        attempt = max(1, int(attempts))
+    except (TypeError, ValueError):
+        attempt = 1
+    backoff = min(300 * (2 ** min(attempt - 1, 10)), 6 * 60 * 60)
+    jitter_window = min(5 * 60, backoff * 0.2)
+    jitter = random.uniform(0.0, jitter_window)
+    try:
+        provider_delay = max(0.0, float(retry_after_seconds))
+    except (TypeError, ValueError):
+        provider_delay = 300.0
+    return min(max(provider_delay, float(backoff)) + jitter, 24 * 60 * 60)
 
 
 def parse_currency_rates(xml_content: bytes, source: str) -> dict[str, Any]:

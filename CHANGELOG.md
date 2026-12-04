@@ -2,6 +2,15 @@
 
 Les images suivent le versionnage sémantique. Les notes de chaque version sont reprises dans une Release GitHub et restent consignées ici.
 
+## [0.6.4] - 2026-12-04
+
+### Amélioré
+
+- Les catalogues respectent `Retry-After` et les en-têtes `X-RateLimit-Reset` / `RateLimit-Reset`; un HTTP 403 n’est traité comme une limitation que si `X-RateLimit-Remaining` indique un quota épuisé.
+- Les reprises combinent le délai annoncé par le fournisseur avec un backoff exponentiel et une gigue positive aléatoire, sans retenter avant la date demandée. En l’absence d’en-tête utile, le worker conserve son délai de secours.
+- Les appels de catalogue restent séquentiels et une seule tâche d’actualisation peut s’exécuter à la fois.
+- L’interface montre la vraie échéance planifiée par le worker au lieu du délai de 60 secondes indiqué par l’erreur brute.
+
 ## [0.6.3] - 2026-12-03
 
 ### Corrigé
