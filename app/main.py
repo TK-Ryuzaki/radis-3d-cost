@@ -49,8 +49,9 @@ from reportlab.platypus import Flowable, Image as PDFImage, KeepTogether, Paragr
 from .pricing import calculate, prepare_calculation_inputs
 from .database import CURRENT_SCHEMA_VERSION, DatabaseLock, connect_database, current_connection, initialize_database, read_persisted_document, read_persisted_state, write_persisted_state
 from .jobs import background_job_history, background_job_status, enqueue_background_task, redis_connection, retry_background_job
-from .sources import (CatalogRateLimitedError, discover_catalog_sources, normalize_esun_url,
-                      now_iso, refresh_catalog_source, refresh_creg, refresh_currency_rates, validate_catalog_url)
+from .sources import (CatalogRateLimitedError, catalog_rate_limit_delay, discover_catalog_sources,
+                      normalize_esun_url, now_iso, refresh_catalog_source, refresh_creg,
+                      refresh_currency_rates, validate_catalog_url)
 from .auth import (authenticate_and_create_session, audit_event, authentik_user,
                    current_auth_context, external_login_profile, local_users, normalize_roles, normalize_username,
                    record_external_login, revoke_session)
@@ -566,8 +567,7 @@ def refresh_sources(source_ids: list[str] | None = None) -> dict[str, Any]:
                 attempts = int(source_states[source_id].get("rate_limit_attempts") or 0) + 1
             except (TypeError, ValueError):
                 attempts = 1
-            backoff = min(300 * (2 ** min(attempts - 1, 10)), 6 * 60 * 60)
-            delay = min(max(float(exc.retry_after_seconds), float(backoff)), 24 * 60 * 60)
+            delay = catalog_rate_limit_delay(attempts, exc.retry_after_seconds)
             retry_at = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat(timespec="seconds")
             source_states[source_id].update({"status": "error", "last_error": error, "rate_limited": True,
                                              "rate_limit_attempts": attempts, "retry_after_seconds": int(delay),

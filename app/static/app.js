@@ -486,7 +486,10 @@ function renderCatalogStatuses() {
         : (english ? 'no previous success' : 'aucun succès précédent');
       const retryAt=state.rate_limited&&state.retry_at?` · ${english?'Retry after':'Reprise après'} ${window.radisFormatDate?window.radisFormatDate(state.retry_at,{dateStyle:'short',timeStyle:'short'}):new Date(state.retry_at).toLocaleString(localeCode())}`:'';
       const previousSource=state.last_success_url&&state.url&&state.last_success_url!==state.url?` · ${english?'Last valid URL':'Dernière URL valide'}: ${state.last_success_url}`:'';
-      detail.textContent = `${state.last_error || (english ? 'Unknown error' : 'Erreur inconnue')} · ${english ? 'Last success' : 'Dernier succès'} : ${lastSuccess}${retryAt}${previousSource}`;
+      const errorText = state.rate_limited
+        ? (english ? 'The supplier rate-limited this request; the worker will retry after the scheduled delay.' : 'La boutique a limité cette requête; le worker réessaiera à l’heure prévue après son délai de reprise.')
+        : (state.last_error || (english ? 'Unknown error' : 'Erreur inconnue'));
+      detail.textContent = `${errorText} · ${english ? 'Last success' : 'Dernier succès'} : ${lastSuccess}${retryAt}${previousSource}`;
     }
     else if (state.status === 'duplicate') detail.textContent = data.app_settings.language==='en'?`Duplicate of ${state.duplicate_of}`:`Même URL que ${state.duplicate_of}`;
     else if (state.count != null) detail.textContent = `${state.count} ${data.app_settings.language==='en'?'items':'références'}${state.last_success ? ` · ${window.radisFormatDate?window.radisFormatDate(state.last_success,{dateStyle:'short',timeStyle:'short'}):new Date(state.last_success).toLocaleString(localeCode())}` : ''}`;
