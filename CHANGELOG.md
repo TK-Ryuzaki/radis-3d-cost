@@ -2,6 +2,21 @@
 
 Les images suivent le versionnage sémantique. Les notes de chaque version sont reprises dans une Release GitHub et restent consignées ici.
 
+## [0.6.5] - 2026-12-05
+
+### Corrigé
+
+- Les totaux HT et TVA sont calculés au niveau du lot et conservés dans les devis et factures; le prix unitaire arrondi n’est plus remultiplié dans le Budget.
+- Les documents historiques sans total HT utilisent leur total TTC et leur taux de TVA pour retrouver le montant HT dans le Budget et dans les PDF régénérés.
+- Le Budget conserve les bons montants dans les lignes de factures, les indicateurs et le graphique mensuel, que la facture soit en attente ou payée.
+- Une déduction liée à un document additionne les grammes en décimal exact : vider une bobine exactement à zéro fonctionne, une sortie supérieure au solde est refusée et une seconde déduction du document reste bloquée.
+- Les saisies de stock acceptent la virgule ou le point décimal en français; une valeur mal formée affiche une erreur et ne crée pas de mouvement.
+- La quantité d’un frais personnalisé ne remplace plus le nombre de pièces du devis.
+
+### Amélioré
+
+- L’aperçu et les PDF indiquent le total HT du lot et le montant de TVA en plus des prix unitaires et du total TTC.
+
 ## [0.6.4] - 2026-12-04
 
 ### Amélioré
