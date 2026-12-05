@@ -92,6 +92,25 @@ async function api(url, method = 'GET', body) {
   return result;
 }
 function setStatus(message, error = false) { $('stock-status').textContent = message; $('stock-status').classList.toggle('error', error); }
+function parseStockNumber(value) {
+  const text=String(value??'').trim();
+  if(!/^[+-]?\d+(?:[.,]\d+)?$/.test(text))return NaN;
+  const number=Number(text.replace(',','.'));
+  return Number.isFinite(number)?number:NaN;
+}
+function promptStockNumber(message, initialValue, rule='positive') {
+  const raw=window.prompt(message,initialValue);
+  if(raw===null)return null;
+  const number=parseStockNumber(raw);
+  if(!Number.isFinite(number)){
+    setStatus(tr('Saisissez un nombre valide, par exemple 0,5.','Enter a valid number, for example 0.5.'),true);
+    return undefined;
+  }
+  if(rule==='positive'&&number<=0){setStatus(tr('La quantité doit être supérieure à zéro.','Quantity must be greater than zero.'),true);return undefined;}
+  if(rule==='nonzero'&&number===0){setStatus(tr('L’ajustement doit être différent de zéro.','The adjustment must not be zero.'),true);return undefined;}
+  if(rule==='nonnegative'&&number<0){setStatus(tr('Le coût total doit être positif ou nul.','Total cost must be zero or greater.'),true);return undefined;}
+  return number;
+}
 function makeButton(label, cls = 'history-link') { const button=document.createElement('button');button.type='button';button.className=cls;button.textContent=label;return button; }
 function input(value, type = 'text', step = '') { const element=document.createElement('input');element.value=value??'';element.type=type;if(type==='number'){element.min='0';if(step)element.step=step;}return element; }
 function cellText(row, value) { const cell=document.createElement('td');cell.textContent=value??'';row.append(cell);return cell; }
@@ -226,7 +245,7 @@ function renderFilaments() {
     cellText(row,item.location||'—');cellText(row,item.lot_code||item.id.slice(0,8));
     const actions=document.createElement('td');actions.className='stock-actions';
     const edit=makeButton(tr('Détails','Details'));edit.onclick=()=>openStockEditor('filament',item);
-    const consume=makeButton(tr('Sortie','Consume'));consume.onclick=async()=>{const amount=Number(prompt(tr('Poids consommé en grammes :','Consumed weight in grams:'),'0'));if(!Number.isFinite(amount)||amount<=0)return;try{await api(`/api/stock/filament/${item.id}/movement`,'POST',{type:'consume',quantity:amount,details:tr('Sortie manuelle','Manual use')});setStatus(tr('Stock déduit.','Stock consumed.'));await loadStock();}catch(error){setStatus(error.message,true);}};
+    const consume=makeButton(tr('Sortie','Consume'));consume.onclick=async()=>{const amount=promptStockNumber(tr('Poids consommé en grammes :','Consumed weight in grams:'),'0');if(amount===null||amount===undefined)return;try{await api(`/api/stock/filament/${item.id}/movement`,'POST',{type:'consume',quantity:amount,details:tr('Sortie manuelle','Manual use')});setStatus(tr('Stock déduit.','Stock consumed.'));await loadStock();}catch(error){setStatus(error.message,true);}};
     const qr=document.createElement('a');qr.href=`/api/stock/filaments/${item.id}/label.pdf?format=qr`;qr.textContent='QR 24 mm';qr.className='history-link';qr.target='_blank';
     const label=document.createElement('a');label.href=`/api/stock/filaments/${item.id}/label.pdf?format=description`;label.textContent='54 × 17 mm';label.className='history-link';label.target='_blank';
     const del=makeButton(tr('Supprimer','Delete'),'history-link history-delete');del.onclick=async()=>{if(!confirm(tr('Supprimer cette bobine ?','Delete this spool?')))return;try{await api(`/api/stock/filaments/${item.id}`,'DELETE');await loadStock();}catch(error){setStatus(error.message,true);}};
@@ -296,11 +315,11 @@ function renderMaterials() {
 }
 async function changeMaterial(item,type) {
   if(type==='adjustment'){
-    const delta=Number(prompt(tr(`Ajustement signé en ${item.unit} (ex. -1) :`,`Signed adjustment in ${item.unit} (e.g. -1):`),''));if(!Number.isFinite(delta)||delta===0)return;
+    const delta=promptStockNumber(tr(`Ajustement signé en ${item.unit} (ex. -1) :`,`Signed adjustment in ${item.unit} (e.g. -1):`),'','nonzero');if(delta===null||delta===undefined)return;
     try{await api(`/api/stock/material/${item.id}/movement`,'POST',{type,adjustment:delta,details:tr('Correction inventaire','Inventory adjustment')});setStatus(tr('Mouvement enregistré.','Movement saved.'));await loadStock();}catch(error){setStatus(error.message,true);}return;
   }
-  const amount=Number(prompt(`${type==='purchase'?tr('Quantité achetée','Quantity purchased'):tr('Quantité consommée','Quantity consumed')} (${item.unit}) :`,type==='purchase'?'1':'0'));if(!Number.isFinite(amount)||amount<=0)return;
-  let totalCost=0;if(type==='purchase'){totalCost=Number(prompt(tr('Coût total de cet achat (€) :','Total purchase cost (€):'),String(amount*item.unit_cost_eur)));if(!Number.isFinite(totalCost)||totalCost<0)return;}
+  const amount=promptStockNumber(`${type==='purchase'?tr('Quantité achetée','Quantity purchased'):tr('Quantité consommée','Quantity consumed')} (${item.unit}) :`,type==='purchase'?'1':'0');if(amount===null||amount===undefined)return;
+  let totalCost=0;if(type==='purchase'){totalCost=promptStockNumber(tr('Coût total de cet achat (€) :','Total purchase cost (€):'),String(amount*item.unit_cost_eur),'nonnegative');if(totalCost===null||totalCost===undefined)return;}
   try{await api(`/api/stock/material/${item.id}/movement`,'POST',{type,quantity:amount,total_cost_eur:totalCost,details:type==='purchase'?tr('Achat de matériel','Material purchase'):tr('Sortie manuelle','Manual use')});setStatus(tr('Mouvement enregistré.','Movement saved.'));await loadStock();}catch(error){setStatus(error.message,true);}
 }
 function renderMovements() {

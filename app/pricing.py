@@ -144,8 +144,8 @@ def calculate(payload: dict[str, Any]) -> dict[str, Any]:
     other = max(0.0, number(payload.get("other_eur", 0)))
     for fee in other_fees:
         price = max(0.0, number(fee.get("price_eur", 0)))
-        quantity = max(0.0, number(fee.get("quantity", 1), 1))
-        other += price * quantity
+        fee_quantity = max(0.0, number(fee.get("quantity", 1), 1))
+        other += price * fee_quantity
     failure_rate = min(0.999, max(0.0, number(payload.get("failure_rate", 0))))
     failure = (material_cost + electricity + depreciation + maintenance) * failure_rate / (1 - failure_rate) if failure_rate else 0
     total = material_cost + electricity + depreciation + maintenance + labor + other + failure
@@ -154,7 +154,11 @@ def calculate(payload: dict[str, Any]) -> dict[str, Any]:
     cost_each = total / quantity
     sale_ht_each = cost_each * (1 + markup)
     sale_ttc_each = sale_ht_each * (1 + vat)
+    sale_ht_total = sale_ht_each * quantity
+    sale_ttc_total = sale_ttc_each * quantity
     decimals = 0 if payload.get("currency") == "JPY" else 2
+    rounded_ht_total = round(sale_ht_total, decimals)
+    rounded_ttc_total = round(sale_ttc_total, decimals)
     return {
         "materials": materials,
         "material_grams": round(material_grams, 2),
@@ -169,6 +173,59 @@ def calculate(payload: dict[str, Any]) -> dict[str, Any]:
         "cost_each": round(cost_each, decimals),
         "sale_ht_each": round(sale_ht_each, decimals),
         "sale_ttc_each": round(sale_ttc_each, decimals),
-        "sale_ttc_total": round(sale_ttc_each * quantity, decimals),
+        "sale_ht_total": rounded_ht_total,
+        "sale_vat_total": round(max(0.0, rounded_ttc_total - rounded_ht_total), decimals),
+        "sale_ttc_total": rounded_ttc_total,
         "hours": round(hours, 3),
     }
+
+
+def sale_totals(calculation: dict[str, Any], inputs: dict[str, Any], currency: str = "EUR") -> tuple[float, float, float]:
+    """Return lot-level HT, VAT and TTC, including compatible fallbacks for old documents."""
+    calculation = calculation if isinstance(calculation, dict) else {}
+    inputs = inputs if isinstance(inputs, dict) else {}
+    try:
+        quantity = max(1.0, float(inputs.get("quantity") or 1))
+    except (TypeError, ValueError):
+        quantity = 1.0
+    gross_value = calculation.get("sale_ttc_total")
+    if gross_value is None:
+        try:
+            gross_value = float(calculation.get("sale_ttc_each") or 0) * quantity
+        except (TypeError, ValueError):
+            gross_value = 0
+    try:
+        gross = float(gross_value or 0)
+    except (TypeError, ValueError):
+        gross = 0.0
+
+    ht_value = calculation.get("sale_ht_total")
+    if ht_value is not None:
+        try:
+            amount_ht = float(ht_value or 0)
+        except (TypeError, ValueError):
+            amount_ht = 0.0
+    else:
+        try:
+            vat_rate = max(0.0, float(inputs.get("vat_rate") or 0))
+        except (TypeError, ValueError):
+            vat_rate = 0.0
+        if gross > 0:
+            amount_ht = gross / (1 + vat_rate)
+        else:
+            try:
+                amount_ht = float(calculation.get("sale_ht_each") or 0) * quantity
+            except (TypeError, ValueError):
+                amount_ht = gross
+
+    vat_value = calculation.get("sale_vat_total")
+    if vat_value is not None:
+        try:
+            vat = max(0.0, float(vat_value or 0))
+        except (TypeError, ValueError):
+            vat = max(0.0, gross - amount_ht)
+    else:
+        vat = max(0.0, gross - amount_ht)
+
+    decimals = 0 if str(currency).upper() == "JPY" else 2
+    return round(amount_ht, decimals), round(vat, decimals), round(gross, decimals)

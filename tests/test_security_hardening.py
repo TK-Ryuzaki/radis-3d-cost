@@ -6,17 +6,20 @@ import tempfile
 import asyncio
 import unittest
 from contextlib import nullcontext
+from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from defusedxml.common import DefusedXmlException
+from fastapi import HTTPException
 from starlette.responses import Response
 
 _test_data_dir = tempfile.TemporaryDirectory(prefix="radis-security-tests-")
 with patch.dict(os.environ, {"DATA_DIR": _test_data_dir.name}):
     from app import main as app_main
 from app.database import initial_admin_password_from_env
-from app.pricing import calculate, prepare_calculation_inputs
+from app.pricing import calculate, prepare_calculation_inputs, sale_totals
 from app.sources import parse_currency_rates
 
 
@@ -144,6 +147,206 @@ class CalculationInputTests(unittest.TestCase):
         self.assertEqual(result["depreciation"], 2.5)
         self.assertEqual(result["maintenance"], 2.5)
         self.assertGreater(result["total"], 0)
+
+    def test_other_fee_quantities_do_not_replace_piece_quantity(self) -> None:
+        base = {
+            "quantity": 3,
+            "materials": [{"product": "Filament fictif", "model_g": 1000, "price_eur_kg": 10}],
+            "markup_rate": 0,
+            "vat_rate": 0,
+        }
+        cases = [
+            ("one fee", [{"name": "Packaging", "price_eur": 5, "quantity": 1}], 15, 5),
+            ("multiple fees", [
+                {"name": "Shipping", "price_eur": 2, "quantity": 3},
+                {"name": "Packaging", "price_eur": 1, "quantity": 2},
+            ], 18, 6),
+            ("zero quantity on last fee", [
+                {"name": "Shipping", "price_eur": 2, "quantity": 1},
+                {"name": "Packaging", "price_eur": 5, "quantity": 0},
+            ], 12, 4),
+            ("no fees", [], 10, 10 / 3),
+        ]
+        for label, fees, expected_total, expected_unit in cases:
+            with self.subTest(case=label):
+                result = calculate({**base, "other_fees": fees})
+                self.assertEqual(result["total"], expected_total)
+                self.assertAlmostEqual(result["sale_ht_each"], expected_unit, places=2)
+
+    def test_lot_totals_keep_unrounded_unit_price_and_support_legacy_documents(self) -> None:
+        inputs = {
+            "quantity": 300,
+            "materials": [{"product": "Filament fictif", "model_g": 1000, "price_eur_kg": 10}],
+            "other_fees": [], "markup_rate": 0, "vat_rate": 0.21, "currency": "EUR",
+        }
+        result = calculate(inputs)
+        self.assertEqual(result["sale_ht_each"], 0.03)
+        self.assertEqual(result["sale_ht_total"], 10.0)
+        self.assertEqual(result["sale_vat_total"], 2.1)
+        self.assertEqual(result["sale_ttc_total"], 12.1)
+        self.assertEqual(sale_totals(result, inputs, "EUR"), (10.0, 2.1, 12.1))
+
+        legacy = {key: value for key, value in result.items() if key not in {"sale_ht_total", "sale_vat_total"}}
+        self.assertEqual(sale_totals(legacy, inputs, "EUR"), (10.0, 2.1, 12.1))
+
+        zero_vat_inputs = {**inputs, "vat_rate": 0}
+        zero_vat_result = calculate(zero_vat_inputs)
+        self.assertEqual(sale_totals(zero_vat_result, zero_vat_inputs, "EUR"), (10.0, 0.0, 10.0))
+
+
+class StockArithmeticTests(unittest.TestCase):
+    def test_stock_decimal_accepts_comma_and_dot_but_rejects_malformed_values(self) -> None:
+        self.assertEqual(app_main.stock_decimal("0,5", "quantité"), Decimal("0.5"))
+        self.assertEqual(app_main.stock_decimal("0.5", "quantité"), Decimal("0.5"))
+        self.assertEqual(app_main.stock_decimal("2,50", "coût"), Decimal("2.50"))
+        self.assertEqual(app_main.stock_decimal("2.50", "coût"), Decimal("2.50"))
+        with self.assertRaises(HTTPException) as raised:
+            app_main.stock_decimal("0,5,2", "quantité")
+        self.assertEqual(raised.exception.status_code, 422)
+        self.assertIn("nombre valide", raised.exception.detail)
+
+    def test_document_consumption_is_exact_and_idempotent(self) -> None:
+        item_id = "a" * 32
+        document_id = "b" * 32
+        quote = {
+            "id": document_id,
+            "number": "RADIS-D-TEST",
+            "inputs": {"materials": [{"stock_filament_id": item_id, "model_g": 0.1, "support_g": 0.2}]},
+        }
+
+        class FakeCursor:
+            def __init__(self, row=None):
+                self.row = row
+
+            def fetchone(self):
+                return self.row
+
+        class FakeConnection:
+            def __init__(self, remaining):
+                self.remaining = Decimal(str(remaining))
+                self.movements = []
+                self.updated = False
+
+            def execute(self, query, params=()):
+                if isinstance(query, str) and query.startswith("SELECT 1 FROM radis_stock_movements"):
+                    return FakeCursor((1,) if any(row[9] == params[0] for row in self.movements) else None)
+                if isinstance(query, str) and query.startswith("SELECT remaining_weight_g"):
+                    return FakeCursor((self.remaining, "Test", "PLA", "Black", "SKU-1"))
+                if isinstance(query, str) and query.startswith("INSERT INTO radis_stock_movements"):
+                    self.movements.append(params)
+                    return FakeCursor()
+                if not isinstance(query, str):
+                    self.remaining = params[0]
+                    self.updated = True
+                    return FakeCursor()
+                raise AssertionError(f"Unexpected query: {query}")
+
+        request = SimpleNamespace(state=SimpleNamespace(user={"username": "fictitious-test"}))
+        connection = FakeConnection("0.30")
+        with (
+            patch.object(app_main, "LOCK", nullcontext()),
+            patch.object(app_main, "current_connection", return_value=connection),
+            patch.object(app_main, "read_persisted_document", return_value={"id": document_id}),
+            patch.object(app_main, "read_quote_file", return_value=quote),
+            patch.object(app_main, "audit_event"),
+        ):
+            result = app_main.consume_stock_for_document({"type": "quote", "id": document_id}, request)
+            self.assertEqual(result["consumed_lots"], 1)
+            self.assertEqual(connection.remaining, Decimal("0.00"))
+            self.assertEqual(len(connection.movements), 1)
+            self.assertEqual(connection.movements[0][3], Decimal("-0.3"))
+            with self.assertRaises(HTTPException) as raised:
+                app_main.consume_stock_for_document({"type": "quote", "id": document_id}, request)
+            self.assertEqual(raised.exception.status_code, 409)
+            self.assertEqual(len(connection.movements), 1)
+
+        short_connection = FakeConnection("0.29")
+        with (
+            patch.object(app_main, "LOCK", nullcontext()),
+            patch.object(app_main, "current_connection", return_value=short_connection),
+            patch.object(app_main, "read_persisted_document", return_value={"id": document_id}),
+            patch.object(app_main, "read_quote_file", return_value=quote),
+            patch.object(app_main, "audit_event"),
+        ):
+            with self.assertRaises(HTTPException) as raised:
+                app_main.consume_stock_for_document({"type": "quote", "id": document_id}, request)
+            self.assertEqual(raised.exception.status_code, 409)
+            self.assertEqual(short_connection.remaining, Decimal("0.29"))
+            self.assertFalse(short_connection.updated)
+            self.assertEqual(short_connection.movements, [])
+
+
+class BudgetTotalsTests(unittest.TestCase):
+    def test_budget_keeps_legacy_lot_totals_and_monthly_payment_state(self) -> None:
+        legacy_payload = {
+            "currency": "EUR",
+            "quote_snapshot": {"inputs": {"quantity": 300, "vat_rate": 0.21}},
+            "calculation": {"sale_ttc_total": 12.1, "sale_ht_each": 0.03},
+            "invoice_date": "2026-01-15", "due_date": "2026-02-15",
+        }
+        state = {
+            "app_settings": {"time_zone": "Europe/Brussels", "language": "fr", "currency": "EUR"},
+            "currency_rates": {"rates": {"EUR": 1}}, "machines": {},
+        }
+
+        class FakeCursor:
+            def __init__(self, one=None, many=None):
+                self.one, self.many = one, many or []
+
+            def fetchone(self):
+                return self.one
+
+            def fetchall(self):
+                return self.many
+
+        class FakeConnection:
+            def __init__(self, status):
+                self.status = status
+                self.queries = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def execute(self, query, _params=()):
+                self.queries.append(query)
+                paid = self.status == "paid"
+                results = [
+                    FakeCursor((0,)),
+                    FakeCursor(many=[("EUR", 10 if paid else 0, 0 if paid else 10, 0, 2.1)]),
+                    FakeCursor(many=[("2026-01", "EUR", 10 if paid else 0, 0 if paid else 10)]),
+                    FakeCursor(many=[]),
+                    FakeCursor((1,)),
+                    FakeCursor(many=[("RADIS-F-TEST", "Client fictif", self.status, legacy_payload)]),
+                    FakeCursor((0,)),
+                    FakeCursor(many=[]),
+                ]
+                return results[len(self.queries) - 1]
+
+        for status in ("unpaid", "paid"):
+            with self.subTest(status=status):
+                connection = FakeConnection(status)
+                with (
+                    patch.object(app_main, "read_state", return_value=state),
+                    patch.object(app_main, "connect_database", return_value=connection),
+                ):
+                    result = app_main.get_budget(period_start="2026-01", period_end="2026-01")
+
+                self.assertEqual((result["invoices"][0]["amount_ht"], result["invoices"][0]["vat"]), (10.0, 2.1))
+                totals = result["invoice_totals"]["EUR"]
+                monthly = result["monthly"]["invoices"]["EUR"]
+                if status == "paid":
+                    self.assertEqual((totals["paid"], totals["pending"]), (10.0, 0.0))
+                    self.assertEqual((monthly["paid"], monthly["pending"]), ([10.0], [0.0]))
+                else:
+                    self.assertEqual((totals["paid"], totals["pending"]), (0.0, 10.0))
+                    self.assertEqual((monthly["paid"], monthly["pending"]), ([0.0], [10.0]))
+
+                cte_sql = connection.queries[1].as_string(None)
+                self.assertIn("CASE WHEN gross > 0 AND vat_rate >= 0 THEN gross / (1 + vat_rate) END", cte_sql)
+                self.assertLess(cte_sql.index("gross / (1 + vat_rate)"), cte_sql.index("ht_each * quantity"))
 
 
 class SiteLocaleSettingsTests(unittest.TestCase):

@@ -15,6 +15,7 @@ import hashlib
 import ipaddress
 import secrets
 import anyio
+from decimal import Decimal, InvalidOperation
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from email.message import EmailMessage
@@ -46,7 +47,7 @@ from reportlab.graphics import renderPDF
 from reportlab.pdfgen import canvas as pdfcanvas
 from reportlab.platypus import Flowable, Image as PDFImage, KeepTogether, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
-from .pricing import calculate, prepare_calculation_inputs
+from .pricing import calculate, prepare_calculation_inputs, sale_totals
 from .database import CURRENT_SCHEMA_VERSION, DatabaseLock, connect_database, current_connection, initialize_database, read_persisted_document, read_persisted_state, write_persisted_state
 from .jobs import background_job_history, background_job_status, enqueue_background_task, redis_connection, retry_background_job
 from .sources import (CatalogRateLimitedError, catalog_rate_limit_delay, discover_catalog_sources,
@@ -2534,13 +2535,18 @@ def make_pdf(quote: dict[str, Any], document_type: str = "quote") -> bytes:
                                ("VALIGN", (0, 0), (-1, -1), "TOP"),
                                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f4f7fa")]),
                                ("TOPPADDING", (0, 0), (-1, -1), 7), ("BOTTOMPADDING", (0, 0), (-1, -1), 7)]))
+    amount_ht, vat_total, gross_total = sale_totals(calc, inputs, currency)
     summary = [[tr("Quantité", "Quantity"), str(inputs.get("quantity", 1))], [tr("Coût total", "Total cost"), amount(calc['total'])],
-               [tr("Prix unitaire HT", "Unit price excl. VAT"), amount(calc['sale_ht_each'])], ["TVA" if language == "fr" else "VAT", f"{float(inputs.get('vat_rate', 0))*100:.1f} %"],
-               [tr("Prix unitaire TTC", "Unit price incl. VAT"), amount(calc['sale_ttc_each'])], [tr("Total TTC", "Total incl. VAT"), amount(calc['sale_ttc_total'])]]
+               [tr("Prix unitaire HT", "Unit price excl. VAT"), amount(calc['sale_ht_each'])],
+               [tr("Total HT du lot", "Job total excl. VAT"), amount(amount_ht)],
+               [tr("Taux de TVA", "VAT rate"), f"{float(inputs.get('vat_rate', 0))*100:.1f} %"],
+               [tr("Montant TVA", "VAT amount"), amount(vat_total)],
+               [tr("Prix unitaire TTC", "Unit price incl. VAT"), amount(calc['sale_ttc_each'])],
+               [tr("Total TTC", "Total incl. VAT"), amount(gross_total)]]
     summary_table = Table(summary, colWidths=[120 * mm, 50 * mm])
-    summary_table.setStyle(TableStyle([("ALIGN", (1, 0), (1, -1), "RIGHT"), ("LINEABOVE", (0, 4), (-1, 4), 1, teal),
-                                       ("TEXTCOLOR", (0, 5), (-1, 5), teal), ("FONTNAME", (0, 5), (-1, 5), "Helvetica-Bold"),
-                                       ("FONTSIZE", (0, 5), (-1, 5), 13), ("TOPPADDING", (0, 0), (-1, -1), 5), ("BOTTOMPADDING", (0, 0), (-1, -1), 5)]))
+    summary_table.setStyle(TableStyle([("ALIGN", (1, 0), (1, -1), "RIGHT"), ("LINEABOVE", (0, 7), (-1, 7), 1, teal),
+                                       ("TEXTCOLOR", (0, 7), (-1, 7), teal), ("FONTNAME", (0, 7), (-1, 7), "Helvetica-Bold"),
+                                       ("FONTSIZE", (0, 7), (-1, 7), 13), ("TOPPADDING", (0, 0), (-1, -1), 5), ("BOTTOMPADDING", (0, 0), (-1, -1), 5)]))
     footer_text = tr("Facture établie à partir du devis et des coordonnées enregistrés.", "Invoice issued from the saved quote and billing details.") if invoice else tr("Prix calculé selon les paramètres et tarifs enregistrés à la date du devis.", "Price calculated from the settings and rates saved on the quote date.")
     story.extend([table, Spacer(1, 6 * mm), summary_table])
     if invoice:
@@ -3761,14 +3767,37 @@ def stock_text(value: Any, label: str, limit: int, required: bool = False) -> st
     return text
 
 
-def stock_number(value: Any, label: str, minimum: float = 0, maximum: float = 1_000_000_000) -> float:
+def stock_decimal(value: Any, label: str, minimum: Decimal = Decimal("0"), maximum: Decimal = Decimal("1000000000")) -> Decimal:
+    text = str(value).strip() if value is not None else ""
+    if isinstance(value, str) and not re.fullmatch(r"[+-]?\d+(?:[.,]\d+)?", text):
+        raise HTTPException(status_code=422, detail=f"Le champ {label} doit être un nombre valide (ex. 0,5).")
     try:
-        number = float(value)
-    except (TypeError, ValueError) as exc:
-        raise HTTPException(status_code=422, detail=f"Le champ {label} doit être numérique.") from exc
-    if not math.isfinite(number) or not minimum <= number <= maximum:
+        number = Decimal(text.replace(",", "."))
+    except (InvalidOperation, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=f"Le champ {label} doit être un nombre valide (ex. 0,5).") from exc
+    if not number.is_finite() or not minimum <= number <= maximum:
         raise HTTPException(status_code=422, detail=f"Le champ {label} est hors limites.")
     return number
+
+
+def stock_number(value: Any, label: str, minimum: float = 0, maximum: float = 1_000_000_000) -> float:
+    return float(stock_decimal(value, label, Decimal(str(minimum)), Decimal(str(maximum))))
+
+
+def stock_document_allocations(lines: Any) -> dict[str, Decimal]:
+    allocations: dict[str, Decimal] = {}
+    for line in lines or []:
+        if not isinstance(line, dict):
+            continue
+        item_id = str(line.get("stock_filament_id") or "")
+        if not re.fullmatch(r"[a-f0-9]{32}", item_id):
+            continue
+        model_g = max(Decimal("0"), stock_decimal(line.get("model_g") or 0, "poids matière", Decimal("-1000000000")))
+        support_g = max(Decimal("0"), stock_decimal(line.get("support_g") or 0, "poids support", Decimal("-1000000000")))
+        grams = model_g + support_g
+        if grams > 0:
+            allocations[item_id] = allocations.get(item_id, Decimal("0")) + grams
+    return allocations
 
 
 def stock_lot_exists(connection: Any, lot_code: str, except_id: str = "") -> bool:
@@ -4416,14 +4445,14 @@ def change_stock(item_type: str, item_id: str, payload: dict[str, Any], actor: s
     if movement_type not in {"purchase", "consume", "adjustment"}:
         raise HTTPException(status_code=422, detail="Type de mouvement non pris en charge.")
     if movement_type == "adjustment":
-        delta = stock_number(payload.get("adjustment"), "ajustement", -1_000_000_000, 1_000_000_000)
+        delta = stock_decimal(payload.get("adjustment"), "ajustement", Decimal("-1000000000"))
         if delta == 0:
             raise HTTPException(status_code=422, detail="L’ajustement doit être différent de zéro.")
         quantity = abs(delta)
     else:
-        quantity = stock_number(payload.get("quantity"), "quantité", 0.001, 1_000_000_000)
+        quantity = stock_decimal(payload.get("quantity"), "quantité", Decimal("0.001"))
         delta = quantity if movement_type == "purchase" else -quantity
-    total_cost = stock_number(payload.get("total_cost_eur", 0), "coût total", 0, 1_000_000_000)
+    total_cost = stock_decimal(payload.get("total_cost_eur", 0), "coût total")
     reference = stock_text(payload.get("reference"), "référence", 120)
     details = stock_text(payload.get("details"), "détails", 500)
     with LOCK:
@@ -4438,7 +4467,7 @@ def change_stock(item_type: str, item_id: str, payload: dict[str, Any], actor: s
             unit, table, field = (row[1], "radis_stock_materials", "quantity") if row else ("pièce", "radis_stock_materials", "quantity")
         if not row:
             raise HTTPException(status_code=404, detail="Élément de stock introuvable.")
-        current_quantity = float(row[0])
+        current_quantity = Decimal(str(row[0]))
         item_label = row[2] if item_type == "material" else " · ".join(value for value in (row[1], row[2], row[3], row[4]) if value)
         new_quantity = current_quantity + delta
         if new_quantity < 0:
@@ -4454,8 +4483,8 @@ def change_stock(item_type: str, item_id: str, payload: dict[str, Any], actor: s
                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
             (item_type, item_id, movement_type, delta, unit, total_cost, reference, details, actor, source_document_id, item_label),
         )
-        audit_event(actor, f"stock_{item_type}_{movement_type}", item_id, {"quantity": delta, "reference": reference})
-    return {"ok": True, "remaining": new_quantity, "unit": unit}
+        audit_event(actor, f"stock_{item_type}_{movement_type}", item_id, {"quantity": float(delta), "reference": reference})
+    return {"ok": True, "remaining": float(new_quantity), "unit": unit}
 
 
 @app.post("/api/stock/{item_type}/{item_id}/movement")
@@ -4475,7 +4504,7 @@ def stock_documents() -> list[dict[str, Any]]:
             if not full:
                 continue
             quote = full.get("quote_snapshot", {}) if kind == "invoice" else full
-            allocations = [line for line in (quote.get("inputs", {}).get("materials", []) or []) if line.get("stock_filament_id") and (float(line.get("model_g") or 0) + float(line.get("support_g") or 0)) > 0]
+            allocations = stock_document_allocations((quote.get("inputs") or {}).get("materials", []))
             if allocations:
                 reference = full.get("number") if kind == "quote" else full.get("invoice_number")
                 source_id = f"quote:{full['id']}" if kind == "quote" else f"quote:{full.get('source_quote_id') or full['id']}"
@@ -4498,12 +4527,7 @@ def consume_stock_for_document(payload: dict[str, Any], request: Request) -> dic
         raise HTTPException(status_code=404, detail="Document introuvable.")
     quote = document if kind == "quote" else document.get("quote_snapshot", {})
     lines = quote.get("inputs", {}).get("materials", []) if isinstance(quote, dict) else []
-    allocations: dict[str, float] = {}
-    for line in lines or []:
-        item_id = str(line.get("stock_filament_id") or "")
-        grams = float(line.get("model_g") or 0) + float(line.get("support_g") or 0)
-        if re.fullmatch(r"[a-f0-9]{32}", item_id) and grams > 0:
-            allocations[item_id] = allocations.get(item_id, 0) + grams
+    allocations = stock_document_allocations(lines)
     if not allocations:
         raise HTTPException(status_code=409, detail="Ce document ne réserve aucune bobine du stock.")
     reference = str(document.get("number") if kind == "quote" else document.get("invoice_number"))
@@ -4634,8 +4658,9 @@ def get_budget(invoice_page: int = 1, invoice_search: str = "", invoice_status: 
           FROM radis_invoices
           WHERE {invoice_date_expr} >= %s AND {invoice_date_expr} < %s
         ), invoice_net AS (
-          SELECT *, COALESCE(ht_total, ht_each * quantity,
-                    CASE WHEN gross > 0 AND vat_rate > 0 THEN gross / (1 + vat_rate) ELSE gross END) AS amount_ht
+          SELECT *, COALESCE(ht_total,
+                    CASE WHEN gross > 0 AND vat_rate >= 0 THEN gross / (1 + vat_rate) END,
+                    ht_each * quantity, gross) AS amount_ht
           FROM invoice_base
         ), invoice_values AS (
           SELECT *, GREATEST(gross - amount_ht, 0) AS vat_amount FROM invoice_net
@@ -4712,18 +4737,7 @@ def get_budget(invoice_page: int = 1, invoice_search: str = "", invoice_status: 
         calculation = document.get("calculation") or {}
         quote_snapshot = document.get("quote_snapshot") if isinstance(document.get("quote_snapshot"), dict) else {}
         quote_inputs = quote_snapshot.get("inputs") if isinstance(quote_snapshot.get("inputs"), dict) else document.get("inputs", {})
-        quantity = max(1, float((quote_inputs or {}).get("quantity") or 1))
-        gross = float(calculation.get("sale_ttc_total") or 0)
-        if calculation.get("sale_ht_total") is not None:
-            amount_ht = float(calculation.get("sale_ht_total") or 0)
-        elif calculation.get("sale_ht_each") is not None:
-            amount_ht = float(calculation.get("sale_ht_each") or 0) * quantity
-        else:
-            vat_rate = max(0.0, float((quote_inputs or {}).get("vat_rate") or 0))
-            amount_ht = gross / (1 + vat_rate) if vat_rate else gross
-        invoice_vat = max(0.0, gross - amount_ht)
-        decimals = 0 if str(document.get("currency") or "EUR") == "JPY" else 2
-        amount_ht, invoice_vat = round(amount_ht, decimals), round(invoice_vat, decimals)
+        amount_ht, invoice_vat, _ = sale_totals(calculation, quote_inputs or {}, currency)
         invoices_json.append({"number": reference, "client": client_name, "status": status or "unpaid",
                               "amount_ht": amount_ht, "vat": invoice_vat,
                               "currency": currency, "due_date": document.get("due_date"), "date": document.get("invoice_date")})
