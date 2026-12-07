@@ -478,6 +478,20 @@ class XmlAndBootstrapTests(unittest.TestCase):
 
 
 class WebSecurityTests(unittest.TestCase):
+    def test_printer_test_uses_saved_label_settings(self) -> None:
+        settings = {"favicon_url": "/uploads/favicon.png", "language": "fr"}
+        image = object()
+        payload = {"format": "description", "printer_ip": "192.168.1.25", "model": "QL-820NWB"}
+        with patch.object(app_main, "read_state", return_value={"app_settings": settings}) as read_state, \
+             patch.object(app_main, "direct_test_label_image", return_value=(image, "17x54")) as render_label, \
+             patch.object(app_main, "send_direct_label_to_printer") as send_label:
+            result = app_main.test_label_printer(payload)
+
+        read_state.assert_called_once_with(include_documents=False)
+        render_label.assert_called_once_with("description", settings)
+        send_label.assert_called_once_with(image, "17x54", "192.168.1.25", "QL-820NWB")
+        self.assertEqual(result["status"], "sent")
+
     def test_stock_spool_cost_and_description_are_loaded_from_database(self) -> None:
         class FakeCursor:
             def fetchone(self):

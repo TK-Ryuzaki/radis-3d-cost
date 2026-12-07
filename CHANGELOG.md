@@ -13,6 +13,10 @@ Les images suivent le versionnage sémantique. Les notes de chaque version sont 
 
 - Les accents français sont rendus avec une police Unicode; le texte long est réduit puis tronqué proprement pour tenir sur l’étiquette. Le favicon du site apparaît sur l’étiquette quand il est configuré, avec l’icône RADIS par défaut.
 
+### Corrigé
+
+- L’endpoint de test d’impression charge les paramètres du site avant de produire l’étiquette descriptive; il ne renvoie plus une erreur 500.
+
 ## [0.6.4] - 2026-12-04
 
 ### Amélioré
