@@ -16,6 +16,7 @@ import warnings
 import hashlib
 import ipaddress
 import secrets
+import unicodedata
 import anyio
 import urllib.error
 import urllib.request
@@ -41,11 +42,13 @@ from psycopg.errors import UniqueViolation
 from starlette.middleware.sessions import SessionMiddleware
 from PIL import Image, ImageDraw, ImageFont, ImageOps, UnidentifiedImageError
 import qrcode
+import reportlab
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import mm
 from reportlab.lib.utils import ImageReader
+from reportlab.graphics.barcode.code128 import Code128
 from reportlab.graphics.barcode.qr import QrCodeWidget
 from reportlab.graphics.shapes import Drawing
 from reportlab.graphics import renderPDF
@@ -4805,15 +4808,87 @@ def filament_label_pdf(item_id: str, request: Request, format: str = "qr") -> Re
         pdf.showPage();pdf.save()
     else:
         width = float(settings.get("stock_label_width_mm",54))*mm;height=float(settings.get("stock_label_height_mm",17))*mm
-        pdf=pdfcanvas.Canvas(output,pagesize=(width,height));pdf.setFont("Helvetica-Bold",7)
-        label=f"{row[1]} · {row[2]} · {row[3]}" if row[1] else f"{row[2]} · {row[3]}"
-        pdf.drawString(1.5*mm,height-3.7*mm,label[:80]);pdf.setFont("Helvetica",6)
-        pdf.drawString(1.5*mm,height-7*mm,f"Lot {row[7] or row[0][:8]} · {float(row[5]):.0f} g restants")
-        pdf.drawString(1.5*mm,height-10.3*mm,f"Réf. {row[4] or '—'} · {row[6] or 'Sans emplacement'}")
-        pdf.setFont("Helvetica",5);pdf.drawString(1.5*mm,1.5*mm,f"ID {row[0]}")
+        label_image, _ = direct_filament_label_image(row, settings, "description")
+        pdf=pdfcanvas.Canvas(output,pagesize=(width,height))
+        pdf.drawImage(ImageReader(label_image),0,0,width=width,height=height,mask="auto")
         pdf.showPage();pdf.save()
     output.seek(0)
     return Response(output.getvalue(), media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="bobine-{item_id[:8]}-{format}.pdf"'})
+
+
+def stock_label_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    font_name = "VeraBd.ttf" if bold else "Vera.ttf"
+    font_path = Path(reportlab.__file__).parent / "fonts" / font_name
+    try:
+        return ImageFont.truetype(str(font_path), size=size)
+    except OSError:
+        return ImageFont.load_default(size=size)
+
+
+def stock_label_favicon(settings: dict[str, Any], size: int = 32) -> Image.Image:
+    image: Image.Image | None = None
+    if settings.get("favicon_url") == "/uploads/favicon.png":
+        favicon_path = UPLOAD_DIR / "favicon.png"
+        if not favicon_path.is_symlink() and favicon_path.is_file():
+            try:
+                with Image.open(favicon_path) as source:
+                    source.load()
+                    image = source.convert("RGBA")
+            except (UnidentifiedImageError, OSError, Image.DecompressionBombError):
+                image = None
+    if image is None:
+        image = Image.new("RGBA", (64, 64), (255, 255, 255, 0))
+        draw = ImageDraw.Draw(image)
+        draw.rounded_rectangle((1, 1, 63, 63), radius=16, fill="#14283f")
+        draw.polygon(((18, 47), (18, 17), (25, 17), (45, 36), (45, 17), (52, 17),
+                      (52, 47), (45, 47), (25, 28), (25, 47)), fill="#b8e0dd")
+    image.thumbnail((size, size), Image.Resampling.LANCZOS)
+    background = Image.new("RGBA", image.size, (255, 255, 255, 255))
+    background.alpha_composite(image)
+    grayscale = ImageOps.autocontrast(background.convert("RGB").convert("L"))
+    monochrome = grayscale.point(lambda value: 255 if value >= 130 else 0)
+    return monochrome.resize((size, size), Image.Resampling.LANCZOS).convert("RGB")
+
+
+def stock_label_fit_text(draw: ImageDraw.ImageDraw, text: str, max_width: int,
+                         max_size: int, min_size: int, bold: bool = False) -> tuple[str, ImageFont.FreeTypeFont | ImageFont.ImageFont]:
+    text = unicodedata.normalize("NFC", str(text or "")).strip()
+    for size in range(max_size, min_size - 1, -1):
+        font = stock_label_font(size, bold)
+        if draw.textlength(text, font=font) <= max_width:
+            return text, font
+    font = stock_label_font(min_size, bold)
+    suffix = "…"
+    while text and draw.textlength(text + suffix, font=font) > max_width:
+        text = text[:-1]
+    return (text.rstrip() + suffix if text else suffix), font
+
+
+def draw_stock_label_code128(draw: ImageDraw.ImageDraw, spool_id: str,
+                             image_width: int, y: int, height: int) -> None:
+    """Render the UUID as a compact Code 128 barcode for keyboard-wedge scanners."""
+    barcode_value = "R" + str(int(spool_id.replace("-", ""), 16))
+    barcode = Code128(barcode_value, barWidth=1, barHeight=1, quiet=False)
+    barcode.validate()
+    barcode.encode()
+    barcode.decompose()
+    pattern = barcode.decomposed
+    units = sum(ord(char) - (ord("a") - 1 if char.islower() else ord("A") - 1) for char in pattern)
+    if not units:
+        return
+    nominal_module_px = 0.17 * image_width / 54.0
+    module_px = min(nominal_module_px, (image_width - 36) / units)
+    pattern_width = units * module_px
+    cursor = (image_width - pattern_width) / 2
+    for char in pattern:
+        char_width = ord(char) - (ord("a") - 1 if char.islower() else ord("A") - 1)
+        next_cursor = cursor + char_width * module_px
+        if char.isupper():
+            left = max(0, int(round(cursor)))
+            right = min(image_width - 1, int(round(next_cursor)) - 1)
+            if right >= left:
+                draw.rectangle((left, y, right, y + height - 1), fill="black")
+        cursor = next_cursor
 
 
 def direct_filament_label_image(row: tuple[Any, ...], settings: dict[str, Any], label_format: str) -> tuple[Image.Image, str]:
@@ -4832,23 +4907,27 @@ def direct_filament_label_image(row: tuple[Any, ...], settings: dict[str, Any], 
     width, height = 566, 165
     image = Image.new("RGB", (width, height), "white")
     draw = ImageDraw.Draw(image)
-    bold = ImageFont.load_default(size=20)
-    regular = ImageFont.load_default(size=17)
-    small = ImageFont.load_default(size=14)
-
-    def fitted(text: str, font: ImageFont.ImageFont, max_width: int) -> str:
-        text = str(text).encode("latin-1", errors="replace").decode("latin-1")
-        if draw.textlength(text, font=font) <= max_width:
-            return text
-        while text and draw.textlength(text + "...", font=font) > max_width:
-            text = text[:-1]
-        return text + "..."
-
-    title = f"{row[1]} · {row[2]} · {row[3]}" if row[1] else f"{row[2]} · {row[3]}"
-    draw.text((10, 8), fitted(title, bold, width - 20), font=bold, fill="black")
-    draw.text((10, 47), fitted(f"Lot {row[7] or row[0][:8]} · {float(row[5]):.0f} g restants", regular, width - 20), font=regular, fill="black")
-    draw.text((10, 82), fitted(f"Réf. {row[4] or '-'} · {row[6] or 'Sans emplacement'}", regular, width - 20), font=regular, fill="black")
-    draw.text((10, 123), fitted(f"ID {row[0]}", small, width - 20), font=small, fill="#33485d")
+    image.paste(stock_label_favicon(settings), (8, 7))
+    title_parts = [str(value).strip() for value in (row[1], row[2], row[3]) if str(value or "").strip()]
+    title = " · ".join(title_parts) or "Filament"
+    lot = str(row[7] or str(row[0])[:8])
+    remaining = f"{float(row[5]):.2f}".rstrip("0").rstrip(".")
+    sku = str(row[4] or "-").strip()
+    location = str(row[6] or "Sans emplacement").strip()
+    english = settings.get("language") == "en"
+    lot_line = f"Lot {lot} | {remaining} g remaining" if english else f"Lot {lot} | {remaining} g restants"
+    detail_line = f"SKU {sku} | Location {location}" if english else f"Réf. {sku} | Emplacement {location}"
+    for text, y, max_size, min_size, bold in (
+        (title, 8, 19, 12, True),
+        (lot_line, 37, 17, 11, False),
+        (detail_line, 66, 16, 10, False),
+    ):
+        fitted, font = stock_label_fit_text(draw, text, width - 56, max_size, min_size, bold)
+        draw.text((48, y), fitted, font=font, fill="black")
+    caption = "Code 128 | scan in Stock search" if english else "Code 128 | scanner dans recherche Stock"
+    caption_font = stock_label_font(10)
+    draw.text((10, 87), caption, font=caption_font, fill="#33485d")
+    draw_stock_label_code128(draw, str(row[0]), width, 101, 60)
     return image, "17x54"
 
 
@@ -4874,7 +4953,7 @@ def printer_bridge_token() -> str:
     return token
 
 
-def direct_test_label_image(label_format: str) -> tuple[Image.Image, str]:
+def direct_test_label_image(label_format: str, settings: dict[str, Any] | None = None) -> tuple[Image.Image, str]:
     """Build a clearly marked, fictitious test label for the selected media."""
     if label_format == "qr":
         qr = qrcode.QRCode(version=None, error_correction=qrcode.constants.ERROR_CORRECT_M, box_size=8, border=4)
@@ -4883,12 +4962,9 @@ def direct_test_label_image(label_format: str) -> tuple[Image.Image, str]:
         image = qr.make_image(fill_color="black", back_color="white").convert("RGB")
         return image.resize((236, 236), Image.Resampling.NEAREST), "d24"
     if label_format == "description":
-        image = Image.new("RGB", (566, 165), "white")
-        draw = ImageDraw.Draw(image)
-        draw.text((10, 12), "RADIS 3D", font=ImageFont.load_default(size=25), fill="black")
-        draw.text((10, 58), "TEST IMPRESSION", font=ImageFont.load_default(size=20), fill="black")
-        draw.text((10, 112), "17 x 54 mm", font=ImageFont.load_default(size=15), fill="#33485d")
-        return image, "17x54"
+        sample = ("00000000000000000000000000000001", "RADIS", "PLA", "TEST", "TEST-001",
+                  750, "Étagère A", "TEST")
+        return direct_filament_label_image(sample, settings or {}, "description")
     raise HTTPException(status_code=422, detail="Choisissez une imprimante QR ronde ou descriptive.")
 
 
@@ -4967,7 +5043,7 @@ def test_label_printer(payload: dict[str, Any]) -> dict[str, Any]:
     model = str(payload.get("model") or "").strip()
     if model not in {"QL-810W", "QL-820NWB"}:
         raise HTTPException(status_code=422, detail="Choisissez un modèle Brother QL-810W ou QL-820NWB.")
-    image, media = direct_test_label_image(label_format)
+    image, media = direct_test_label_image(label_format, settings)
     send_direct_label_to_printer(image, media, str(parsed_printer_ip), model)
     return {"ok": True, "status": "sent", "format": label_format,
             "message": "Étiquette test envoyée. Vérifiez sa sortie sur l’imprimante."}

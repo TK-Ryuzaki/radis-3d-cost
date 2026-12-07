@@ -2,6 +2,16 @@
 
 Les images suivent le versionnage sémantique. Les notes de chaque version sont reprises dans une Release GitHub et restent consignées ici.
 
+## [0.6.8] - 2026-12-07
+
+### Ajouté
+
+- Les étiquettes 17 × 54 mm utilisent un code-barres Code 128 compact à la place de l’identifiant en petits caractères; les étiquettes rondes conservent leur QR. Le lecteur de code-barres peut ouvrir la fiche de la bobine depuis la recherche Stock.
+
+### Amélioré
+
+- Les étiquettes rendent les accents français, réduisent puis raccourcissent proprement les textes trop longs, et affichent le favicon du site ou l’icône RADIS par défaut. Les PDF, l’impression directe et l’étiquette test descriptive partagent le même rendu.
+
 ## [0.6.7] - 2026-12-07
 
 ### Ajouté
