@@ -9,6 +9,7 @@ import os
 import re
 import smtplib
 import shutil
+import tempfile
 import zipfile
 import warnings
 import hashlib
@@ -58,7 +59,7 @@ from .auth import (authenticate_and_create_session, audit_event, authentik_user,
                    record_external_login, revoke_session)
 from .passwords import hash_password, verify_password
 from .sso import normalize_oidc_fqdn, oidc_client, oidc_identity
-from .stock_import import parse_upload
+from .stock_import import RADIS_CSV_FORMAT_VERSION, parse_upload
 from .releases import PUBLIC_LICENSE_URL, public_release_url, read_public_release_cache, _version_tuple
 from redis import Redis
 
@@ -2684,6 +2685,33 @@ def quote_file_paths(quote: dict[str, Any], quote_id: str) -> tuple[Path, Path]:
     return pdf_path, json_path
 
 
+def atomic_write_document(path: Path, content: bytes | str) -> None:
+    """Publish a complete document file without exposing a partial write."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    temporary_path = Path(temporary_name)
+    try:
+        if isinstance(content, bytes):
+            handle = os.fdopen(descriptor, "wb")
+        else:
+            handle = os.fdopen(descriptor, "w", encoding="utf-8", newline="")
+        with handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary_path, path)
+    except BaseException:
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
+        try:
+            temporary_path.unlink(missing_ok=True)
+        except OSError:
+            LOGGER.exception("Suppression du fichier temporaire impossible: %s", temporary_path)
+        raise
+
+
 def remove_document_files(paths: set[Path]) -> None:
     roots = {QUOTE_DIR.resolve(), (DATA_DIR / "quotes").resolve()}
     for path in paths:
@@ -2741,13 +2769,22 @@ def update_quote(quote_id: str, payload: dict[str, Any], request: Request) -> di
         except (OSError, json.JSONDecodeError):
             pass
         version = int(previous.get("version", 1))
-        if old_pdf.is_file():
-            archived_pdf = old_pdf.with_name(f"{quote_id}-v{version}.pdf")
-            archived_json = old_json.with_name(f"{quote_id}-v{version}.json")
-            old_pdf.replace(archived_pdf)
-            old_json.replace(archived_json)
+        source_document_id = f"quote:{quote_id}"
+        connection = current_connection()
+        if connection is None:
+            with connect_database() as connection:
+                stock_already_consumed = connection.execute(
+                    "SELECT 1 FROM radis_stock_movements WHERE source_document_id=%s AND movement_type='consume' LIMIT 1",
+                    (source_document_id,),
+                ).fetchone() is not None
         else:
-            archived_pdf, archived_json = old_pdf, old_json
+            stock_already_consumed = connection.execute(
+                "SELECT 1 FROM radis_stock_movements WHERE source_document_id=%s AND movement_type='consume' LIMIT 1",
+                (source_document_id,),
+            ).fetchone() is not None
+        if stock_already_consumed and stock_material_signature((previous.get("inputs") or {}).get("materials", [])) != stock_material_signature(inputs.get("materials", [])):
+            raise HTTPException(status_code=409, detail="La consommation du stock est déjà enregistrée. Les quantités et bobines de ce devis ne peuvent plus être modifiées.")
+        archived_pdf, archived_json = old_pdf, old_json
         current_version = version + 1
         settings = state["app_settings"]
         local_now = datetime.now(app_timezone(settings))
@@ -2760,12 +2797,25 @@ def update_quote(quote_id: str, payload: dict[str, Any], request: Request) -> di
                  "updated_at": now_iso(), "updated_by": request.state.user["username"], "app_settings": settings, "currency": currency, "exchange_rate": rate,
                  "language": settings.get("language", "fr"), "quote_pdf_version": QUOTE_PDF_VERSION}
         quote["versions"] = [*previous.get("versions", []), {"version": version, "pdf_path": str(archived_pdf), "json_path": str(archived_json), "updated_at": quote.get("updated_at")}]
-        pdf_path = old_pdf if not old_pdf.name.endswith(f"-v{version}.pdf") else old_pdf.with_name(f"{quote_id}.pdf")
-        json_path = old_json if not old_json.name.endswith(f"-v{version}.json") else old_json.with_name(f"{quote_id}.json")
-        pdf_path.write_bytes(make_pdf(quote))
-        json_path.write_text(json.dumps(quote, ensure_ascii=False, indent=2), encoding="utf-8")
-        quotes[index] = {k: quote[k] for k in ("id", "number", "version", "date", "created_at", "created_by", "updated_by", "client", "description", "inputs", "calculation", "currency", "exchange_rate", "language", "quote_pdf_version")} | {"pdf_path": str(pdf_path), "json_path": str(json_path), "updated_at": quote["updated_at"]}
-        write_state(state)
+        pdf_path = old_pdf.with_name(f"{quote_id}-v{current_version}.pdf")
+        json_path = old_json.with_name(f"{quote_id}-v{current_version}.json")
+        new_paths: list[Path] = []
+        try:
+            pdf_bytes = make_pdf(quote)
+            json_text = json.dumps(quote, ensure_ascii=False, indent=2)
+            atomic_write_document(pdf_path, pdf_bytes)
+            new_paths.append(pdf_path)
+            atomic_write_document(json_path, json_text)
+            new_paths.append(json_path)
+            quotes[index] = {k: quote[k] for k in ("id", "number", "version", "date", "created_at", "created_by", "updated_by", "client", "description", "inputs", "calculation", "currency", "exchange_rate", "language", "quote_pdf_version")} | {"pdf_path": str(pdf_path), "json_path": str(json_path), "updated_at": quote["updated_at"]}
+            write_state(state)
+        except Exception:
+            for path in new_paths:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    LOGGER.exception("Suppression du document incomplet impossible: %s", path)
+            raise
     return {"id": quote_id, "number": quote["number"], "version": current_version, "pdf_url": f"/api/quotes/{quote_id}.pdf", "calculation": calc}
 
 
@@ -3780,6 +3830,18 @@ def stock_decimal(value: Any, label: str, minimum: Decimal = Decimal("0"), maxim
     return number
 
 
+def stock_require_precision(value: Decimal, label: str, decimal_places: int) -> Decimal:
+    quantum = Decimal(1).scaleb(-decimal_places)
+    if value != value.quantize(quantum):
+        if label == "poids de bobine":
+            detail = "Le poids de bobine ne peut pas comporter plus de deux décimales (0,01 g)."
+        else:
+            suffix = "" if decimal_places == 1 else "s"
+            detail = f"Le champ {label} accepte au maximum {decimal_places} décimale{suffix}."
+        raise HTTPException(status_code=422, detail=detail)
+    return value
+
+
 def stock_number(value: Any, label: str, minimum: float = 0, maximum: float = 1_000_000_000) -> float:
     return float(stock_decimal(value, label, Decimal(str(minimum)), Decimal(str(maximum))))
 
@@ -3798,6 +3860,24 @@ def stock_document_allocations(lines: Any) -> dict[str, Decimal]:
         if grams > 0:
             allocations[item_id] = allocations.get(item_id, Decimal("0")) + grams
     return allocations
+
+
+def stock_material_signature(lines: Any) -> dict[str, tuple[Decimal, Decimal]]:
+    """Capture per-spool model/support grams for consumed-quote edit protection."""
+    signature: dict[str, list[Decimal]] = {}
+    for line in lines or []:
+        if not isinstance(line, dict):
+            continue
+        item_id = str(line.get("stock_filament_id") or "")
+        if not re.fullmatch(r"[a-f0-9]{32}", item_id):
+            continue
+        model_g = max(Decimal("0"), stock_decimal(line.get("model_g") or 0, "poids matière", Decimal("-1000000000")))
+        support_g = max(Decimal("0"), stock_decimal(line.get("support_g") or 0, "poids support", Decimal("-1000000000")))
+        if model_g or support_g:
+            amounts = signature.setdefault(item_id, [Decimal("0"), Decimal("0")])
+            amounts[0] += model_g
+            amounts[1] += support_g
+    return {item_id: (amounts[0], amounts[1]) for item_id, amounts in signature.items()}
 
 
 def stock_lot_exists(connection: Any, lot_code: str, except_id: str = "") -> bool:
@@ -3886,18 +3966,116 @@ def update_job_progress(job_id: str, stage: str, completed: int, total: int) -> 
         LOGGER.debug("Progression de la tâche %s non enregistrée", job_id, exc_info=True)
 
 
+_STOCK_IMPORT_MATCH_QUERY = """SELECT id,brand,material,color,sku,initial_weight_g,remaining_weight_g,
+                                    purchase_cost_eur,location,lot_code,notes,external_source,external_id
+                               FROM radis_stock_filaments WHERE ({condition}) AND archived_at IS NULL"""
+
+
+def stock_import_matches(connection: Any, item: dict[str, Any]) -> list[tuple[Any, ...]]:
+    """Find an imported spool by its stable source identity or its RADIS origin ID."""
+    matches: dict[str, tuple[Any, ...]] = {}
+    source = str(item.get("external_source") or "")
+    external_id = str(item.get("external_id") or "")
+    source_row_id = str(item.get("source_row_id") or "")
+    conditions: list[str] = []
+    params: list[Any] = []
+    if source and external_id:
+        conditions.append("(external_source=%s AND external_id=%s)")
+        params.extend((source, external_id))
+    local_ids: set[str] = set()
+    if source_row_id:
+        local_ids.add(source_row_id)
+    # A RADIS-origin identity also matches a manually created row when a backup is
+    # returned to its source database, where that row has no external identity yet.
+    if source == "radis" and external_id:
+        local_ids.add(external_id)
+    for local_id in sorted(local_ids):
+        conditions.append("id=%s")
+        params.append(local_id)
+    if not conditions:
+        return []
+    rows = connection.execute(_STOCK_IMPORT_MATCH_QUERY.format(condition=" OR ".join(conditions)), tuple(params)).fetchall()
+    return list({str(row[0]): row for row in rows}.values())
+
+
+def stock_import_conflicts(existing: tuple[Any, ...], item: dict[str, Any]) -> list[str]:
+    fields = (
+        ("brand", "marque", existing[1], item.get("brand")),
+        ("material", "matière", existing[2], item.get("material")),
+        ("color", "couleur", existing[3], item.get("color")),
+        ("sku", "SKU", existing[4], item.get("sku")),
+        ("initial_weight_g", "poids initial", existing[5], item.get("initial_weight_g")),
+        ("remaining_weight_g", "poids restant", existing[6], item.get("remaining_weight_g")),
+        ("purchase_cost_eur", "prix d’achat", existing[7], item.get("purchase_cost_eur")),
+        ("location", "emplacement", existing[8], item.get("location")),
+        ("lot_code", "lot", existing[9], item.get("lot_code")),
+        ("notes", "notes", existing[10], item.get("notes")),
+    )
+    changed: list[str] = []
+    for key, label, old, new in fields:
+        if key in {"initial_weight_g", "remaining_weight_g", "purchase_cost_eur"}:
+            same = Decimal(str(old or 0)).quantize(Decimal("0.01")) == Decimal(str(new or 0)).quantize(Decimal("0.01"))
+        else:
+            old_text = " ".join(str(old or "").split())
+            new_text = " ".join(str(new or "").split())
+            same = old_text == new_text
+        if not same:
+            changed.append(label)
+    return changed
+
+
+def review_stock_import(connection: Any, preview: dict[str, Any]) -> tuple[list[bool], list[dict[str, Any]]]:
+    duplicates: list[bool] = []
+    conflicts: list[dict[str, Any]] = []
+    seen: dict[tuple[str, str], dict[str, Any]] = {}
+    for item in preview["rows"]:
+        identity = (str(item.get("external_source") or preview["source"]), str(item.get("external_id") or ""))
+        previous = seen.get(identity)
+        if previous is not None:
+            previous_row = (None, previous.get("brand"), previous.get("material"), previous.get("color"),
+                            previous.get("sku"), previous.get("initial_weight_g"), previous.get("remaining_weight_g"),
+                            previous.get("purchase_cost_eur"), previous.get("location"), previous.get("lot_code"),
+                            previous.get("notes"))
+            changed = stock_import_conflicts(previous_row, item)
+            if previous.get("source_row_id") and item.get("source_row_id") and previous["source_row_id"] != item["source_row_id"]:
+                changed.append("plusieurs identifiants source pour la même bobine")
+            duplicates.append(not changed)
+            if changed:
+                conflicts.append({"line": item.get("source_line", 0), "external_id": item.get("external_id", ""), "fields": changed})
+            continue
+        seen[identity] = item
+        matches = stock_import_matches(connection, item)
+        changed: list[str] = []
+        if len(matches) > 1:
+            changed = ["plusieurs bobines correspondent à la même identité"]
+        elif matches:
+            changed = stock_import_conflicts(matches[0], item)
+        duplicates.append(bool(matches) and not changed)
+        if changed:
+            conflicts.append({"line": item.get("source_line", 0), "external_id": item.get("external_id", ""), "fields": changed})
+    return duplicates, conflicts
+
+
+def inspect_stock_import_preview(preview: dict[str, Any]) -> dict[str, Any]:
+    with connect_database() as connection:
+        duplicates, conflicts = review_stock_import(connection, preview)
+    preview["duplicates"] = sum(duplicates)
+    preview["conflicts"] = conflicts
+    return preview
+
+
 def commit_stock_preview(preview: dict[str, Any], actor: str, job_id: str = "") -> dict[str, Any]:
-    imported = duplicates = renumbered_lots = 0
+    imported = duplicates_count = renumbered_lots = 0
     total = len(preview["rows"])
     with LOCK:
         connection = current_connection()
+        duplicate_rows, conflicts = review_stock_import(connection, preview)
+        if conflicts:
+            first = conflicts[0]
+            raise ValueError(f"Import bloqué : conflit à la ligne {first['line']} ({', '.join(first['fields'])}). Réanalysez le fichier et vérifiez les données avant de recommencer.")
+        duplicates_count = sum(duplicate_rows)
         for index, item in enumerate(preview["rows"], start=1):
-            exists = connection.execute(
-                "SELECT 1 FROM radis_stock_filaments WHERE external_source=%s AND external_id=%s AND archived_at IS NULL",
-                (preview["source"], item["external_id"]),
-            ).fetchone()
-            if exists:
-                duplicates += 1
+            if duplicate_rows[index - 1]:
                 continue
             lot_code = stock_text(item.get("lot_code"), "identification de la bobine", 120)
             notes = str(item.get("notes") or "")
@@ -3913,7 +4091,7 @@ def commit_stock_preview(preview: dict[str, Any], actor: str, job_id: str = "") 
                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
                 (item_id, item["brand"], item["material"], item["color"], item["product_key"], item["sku"],
                  item["initial_weight_g"], item["remaining_weight_g"], item["purchase_cost_eur"], item["location"],
-                 lot_code, notes, actor, preview["source"], item["external_id"]),
+                 lot_code, notes, actor, item.get("external_source") or preview["source"], item["external_id"]),
             )
             label = " · ".join(part for part in (item["brand"], item["material"], item["color"], item["sku"]) if part)
             connection.execute(
@@ -3926,7 +4104,7 @@ def commit_stock_preview(preview: dict[str, Any], actor: str, job_id: str = "") 
             imported += 1
             if job_id and (index == 1 or index % 50 == 0 or index == total):
                 update_job_progress(job_id, "importing", index, total)
-    return {"source": preview["source"], "imported": imported, "duplicates": duplicates,
+    return {"source": preview["source"], "imported": imported, "duplicates": duplicates_count,
             "renumbered_lots": renumbered_lots, "skipped_unavailable": preview["skipped_unavailable"],
             "warnings": preview["warnings"]}
 
@@ -4042,6 +4220,7 @@ def import_stock_filaments(request: Request, file: UploadFile = File(...), defau
         state = read_state(include_documents=False)
         exchange_rates = state.get("currency_rates", {}).get("rates", {})
         preview = parse_upload(file.filename, raw, weight, exchange_rates, price_currency)
+        preview = inspect_stock_import_preview(preview)
     except (ValueError, UnicodeDecodeError, csv.Error, zipfile.BadZipFile) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return {key: value for key, value in preview.items() if key != "rows"}
@@ -4100,10 +4279,16 @@ def serialize_stock_filaments(export_format: str, job_id: str = "") -> tuple[byt
     def safe_csv_row(values: dict[str, Any]) -> dict[str, Any]:
         return {key: ("'" + value if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@", "\t", "\r")) else value) for key, value in values.items()}
     if export_format == "radis":
-        headers = ["id", "external_source", "external_id", "brand", "material", "color", "sku", "initial_weight_g", "remaining_weight_g", "purchase_cost_eur", "location", "lot_code", "notes"]
+        headers = ["radis_format_version", "id", "external_source", "external_id", "brand", "material", "color", "sku", "initial_weight_g", "remaining_weight_g", "purchase_cost_eur", "location", "lot_code", "notes"]
         writer = csv.DictWriter(output, fieldnames=headers); writer.writeheader()
         for index,row in enumerate(rows,1):
-            writer.writerow(safe_csv_row(dict(zip(headers, row))))
+            writer.writerow(safe_csv_row({
+                "radis_format_version": RADIS_CSV_FORMAT_VERSION, "id": row[0],
+                "external_source": row[11] or "", "external_id": row[12] or "",
+                "brand": row[1], "material": row[2], "color": row[3], "sku": row[4],
+                "initial_weight_g": row[5], "remaining_weight_g": row[6], "purchase_cost_eur": row[7],
+                "location": row[8], "lot_code": row[9], "notes": row[10],
+            }))
             if job_id and (index % 500 == 0 or index == len(rows)): update_job_progress(job_id,"exporting",index,len(rows))
         filename = "radis-filaments-stock.csv"
     elif export_format == "spoolman":
@@ -4203,8 +4388,9 @@ def create_stock_filament(payload: dict[str, Any], request: Request) -> dict[str
     brand = stock_text(payload.get("brand"), "marque", 120)
     material = stock_text(payload.get("material"), "matière", 160, True)
     color = stock_text(payload.get("color"), "couleur", 120)
-    weight = stock_number(payload.get("initial_weight_g"), "poids de la bobine", .1, 100_000)
-    cost = stock_number(payload.get("purchase_cost_eur"), "prix d’achat", 0, 1_000_000)
+    weight_decimal = stock_require_precision(stock_decimal(payload.get("initial_weight_g"), "poids de la bobine", Decimal("0.1"), Decimal("100000")), "poids de bobine", 2)
+    weight = float(weight_decimal)
+    cost = float(stock_require_precision(stock_decimal(payload.get("purchase_cost_eur"), "prix d’achat", Decimal("0"), Decimal("1000000")), "prix d’achat", 2))
     location = stock_text(payload.get("location"), "emplacement", 120)
     lot = stock_text(payload.get("lot_code"), "identification de la bobine", 120)
     notes = stock_text(payload.get("notes"), "notes", 2000)
@@ -4212,7 +4398,7 @@ def create_stock_filament(payload: dict[str, Any], request: Request) -> dict[str
     sku = stock_text(payload.get("sku"), "référence", 120)
     alert_enabled = payload.get("low_stock_alert_enabled", False)
     alert_mode = str(payload.get("low_stock_alert_mode") or "spool")
-    alert_threshold = stock_number(payload.get("low_stock_alert_threshold_g", 0), "seuil d’alerte", 0, 100_000)
+    alert_threshold = float(stock_require_precision(stock_decimal(payload.get("low_stock_alert_threshold_g", 0), "seuil d’alerte", Decimal("0"), Decimal("100000")), "seuil d’alerte", 2))
     if not isinstance(alert_enabled, bool) or alert_mode not in {"spool", "material"}:
         raise HTTPException(status_code=422, detail="Vérifiez les options d’alerte de la bobine.")
     item_id = uuid4().hex
@@ -4247,7 +4433,7 @@ def update_stock_filament(item_id: str, payload: dict[str, Any], request: Reques
         raise HTTPException(status_code=404, detail="Bobine introuvable.")
     values = (stock_text(payload.get("brand"), "marque", 120), stock_text(payload.get("material"), "matière", 160, True),
               stock_text(payload.get("color"), "couleur", 120), stock_text(payload.get("product_key"), "produit catalogue", 120),
-              stock_text(payload.get("sku"), "référence", 120), stock_number(payload.get("purchase_cost_eur"), "prix d’achat", 0, 1_000_000),
+              stock_text(payload.get("sku"), "référence", 120), float(stock_require_precision(stock_decimal(payload.get("purchase_cost_eur"), "prix d’achat", Decimal("0"), Decimal("1000000")), "prix d’achat", 2)),
               stock_text(payload.get("location"), "emplacement", 120), stock_text(payload.get("lot_code"), "identification de la bobine", 120),
               stock_text(payload.get("notes"), "notes", 2000))
     actor = request.state.user["username"]
@@ -4260,12 +4446,12 @@ def update_stock_filament(item_id: str, payload: dict[str, Any], request: Reques
             ).fetchone()
             if not existing:
                 raise HTTPException(status_code=404, detail="Bobine introuvable.")
-            initial = stock_number(payload.get("initial_weight_g", existing[0]), "poids initial", .1, 100_000)
-            remaining = stock_number(payload.get("remaining_weight_g", existing[1]), "poids restant", 0, 100_000)
+            initial = float(stock_require_precision(stock_decimal(payload.get("initial_weight_g", existing[0]), "poids initial", Decimal("0.1"), Decimal("100000")), "poids de bobine", 2))
+            remaining = float(stock_require_precision(stock_decimal(payload.get("remaining_weight_g", existing[1]), "poids restant", Decimal("0"), Decimal("100000")), "poids de bobine", 2))
             product_key = stock_text(payload.get("product_key", existing[2]), "produit catalogue", 120)
             alert_enabled = payload.get("low_stock_alert_enabled", bool(existing[3]))
             alert_mode = str(payload.get("low_stock_alert_mode", existing[4]) or "spool")
-            alert_threshold = stock_number(payload.get("low_stock_alert_threshold_g", existing[5]), "seuil d’alerte", 0, 100_000)
+            alert_threshold = float(stock_require_precision(stock_decimal(payload.get("low_stock_alert_threshold_g", existing[5]), "seuil d’alerte", Decimal("0"), Decimal("100000")), "seuil d’alerte", 2))
             if not isinstance(alert_enabled, bool) or alert_mode not in {"spool", "material"}:
                 raise HTTPException(status_code=422, detail="Vérifiez les options d’alerte de la bobine.")
             if remaining > initial:
@@ -4356,7 +4542,7 @@ def create_stock_material(payload: dict[str, Any], request: Request) -> dict[str
     quantity = stock_number(payload.get("quantity"), "quantité", 0, 1_000_000_000)
     unit = stock_text(payload.get("unit"), "unité", 32) or "pièce"
     minimum = stock_number(payload.get("minimum_quantity"), "seuil minimum", 0, 1_000_000_000)
-    cost = stock_number(payload.get("unit_cost_eur"), "prix unitaire", 0, 1_000_000)
+    cost = float(stock_require_precision(stock_decimal(payload.get("unit_cost_eur"), "prix unitaire", Decimal("0"), Decimal("1000000")), "prix unitaire", 2))
     location = stock_text(payload.get("location"), "emplacement", 120)
     sku = stock_text(payload.get("sku"), "référence", 120)
     notes = stock_text(payload.get("notes"), "notes", 2000)
@@ -4389,7 +4575,7 @@ def update_stock_material(item_id: str, payload: dict[str, Any], request: Reques
     name = stock_text(payload.get("name"), "nom du matériel", 160, True)
     unit = stock_text(payload.get("unit"), "unité", 32) or "pièce"
     minimum = stock_number(payload.get("minimum_quantity"), "seuil minimum", 0, 1_000_000_000)
-    cost = stock_number(payload.get("unit_cost_eur"), "prix unitaire", 0, 1_000_000)
+    cost = float(stock_require_precision(stock_decimal(payload.get("unit_cost_eur"), "prix unitaire", Decimal("0"), Decimal("1000000")), "prix unitaire", 2))
     location = stock_text(payload.get("location"), "emplacement", 120)
     sku = stock_text(payload.get("sku"), "référence", 120)
     notes = stock_text(payload.get("notes"), "notes", 2000)
@@ -4448,11 +4634,16 @@ def change_stock(item_type: str, item_id: str, payload: dict[str, Any], actor: s
         delta = stock_decimal(payload.get("adjustment"), "ajustement", Decimal("-1000000000"))
         if delta == 0:
             raise HTTPException(status_code=422, detail="L’ajustement doit être différent de zéro.")
+        if item_type == "filament":
+            stock_require_precision(delta, "poids de bobine", 2)
         quantity = abs(delta)
     else:
         quantity = stock_decimal(payload.get("quantity"), "quantité", Decimal("0.001"))
+        if item_type == "filament":
+            stock_require_precision(quantity, "poids de bobine", 2)
         delta = quantity if movement_type == "purchase" else -quantity
     total_cost = stock_decimal(payload.get("total_cost_eur", 0), "coût total")
+    stock_require_precision(total_cost, "coût total", 2)
     reference = stock_text(payload.get("reference"), "référence", 120)
     details = stock_text(payload.get("details"), "détails", 500)
     with LOCK:
@@ -4634,17 +4825,19 @@ def get_budget(invoice_page: int = 1, invoice_search: str = "", invoice_status: 
     inputs_expr = pg_sql.SQL("COALESCE(payload->'quote_snapshot'->'inputs', payload->'inputs', '{}'::jsonb)")
     quantity_text = inputs_expr + pg_sql.SQL("->>'quantity'")
     vat_text = inputs_expr + pg_sql.SQL("->>'vat_rate'")
-    quantity_expr = pg_sql.SQL("CASE WHEN ({}) ~ {} THEN ({})::numeric ELSE 1::numeric END").format(quantity_text, numeric_pattern, quantity_text)
-    vat_rate_expr = pg_sql.SQL("CASE WHEN ({}) ~ {} THEN ({})::numeric ELSE 0::numeric END").format(vat_text, numeric_pattern, vat_text)
+    quantity_expr = pg_sql.SQL("GREATEST(1::numeric, CASE WHEN ({}) ~ {} THEN ({})::numeric ELSE 1::numeric END)").format(quantity_text, numeric_pattern, quantity_text)
+    vat_rate_expr = pg_sql.SQL("GREATEST(0::numeric, CASE WHEN ({}) ~ {} THEN ({})::numeric ELSE 0::numeric END)").format(vat_text, numeric_pattern, vat_text)
     gross_total_text = calc_expr + pg_sql.SQL("->>'sale_ttc_total'")
     gross_each_text = calc_expr + pg_sql.SQL("->>'sale_ttc_each'")
     ht_total_text = calc_expr + pg_sql.SQL("->>'sale_ht_total'")
     ht_each_text = calc_expr + pg_sql.SQL("->>'sale_ht_each'")
+    vat_total_text = calc_expr + pg_sql.SQL("->>'sale_vat_total'")
     gross_expr = pg_sql.SQL("COALESCE(CASE WHEN ({}) ~ {} THEN ({})::numeric END, CASE WHEN ({}) ~ {} THEN ({})::numeric * ({}) END, 0::numeric)").format(
         gross_total_text, numeric_pattern, gross_total_text, gross_each_text, numeric_pattern, gross_each_text, quantity_expr
     )
     ht_total_expr = pg_sql.SQL("CASE WHEN ({}) ~ {} THEN ({})::numeric END").format(ht_total_text, numeric_pattern, ht_total_text)
     ht_each_expr = pg_sql.SQL("CASE WHEN ({}) ~ {} THEN ({})::numeric END").format(ht_each_text, numeric_pattern, ht_each_text)
+    vat_total_expr = pg_sql.SQL("CASE WHEN ({}) ~ {} THEN GREATEST(({})::numeric, 0::numeric) END").format(vat_total_text, numeric_pattern, vat_total_text)
     invoice_values_cte = pg_sql.SQL("""
         WITH invoice_base AS (
           SELECT {invoice_date_expr} AS invoice_date,
@@ -4653,6 +4846,7 @@ def get_budget(invoice_page: int = 1, invoice_search: str = "", invoice_status: 
                  {gross_expr} AS gross,
                  {ht_total_expr} AS ht_total,
                  {ht_each_expr} AS ht_each,
+                 {vat_total_expr} AS vat_total,
                  {quantity_expr} AS quantity,
                  {vat_rate_expr} AS vat_rate
           FROM radis_invoices
@@ -4663,13 +4857,18 @@ def get_budget(invoice_page: int = 1, invoice_search: str = "", invoice_status: 
                     ht_each * quantity, gross) AS amount_ht
           FROM invoice_base
         ), invoice_values AS (
-          SELECT *, GREATEST(gross - amount_ht, 0) AS vat_amount FROM invoice_net
+          SELECT *,
+                 ROUND(amount_ht, CASE WHEN upper(currency)='JPY' THEN 0 ELSE 2 END) AS amount_ht_rounded,
+                 ROUND(COALESCE(vat_total, GREATEST(gross - amount_ht, 0)),
+                       CASE WHEN upper(currency)='JPY' THEN 0 ELSE 2 END) AS vat_amount_rounded
+          FROM invoice_net
         )
     """).format(
         invoice_date_expr=invoice_date_expr,
         gross_expr=gross_expr,
         ht_total_expr=ht_total_expr,
         ht_each_expr=ht_each_expr,
+        vat_total_expr=vat_total_expr,
         quantity_expr=quantity_expr,
         vat_rate_expr=vat_rate_expr,
     )
@@ -4680,18 +4879,18 @@ def get_budget(invoice_page: int = 1, invoice_search: str = "", invoice_status: 
         ).fetchone()[0]
         invoice_total_rows = connection.execute(
             invoice_values_cte + pg_sql.SQL("""SELECT currency,
-                SUM(CASE WHEN status='paid' THEN amount_ht ELSE 0 END),
-                SUM(CASE WHEN status IN ('unpaid','overdue') THEN amount_ht ELSE 0 END),
-                SUM(CASE WHEN status='cancelled' THEN amount_ht ELSE 0 END),
-                SUM(CASE WHEN status IN ('paid','unpaid','overdue') THEN vat_amount ELSE 0 END)
+                SUM(CASE WHEN status='paid' THEN amount_ht_rounded ELSE 0 END),
+                SUM(CASE WHEN status IN ('unpaid','overdue') THEN amount_ht_rounded ELSE 0 END),
+                SUM(CASE WHEN status='cancelled' THEN amount_ht_rounded ELSE 0 END),
+                SUM(CASE WHEN status IN ('paid','unpaid','overdue') THEN vat_amount_rounded ELSE 0 END)
                 FROM invoice_values GROUP BY currency ORDER BY currency"""),
             (start_date, end_exclusive_date),
         ).fetchall()
         invoice_totals = {row[0]: {"paid": float(row[1] or 0), "pending": float(row[2] or 0), "cancelled": float(row[3] or 0), "vat": float(row[4] or 0)} for row in invoice_total_rows}
         invoice_trends = connection.execute(
             invoice_values_cte + pg_sql.SQL("""SELECT to_char(invoice_date, 'YYYY-MM'), currency,
-                SUM(CASE WHEN status='paid' THEN amount_ht ELSE 0 END),
-                SUM(CASE WHEN status IN ('unpaid','overdue') THEN amount_ht ELSE 0 END)
+                SUM(CASE WHEN status='paid' THEN amount_ht_rounded ELSE 0 END),
+                SUM(CASE WHEN status IN ('unpaid','overdue') THEN amount_ht_rounded ELSE 0 END)
                 FROM invoice_values GROUP BY 1,2 ORDER BY 1,2"""),
             (start_date, end_exclusive_date),
         ).fetchall()
