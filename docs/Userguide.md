@@ -86,4 +86,10 @@ L’avertissement affiché lorsque l’Admin est connecté rappelle de ne pas ut
 
 La page **Stock** permet d’importer des filaments, de suivre les bobines individuellement et de gérer consommables, catégories, emplacements et historique. Les devis ne déduisent pas automatiquement le stock : validez la consommation après la fabrication. La page **Budget**, accessible au groupe Budget, présente les achats enregistrés, les factures payées ou en attente, la TVA et les graphiques par période et par devise.
 
+### Étiquettes Brother QL
+
+Les boutons PDF restent utilisables sans configuration supplémentaire. Pour imprimer directement depuis une ligne de bobine, ouvrez **Paramètres → Imprimantes et étiquettes de stock**. Configurez séparément le modèle, l’adresse IPv4 privée et l’activation de l’imprimante QR et de l’imprimante descriptive; elles peuvent être deux Brother différentes ou la même. Le bouton **Imprimer une étiquette test** envoie un exemple fictif à l’imprimante indiquée sans enregistrer les réglages; le QR de test contient une valeur de test et ne pointe vers aucune bobine. Vérifiez le média chargé et la sortie papier. Le bouton **Imprimer QR** attend un rouleau Brother DK-1202 de 24 mm; **Imprimer descriptif** attend une étiquette 17 × 54 mm. Vérifiez le média chargé dans chaque imprimante avant de lancer l’impression.
+
+Le serveur Docker doit pouvoir joindre l’imprimante sur TCP 9100. Le pont Brother reste sur le réseau interne Docker, n’ouvre pas de port sur l’hôte et utilise un jeton généré dans le volume `data`. Une réponse positive indique que les données ont été envoyées; les modèles réseau ne confirment pas la fin physique de l’impression. Une erreur de connexion ne déclenche pas de nouvelle tentative automatique, afin d’éviter les étiquettes en double.
+
 Les factures d’achat de machines et leurs numéros de série sont réservés au groupe Admin. Les pages Devis, Factures, Stock et Budget sont contrôlées par les groupes correspondants.

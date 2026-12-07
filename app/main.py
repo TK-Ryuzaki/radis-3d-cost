@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import csv
+import base64
 import io
 import logging
 import math
@@ -16,6 +17,8 @@ import hashlib
 import ipaddress
 import secrets
 import anyio
+import urllib.error
+import urllib.request
 from decimal import Decimal, InvalidOperation
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
@@ -36,7 +39,8 @@ from fastapi.staticfiles import StaticFiles
 from psycopg import sql as pg_sql
 from psycopg.errors import UniqueViolation
 from starlette.middleware.sessions import SessionMiddleware
-from PIL import Image, ImageOps, UnidentifiedImageError
+from PIL import Image, ImageDraw, ImageFont, ImageOps, UnidentifiedImageError
+import qrcode
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
@@ -201,6 +205,10 @@ def seed_state() -> dict[str, Any]:
             "local_admin_ip_restriction_enabled": False, "local_admin_allowed_cidrs": [],
             "stock_qr_label_mm": 24, "stock_label_width_mm": 54, "stock_label_height_mm": 17,
             "stock_label_printer_name": "",
+            "stock_round_printer_enabled": False, "stock_round_printer_ip": "",
+            "stock_round_printer_model": "QL-820NWB",
+            "stock_description_printer_enabled": False, "stock_description_printer_ip": "",
+            "stock_description_printer_model": "QL-820NWB",
             "notifications_stock_enabled": True, "notifications_overdue_enabled": True,
             "notification_email_enabled": False, "notification_recipients": [],
             "notification_frequency": "daily", "notification_weekday": 0,
@@ -238,7 +246,18 @@ def read_state(include_documents: bool = True) -> dict[str, Any]:
             if not include_documents and key in {"quotes", "invoices"}:
                 continue
             state.setdefault(key, value)
-        state["app_settings"] = {**defaults["app_settings"], **state.get("app_settings", {})}
+        stored_app_settings = dict(state.get("app_settings", {}))
+        legacy_printer_ip = str(stored_app_settings.get("stock_brother_printer_ip") or "").strip()
+        legacy_printer_enabled = stored_app_settings.get("stock_direct_print_enabled") is True
+        legacy_printer_model = stored_app_settings.get("stock_brother_printer_model", "QL-820NWB")
+        if legacy_printer_ip:
+            for label_kind in ("round", "description"):
+                stored_app_settings.setdefault(f"stock_{label_kind}_printer_ip", legacy_printer_ip)
+                stored_app_settings.setdefault(f"stock_{label_kind}_printer_model", legacy_printer_model)
+                stored_app_settings.setdefault(f"stock_{label_kind}_printer_enabled", legacy_printer_enabled)
+        for legacy_key in ("stock_direct_print_enabled", "stock_brother_printer_ip", "stock_brother_printer_model"):
+            stored_app_settings.pop(legacy_key, None)
+        state["app_settings"] = {**defaults["app_settings"], **stored_app_settings}
         if state["app_settings"].get("logo_url") not in {"/static/logo.svg", "/uploads/logo.webp"}:
             state["app_settings"]["logo_url"] = "/static/logo.svg"
         if state["app_settings"].get("favicon_url") not in {"/static/favicon.svg", "/uploads/favicon.png"}:
@@ -2041,6 +2060,32 @@ def save_settings(payload: dict[str, Any]) -> dict[str, str]:
         if len(printer_name) > 120 or "\r" in printer_name or "\n" in printer_name:
             raise ValueError("Le nom de l’imprimante d’étiquettes est invalide.")
         app_settings["stock_label_printer_name"] = printer_name
+        private_networks = (ipaddress.ip_network("10.0.0.0/8"), ipaddress.ip_network("172.16.0.0/12"), ipaddress.ip_network("192.168.0.0/16"))
+        for label_kind, label_name in (("round", "l’imprimante QR"), ("description", "l’imprimante descriptive")):
+            enabled_key = f"stock_{label_kind}_printer_enabled"
+            ip_key = f"stock_{label_kind}_printer_ip"
+            model_key = f"stock_{label_kind}_printer_model"
+            printer_enabled = app_settings.get(enabled_key, False)
+            if not isinstance(printer_enabled, bool):
+                raise ValueError("L’option d’impression réseau doit être une case à cocher valide.")
+            printer_ip = str(app_settings.get(ip_key, "")).strip()
+            printer_model = str(app_settings.get(model_key, "QL-820NWB")).strip()
+            if len(printer_ip) > 45 or "\n" in printer_ip or "\r" in printer_ip:
+                raise ValueError("L’adresse IP de l’imprimante Brother est invalide.")
+            if printer_ip:
+                try:
+                    parsed_printer_ip = ipaddress.ip_address(printer_ip)
+                except ValueError as exc:
+                    raise ValueError("Saisissez une adresse IPv4 privée pour l’imprimante Brother.") from exc
+                if parsed_printer_ip.version != 4 or not any(parsed_printer_ip in network for network in private_networks):
+                    raise ValueError("L’imprimante doit utiliser une adresse IPv4 privée du réseau local.")
+            if printer_model not in {"QL-810W", "QL-820NWB"}:
+                raise ValueError("Choisissez un modèle Brother QL-810W ou QL-820NWB.")
+            if printer_enabled and not printer_ip:
+                raise ValueError(f"Renseignez l’adresse IP privée de {label_name} avant d’activer l’impression directe.")
+            app_settings[enabled_key] = printer_enabled
+            app_settings[ip_key] = printer_ip
+            app_settings[model_key] = printer_model
         for key in ("notifications_stock_enabled", "notifications_overdue_enabled", "notification_email_enabled"):
             if not isinstance(app_settings.get(key, True if key != "notification_email_enabled" else False), bool):
                 raise ValueError("Les options de notification doivent être des cases à cocher valides.")
@@ -3949,6 +3994,10 @@ def get_stock(history_limit: int = 1000) -> dict[str, Any]:
                            "unit": row[5], "total_cost_eur": float(row[6]), "reference": row[7], "details": row[8],
                            "actor": row[9], "occurred_at": row[10].isoformat(), "item_label": row[11]} for row in movements],
             "catalog": state.get("catalog", []), "currency": state.get("app_settings", {}).get("currency", "EUR"),
+            "label_printer": {
+                "qr_enabled": bool(state.get("app_settings", {}).get("stock_round_printer_enabled") and state.get("app_settings", {}).get("stock_round_printer_ip")),
+                "description_enabled": bool(state.get("app_settings", {}).get("stock_description_printer_enabled") and state.get("app_settings", {}).get("stock_description_printer_ip")),
+            },
             "language": state.get("app_settings", {}).get("language", "fr")}
 
 
@@ -4765,6 +4814,163 @@ def filament_label_pdf(item_id: str, request: Request, format: str = "qr") -> Re
         pdf.showPage();pdf.save()
     output.seek(0)
     return Response(output.getvalue(), media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="bobine-{item_id[:8]}-{format}.pdf"'})
+
+
+def direct_filament_label_image(row: tuple[Any, ...], settings: dict[str, Any], label_format: str) -> tuple[Image.Image, str]:
+    """Build a raster label at the Brother QL media's printable dot dimensions."""
+    if label_format == "qr":
+        public_base = str(settings.get("public_base_url") or "").strip().rstrip("/")
+        if not public_base:
+            raise HTTPException(status_code=409, detail="Configurez d’abord le domaine HTTPS public pour créer une étiquette QR utilisable.")
+        qr = qrcode.QRCode(version=None, error_correction=qrcode.constants.ERROR_CORRECT_M, box_size=8, border=4)
+        qr.add_data(f"{public_base}/stock?filament={row[0]}")
+        qr.make(fit=True)
+        image = qr.make_image(fill_color="black", back_color="white").convert("RGB")
+        image = image.resize((236, 236), Image.Resampling.NEAREST)
+        return image, "d24"
+
+    width, height = 566, 165
+    image = Image.new("RGB", (width, height), "white")
+    draw = ImageDraw.Draw(image)
+    bold = ImageFont.load_default(size=20)
+    regular = ImageFont.load_default(size=17)
+    small = ImageFont.load_default(size=14)
+
+    def fitted(text: str, font: ImageFont.ImageFont, max_width: int) -> str:
+        text = str(text).encode("latin-1", errors="replace").decode("latin-1")
+        if draw.textlength(text, font=font) <= max_width:
+            return text
+        while text and draw.textlength(text + "...", font=font) > max_width:
+            text = text[:-1]
+        return text + "..."
+
+    title = f"{row[1]} · {row[2]} · {row[3]}" if row[1] else f"{row[2]} · {row[3]}"
+    draw.text((10, 8), fitted(title, bold, width - 20), font=bold, fill="black")
+    draw.text((10, 47), fitted(f"Lot {row[7] or row[0][:8]} · {float(row[5]):.0f} g restants", regular, width - 20), font=regular, fill="black")
+    draw.text((10, 82), fitted(f"Réf. {row[4] or '-'} · {row[6] or 'Sans emplacement'}", regular, width - 20), font=regular, fill="black")
+    draw.text((10, 123), fitted(f"ID {row[0]}", small, width - 20), font=small, fill="#33485d")
+    return image, "17x54"
+
+
+def printer_bridge_token() -> str:
+    token_file = DATA_DIR / ".brother-print-token"
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    if token_file.is_symlink():
+        raise RuntimeError("Le fichier d’accès au service d’impression n’est pas sûr.")
+    try:
+        token = token_file.read_text(encoding="ascii").strip()
+    except FileNotFoundError:
+        token = secrets.token_urlsafe(48)
+        try:
+            descriptor = os.open(token_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            token = token_file.read_text(encoding="ascii").strip()
+        else:
+            os.fchmod(descriptor, 0o600)
+            with os.fdopen(descriptor, "w", encoding="ascii") as handle:
+                handle.write(token)
+    if len(token) < 32:
+        raise RuntimeError("Le fichier d’accès au service d’impression est invalide.")
+    return token
+
+
+def direct_test_label_image(label_format: str) -> tuple[Image.Image, str]:
+    """Build a clearly marked, fictitious test label for the selected media."""
+    if label_format == "qr":
+        qr = qrcode.QRCode(version=None, error_correction=qrcode.constants.ERROR_CORRECT_M, box_size=8, border=4)
+        qr.add_data("RADIS-3D-TEST-PRINT")
+        qr.make(fit=True)
+        image = qr.make_image(fill_color="black", back_color="white").convert("RGB")
+        return image.resize((236, 236), Image.Resampling.NEAREST), "d24"
+    if label_format == "description":
+        image = Image.new("RGB", (566, 165), "white")
+        draw = ImageDraw.Draw(image)
+        draw.text((10, 12), "RADIS 3D", font=ImageFont.load_default(size=25), fill="black")
+        draw.text((10, 58), "TEST IMPRESSION", font=ImageFont.load_default(size=20), fill="black")
+        draw.text((10, 112), "17 x 54 mm", font=ImageFont.load_default(size=15), fill="#33485d")
+        return image, "17x54"
+    raise HTTPException(status_code=422, detail="Choisissez une imprimante QR ronde ou descriptive.")
+
+
+def send_direct_label_to_printer(image: Image.Image, media: str, printer_ip: str, model: str) -> None:
+    image_buffer = BytesIO()
+    image.save(image_buffer, format="PNG", optimize=True)
+    request_payload = json.dumps({
+        "printer_ip": printer_ip,
+        "model": model,
+        "media": media,
+        "image_base64": base64.b64encode(image_buffer.getvalue()).decode("ascii"),
+    }).encode("utf-8")
+    try:
+        token = printer_bridge_token()
+        bridge_request = urllib.request.Request(
+            "http://radis-brother-print:8090/print",
+            data=request_payload,
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+            method="POST",
+        )
+        with urllib.request.urlopen(bridge_request, timeout=12) as bridge_response:
+            bridge_result = json.loads(bridge_response.read(4096).decode("utf-8"))
+    except urllib.error.HTTPError as error:
+        try:
+            details = json.loads(error.read(4096).decode("utf-8"))
+            message = str(details.get("detail") or "Le service d’impression a refusé la demande.")
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            message = "Le service d’impression a refusé la demande."
+        raise HTTPException(status_code=502, detail=message) from error
+    except (urllib.error.URLError, TimeoutError, OSError, RuntimeError, json.JSONDecodeError, UnicodeDecodeError) as error:
+        LOGGER.warning("Transmission d’une étiquette Brother impossible (%s).", type(error).__name__)
+        raise HTTPException(status_code=503, detail="Service d’impression indisponible. Vérifiez que le service Brother est démarré dans Docker.") from error
+    if not bridge_result.get("ok"):
+        raise HTTPException(status_code=502, detail="L’imprimante n’a pas accepté l’étiquette.")
+
+
+@app.post("/api/stock/filaments/{item_id}/print-label")
+def print_filament_label(item_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    if not re.fullmatch(r"[a-f0-9]{32}", item_id):
+        raise HTTPException(status_code=404, detail="Bobine introuvable.")
+    label_format = str(payload.get("format") or "")
+    if label_format not in {"qr", "description"}:
+        raise HTTPException(status_code=422, detail="Choisissez une étiquette QR ou descriptive.")
+    settings = read_state(include_documents=False).get("app_settings", {})
+    label_kind = "round" if label_format == "qr" else "description"
+    enabled_key = f"stock_{label_kind}_printer_enabled"
+    ip_key = f"stock_{label_kind}_printer_ip"
+    model_key = f"stock_{label_kind}_printer_model"
+    if not settings.get(enabled_key) or not settings.get(ip_key):
+        destination = "l’imprimante QR" if label_format == "qr" else "l’imprimante descriptive"
+        raise HTTPException(status_code=409, detail=f"Configurez et activez {destination} dans Paramètres.")
+    with connect_database() as connection:
+        row = connection.execute("SELECT id,brand,material,color,sku,remaining_weight_g,location,lot_code FROM radis_stock_filaments WHERE id=%s AND archived_at IS NULL", (item_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Bobine introuvable.")
+    image, media = direct_filament_label_image(row, settings, label_format)
+    send_direct_label_to_printer(image, media, settings[ip_key], settings.get(model_key, "QL-820NWB"))
+    return {"ok": True, "status": "sent", "message": "Instructions envoyées. L’imprimante ne fournit pas de confirmation d’impression.", "format": label_format}
+
+
+@app.post("/api/settings/test-print")
+def test_label_printer(payload: dict[str, Any]) -> dict[str, Any]:
+    label_format = str(payload.get("format") or "")
+    if label_format not in {"qr", "description"}:
+        raise HTTPException(status_code=422, detail="Choisissez une imprimante QR ronde ou descriptive.")
+    printer_ip = str(payload.get("printer_ip") or "").strip()
+    if len(printer_ip) > 45 or "\n" in printer_ip or "\r" in printer_ip:
+        raise HTTPException(status_code=422, detail="L’adresse IP de l’imprimante Brother est invalide.")
+    try:
+        parsed_printer_ip = ipaddress.ip_address(printer_ip)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Saisissez une adresse IPv4 privée pour l’imprimante Brother.") from exc
+    private_networks = (ipaddress.ip_network("10.0.0.0/8"), ipaddress.ip_network("172.16.0.0/12"), ipaddress.ip_network("192.168.0.0/16"))
+    if parsed_printer_ip.version != 4 or not any(parsed_printer_ip in network for network in private_networks):
+        raise HTTPException(status_code=422, detail="L’imprimante doit utiliser une adresse IPv4 privée du réseau local.")
+    model = str(payload.get("model") or "").strip()
+    if model not in {"QL-810W", "QL-820NWB"}:
+        raise HTTPException(status_code=422, detail="Choisissez un modèle Brother QL-810W ou QL-820NWB.")
+    image, media = direct_test_label_image(label_format)
+    send_direct_label_to_printer(image, media, str(parsed_printer_ip), model)
+    return {"ok": True, "status": "sent", "format": label_format,
+            "message": "Étiquette test envoyée. Vérifiez sa sortie sur l’imprimante."}
 
 
 @app.get("/api/budget")

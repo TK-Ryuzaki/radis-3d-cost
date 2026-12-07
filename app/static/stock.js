@@ -24,6 +24,8 @@ function localizedStockError(message){
     'Cette catégorie existe déjà.':'This category already exists.','Catégorie introuvable.':'Category not found.',
     'Nom de fichier invalide.':'Invalid filename.','Devise d’import non prise en charge.':'Import currency is not supported.',
     'Le fichier dépasse la limite de 10 Mo.':'The file exceeds the 10 MB limit.','Formats disponibles : radis, spoolman ou inventree.':'Available formats: RADIS, Spoolman or InvenTree.',
+    'L’imprimante doit être sur une adresse IPv4 privée.':'The printer must use a private IPv4 address.','L’adresse de l’imprimante doit être une IPv4 privée.':'The printer address must be a private IPv4 address.','Modèle ou format d’étiquette non pris en charge.':'Unsupported printer model or label format.','Connexion à l’imprimante impossible sur le port TCP 9100.':'Could not connect to the printer on TCP port 9100.','Service d’impression indisponible. Vérifiez que le service Brother est démarré dans Docker.':'Printing service is unavailable. Check that the Brother service is running in Docker.',
+    'Configurez et activez l’imprimante Brother dans Paramètres.':'Configure and enable the Brother printer in Settings.','Configurez et activez l’imprimante QR dans Paramètres.':'Configure and enable the QR printer in Settings.','Configurez et activez l’imprimante descriptive dans Paramètres.':'Configure and enable the description printer in Settings.','Configurez d’abord le domaine HTTPS public pour créer une étiquette QR utilisable.':'Set the public HTTPS domain first to create a usable QR label.','L’imprimante n’a pas accepté l’étiquette.':'The printer did not accept the label.',
     'Bobine introuvable.':'Spool not found.','Matériel introuvable.':'Item not found.','Type de stock inconnu.':'Unknown stock type.',
     'Type de mouvement non pris en charge.':'Unsupported stock movement type.','L’ajustement doit être différent de zéro.':'The adjustment must not be zero.',
     'Créez une ligne par bobine pour suivre séparément son lot, son poids et son prix d’achat.':'Create one row per spool to track its lot, weight and purchase price separately.',
@@ -72,6 +74,7 @@ function translateStock() {
     'Enregistrer':'Save','Modifier les détails':'Edit details','Détails':'Details','Renommer':'Rename','Correction':'Adjust','Supprimer':'Delete','Sortie':'Consume','Sélectionner…':'Select…','Matériel ajouté.':'Item added.','Bobine ajoutée.':'Spool added.','Le SKU enregistré sert de référence fabricant.':'The saved SKU is used as the manufacturer reference.','Fermer':'Close',
     'Lot / ID source':'Source Lot / ID','Modifier le stock':'Edit stock','Modifier la bobine':'Edit spool','Modifier le matériel':'Edit item','Enregistrer les modifications':'Save changes','Annuler':'Cancel','Poids restant (g)':'Remaining weight (g)','Catégorie':'Category','Quantité':'Quantity','Seuil minimum':'Minimum threshold','Prix unitaire (€)':'Unit price (€)','Sans catégorie':'Uncategorized','Le poids restant ne peut pas dépasser le poids initial.':'Remaining weight cannot exceed initial weight.'
   };
+  Object.assign(map, {'Imprimer QR':'Print QR','Imprimer descriptif':'Print details','Étiquette envoyée à l’imprimante.':'Label sent to printer.','Instructions envoyées. L’imprimante ne fournit pas de confirmation d’impression.':'Print instructions sent. The printer does not report when physical printing is complete.','Service d’impression indisponible. Vérifiez que le service Brother est démarré dans Docker.':'Printing service is unavailable. Check that the Brother service is running in Docker.','Connexion à l’imprimante impossible sur le port TCP 9100.':'Could not connect to the printer on TCP port 9100.'});
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   while (walker.nextNode()) {
     const node = walker.currentNode;
@@ -248,8 +251,19 @@ function renderFilaments() {
     const consume=makeButton(tr('Sortie','Consume'));consume.onclick=async()=>{const amount=promptStockNumber(tr('Poids consommé en grammes :','Consumed weight in grams:'),'0');if(amount===null||amount===undefined)return;try{await api(`/api/stock/filament/${item.id}/movement`,'POST',{type:'consume',quantity:amount,details:tr('Sortie manuelle','Manual use')});setStatus(tr('Stock déduit.','Stock consumed.'));await loadStock();}catch(error){setStatus(error.message,true);}};
     const qr=document.createElement('a');qr.href=`/api/stock/filaments/${item.id}/label.pdf?format=qr`;qr.textContent='QR 24 mm';qr.className='history-link';qr.target='_blank';
     const label=document.createElement('a');label.href=`/api/stock/filaments/${item.id}/label.pdf?format=description`;label.textContent='54 × 17 mm';label.className='history-link';label.target='_blank';
+    const directPrintButtons=[];
+    if(inventory.label_printer?.qr_enabled){
+      const printQr=makeButton(tr('Imprimer QR','Print QR'),'history-link');
+      printQr.onclick=async()=>{printQr.disabled=true;try{await api(`/api/stock/filaments/${item.id}/print-label`,'POST',{format:'qr'});setStatus(tr('Instructions envoyées. L’imprimante ne fournit pas de confirmation d’impression.','Print instructions sent. The printer does not report when physical printing is complete.'));}catch(error){setStatus(error.message,true);}finally{printQr.disabled=false;}};
+      directPrintButtons.push(printQr);
+    }
+    if(inventory.label_printer?.description_enabled){
+      const printDescription=makeButton(tr('Imprimer descriptif','Print details'),'history-link');
+      printDescription.onclick=async()=>{printDescription.disabled=true;try{await api(`/api/stock/filaments/${item.id}/print-label`,'POST',{format:'description'});setStatus(tr('Instructions envoyées. L’imprimante ne fournit pas de confirmation d’impression.','Print instructions sent. The printer does not report when physical printing is complete.'));}catch(error){setStatus(error.message,true);}finally{printDescription.disabled=false;}};
+      directPrintButtons.push(printDescription);
+    }
     const del=makeButton(tr('Supprimer','Delete'),'history-link history-delete');del.onclick=async()=>{if(!confirm(tr('Supprimer cette bobine ?','Delete this spool?')))return;try{await api(`/api/stock/filaments/${item.id}`,'DELETE');await loadStock();}catch(error){setStatus(error.message,true);}};
-    actions.append(edit,consume,qr,label,del);row.append(actions);host.append(row);
+    actions.append(edit,consume,qr,label,...directPrintButtons,del);row.append(actions);host.append(row);
   }
   renderFilamentSelection(pageItems);
 }

@@ -2,6 +2,20 @@
 
 Les images suivent le versionnage sémantique. Les notes de chaque version sont reprises dans une Release GitHub et restent consignées ici.
 
+## [0.6.7] - 2026-12-07
+
+### Ajouté
+
+- Depuis la page Stock, les étiquettes QR rondes et descriptives 17 × 54 mm peuvent être envoyées directement aux imprimantes Brother QL sur le réseau privé.
+- Les deux formats se configurent séparément avec leur adresse IP, leur activation et leur profil Brother. Les modèles QL-810Wc et QL-820NWBc utilisent les profils d’impression QL-810W et QL-820NWB.
+- Chaque configuration propose un bouton de test qui envoie une étiquette fictive selon les valeurs saisies sans enregistrer le reste des paramètres.
+- Un pont d’impression Docker isolé et protégé transmet les étiquettes aux imprimantes sur TCP 9100 sans publier de port sur l’hôte. L’image du pont est publiée avec sa propre balise versionnée dans GHCR.
+
+### Amélioré
+
+- Les anciennes configurations d’une imprimante sont reprises pour les deux formats afin de conserver le réglage existant après mise à jour.
+- Le guide d’installation et le guide utilisateur expliquent la configuration réseau, les rouleaux attendus et les tests d’impression.
+
 ## [0.6.6] - 2026-12-07
 
 ### Corrigé
