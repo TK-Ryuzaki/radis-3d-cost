@@ -348,9 +348,12 @@ function showImportPreview(result) {
   const host=$('import-preview');host.replaceChildren();host.classList.remove('hidden');
   const title=document.createElement('b');title.textContent=tr(`${result.spool_count} bobine(s) détectée(s) · source ${result.source}.`,`${result.spool_count} spool(s) found · source ${result.source}.`);host.append(title);
   const skipped=document.createElement('p');skipped.textContent=tr(`${result.skipped_unavailable} ligne(s) hors stock ignorée(s).`,`${result.skipped_unavailable} out-of-stock row(s) skipped.`);host.append(skipped);
+  if(result.duplicates){const duplicateNote=document.createElement('p');duplicateNote.textContent=tr(`${result.duplicates} bobine(s) déjà présente(s) seront ignorée(s), sans nouveau mouvement de stock.`,`${result.duplicates} existing spool(s) will be skipped without adding stock movements.`);host.append(duplicateNote);}
+  const conflicts=result.conflicts||[];
+  if(conflicts.length){const conflictNote=document.createElement('p');conflictNote.className='stock-import-conflict';conflictNote.setAttribute('role','alert');conflictNote.textContent=tr(`${conflicts.length} conflit(s) détecté(s) : l’import est bloqué. Corrigez ou retirez les lignes signalées avant de confirmer.`,` ${conflicts.length} conflict(s) found: import is blocked. Correct or remove the listed rows before confirming.`).trim();host.append(conflictNote);const list=document.createElement('ul');for(const conflict of conflicts){const entry=document.createElement('li');entry.textContent=tr(`Ligne ${conflict.line} · ID ${conflict.external_id}: ${conflict.fields.join(', ')}`,`Row ${conflict.line} · ID ${conflict.external_id}: ${conflict.fields.join(', ')}`);list.append(entry);}host.append(list);}
   for(const warning of result.warnings||[]){const note=document.createElement('p');note.textContent=`⚠ ${translateImportWarning(warning)}`;host.append(note);}
   if(result.sample?.length){const table=document.createElement('table'),body=document.createElement('tbody');table.className='stock-table';for(const item of result.sample){const row=document.createElement('tr');for(const value of [`${item.brand} · ${item.material} · ${item.color}`,`${item.initial_weight_g} g`,money(item.purchase_cost_eur),item.location,item.external_id])cellText(row,value);body.append(row);}table.append(body);host.append(table);}
-  $('commit-import').hidden=false;$('commit-import').disabled=false;
+  $('commit-import').hidden=false;$('commit-import').disabled=conflicts.length>0;
 }
 async function waitForStockJob(kind,jobId) {
   const endpoint=kind==='import'?'import-jobs':'export-jobs',en=inventory.language==='en';

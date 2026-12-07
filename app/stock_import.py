@@ -16,6 +16,7 @@ from typing import Any
 MAX_IMPORT_ROWS = 5_000
 MAX_IMPORT_COLUMNS = 100
 MAX_XLSX_EXPANDED_BYTES = 50 * 1024 * 1024
+RADIS_CSV_FORMAT_VERSION = "1"
 
 
 def _key(value: Any) -> str:
@@ -44,6 +45,19 @@ def _number(value: Any) -> float | None:
         return None
 
 
+def _strict_number(value: Any, column: str, line: int) -> float:
+    text = str(value if value is not None else "").strip().replace("\u00a0", " ")
+    if not re.fullmatch(r"[+-]?(?:\d+(?:[.,]\d*)?|[.,]\d+)(?:[eE][+-]?\d+)?", text):
+        raise ValueError(f"Ligne {line}, colonne « {column} » : valeur numérique invalide ({text or 'vide'}).")
+    try:
+        number = float(text.replace(",", "."))
+    except ValueError as exc:
+        raise ValueError(f"Ligne {line}, colonne « {column} » : valeur numérique invalide ({text}).") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"Ligne {line}, colonne « {column} » : la valeur doit être un nombre fini.")
+    return number
+
+
 def _text(value: Any, limit: int) -> str:
     text = "".join(character for character in str(value or "") if ord(character) >= 32 and ord(character) != 127)
     return re.sub(r"\s+", " ", text).strip()[:limit]
@@ -61,15 +75,29 @@ def _read_rows(filename: str, raw: bytes) -> tuple[list[dict[str, Any]], str]:
         reader = csv.DictReader(io.StringIO(text), dialect=dialect)
         if not reader.fieldnames or len(reader.fieldnames) > MAX_IMPORT_COLUMNS:
             raise ValueError("Le fichier ne contient pas d’en-têtes exploitables.")
+        normalized_headers = [_key(name) for name in reader.fieldnames]
+        if len(normalized_headers) != len(set(normalized_headers)):
+            raise ValueError("Le fichier contient des en-têtes de colonnes en double.")
         rows = []
         for row in reader:
             if len(rows) >= MAX_IMPORT_ROWS:
                 raise ValueError(f"Le fichier dépasse la limite de {MAX_IMPORT_ROWS} lignes.")
             rows.append(row)
-        normalized_headers = {_key(name) for name in reader.fieldnames}
-        if "external_source" in normalized_headers and "remaining_weight_g" in normalized_headers:
+        normalized_header_set = set(normalized_headers)
+        if "external_source" in normalized_header_set and "remaining_weight_g" in normalized_header_set:
+            if "radis_format_version" not in normalized_header_set:
+                raise ValueError("CSV RADIS non versionné ou issu d’une ancienne version : ses colonnes peuvent être décalées. Réexportez le stock depuis la version corrigée avant de l’importer.")
+            required_headers = {
+                "radis_format_version", "id", "external_source", "external_id", "brand", "material", "color", "sku",
+                "initial_weight_g", "remaining_weight_g", "purchase_cost_eur", "location", "lot_code", "notes",
+            }
+            missing = sorted(required_headers - normalized_header_set)
+            if missing:
+                raise ValueError("CSV RADIS incomplet : colonnes manquantes : " + ", ".join(missing) + ".")
+            if any(None in row for row in rows):
+                raise ValueError("CSV RADIS invalide : une ligne contient plus de valeurs que d’en-têtes.")
             source = "radis"
-        elif normalized_headers & {"filament_name", "remaining_weight", "vendor_name", "filament_id"}:
+        elif normalized_header_set & {"filament_name", "remaining_weight", "vendor_name", "filament_id"}:
             source = "spoolman"
         else:
             source = "inventree"
@@ -141,8 +169,12 @@ def _read_rows(filename: str, raw: bytes) -> tuple[list[dict[str, Any]], str]:
 
 ALIASES = {
     "id": ("id", "stockitem id", "stock item id", "spool_id", "spool id", "external_id"),
+    "radis_format_version": ("radis_format_version",),
+    "external_source": ("external_source",),
+    "external_id": ("external_id",),
+    "source_row_id": ("source_row_id", "radis_id", "id"),
     "product": ("pièce.nom", "piece.nom", "part name", "filament_name", "filament name", "name", "product", "nom"),
-    "description": ("pièce.description", "piece.description", "part description", "description", "comment"),
+    "description": ("pièce.description", "piece.description", "part description", "description", "comment", "notes"),
     "material": ("material", "filament_material", "type de matière", "matière", "type"),
     "brand": ("brand", "manufacturer", "vendor_name", "vendor name", "vendor", "marque"),
     "color": ("color_name", "color name", "color", "colour", "couleur"),
@@ -152,7 +184,7 @@ ALIASES = {
     "price": ("prix d'achat", "purchase price", "purchase_cost_eur", "price", "cost", "acquisition_cost", "purchase cost"),
     "currency": ("devise", "currency", "price_currency", "price currency"),
     "location": ("emplacement.nom", "location.name", "location", "location_name", "emplacement du stock", "emplacement", "storage location"),
-    "lot": ("code de lot", "lot_nr", "lot code", "lot", "batch", "numéro de série", "serial number", "serial"),
+    "lot": ("lot_code", "code de lot", "lot_nr", "lot code", "lot", "batch", "numéro de série", "serial number", "serial"),
     "available": ("en stock", "in stock", "available"),
     "archived": ("archived", "archivé", "archive"),
     "quantity": ("quantity", "quantité", "qty", "count"),
@@ -188,6 +220,7 @@ def normalize_import_rows(rows: list[dict[str, Any]], source: str, default_weigh
     skipped_unavailable = 0
     warnings: set[str] = set()
     for index, row in enumerate(rows, start=1):
+        line = index + 1
         available = _get(row, "available")
         if available is not None and (_key(available) in {"false", "0", "no", "non", "archived", "inactive"}):
             skipped_unavailable += 1
@@ -209,7 +242,30 @@ def normalize_import_rows(rows: list[dict[str, Any]], source: str, default_weigh
             product = description
         if not product and not material:
             continue
-        raw_initial = _number(_get(row, "weight_initial"))
+        source_row_id = _text(_get(row, "source_row_id"), 240) if source == "radis" else ""
+        row_external_source = _text(_get(row, "external_source"), 120) if source == "radis" else ""
+        row_external_id = _text(_get(row, "external_id"), 240) if source == "radis" else ""
+        if source == "radis":
+            format_version = _text(_get(row, "radis_format_version"), 10)
+            if format_version != RADIS_CSV_FORMAT_VERSION:
+                raise ValueError(f"Ligne {line}, colonne « radis_format_version » : version non prise en charge ({format_version or 'vide'}). Réexportez le fichier depuis la version corrigée.")
+            if not source_row_id:
+                raise ValueError(f"Ligne {line}, colonne « id » : identifiant RADIS manquant.")
+            if bool(row_external_source) != bool(row_external_id):
+                raise ValueError(f"Ligne {line} : external_source et external_id doivent être tous deux renseignés ou tous deux vides.")
+            if not explicit_material:
+                raise ValueError(f"Ligne {line}, colonne « material » : matière manquante.")
+            raw_initial = _strict_number(_get(row, "weight_initial"), "initial_weight_g", line)
+            raw_remaining = _strict_number(_get(row, "weight_remaining"), "remaining_weight_g", line)
+            price = _strict_number(_get(row, "price"), "purchase_cost_eur", line)
+            if raw_initial <= 0:
+                raise ValueError(f"Ligne {line}, colonne « initial_weight_g » : le poids doit être supérieur à zéro.")
+            if raw_remaining < 0 or raw_remaining > raw_initial:
+                raise ValueError(f"Ligne {line}, colonne « remaining_weight_g » : le poids restant doit être compris entre 0 et le poids initial.")
+            if price < 0:
+                raise ValueError(f"Ligne {line}, colonne « purchase_cost_eur » : le prix ne peut pas être négatif.")
+        else:
+            raw_initial = _number(_get(row, "weight_initial"))
         if not raw_initial:
             weight_match = re.search(r"(?<!\d)(\d+(?:[.,]\d+)?)\s*(kg|g)\b", f"{product} {description}", re.I)
             if weight_match:
@@ -217,12 +273,14 @@ def normalize_import_rows(rows: list[dict[str, Any]], source: str, default_weigh
         if raw_initial and raw_initial > 100_000:
             raise ValueError("Un poids de bobine dépasse 100 000 g; corrigez la valeur avant l’import.")
         initial = raw_initial if raw_initial and raw_initial > 0 else default_weight_g
-        raw_remaining = _number(_get(row, "weight_remaining"))
-        remaining = max(0, min(raw_remaining if raw_remaining is not None else initial, initial))
+        if source != "radis":
+            raw_remaining = _number(_get(row, "weight_remaining"))
+        remaining = round(raw_remaining if source == "radis" else max(0, min(raw_remaining if raw_remaining is not None else initial, initial)), 2)
         if not raw_initial or raw_initial <= 0:
             warnings.add(f"Poids absent pour certaines lignes : {default_weight_g:g} g utilisé par défaut.")
-        price = _number(_get(row, "price")) or 0
-        currency = _text(_get(row, "currency") or default_currency or "EUR", 6).upper()
+        if source != "radis":
+            price = _number(_get(row, "price")) or 0
+        currency = "EUR" if source == "radis" else _text(_get(row, "currency") or default_currency or "EUR", 6).upper()
         price_note = ""
         if currency and currency != "EUR":
             rate = _number((currency_rates or {}).get(currency))
@@ -249,19 +307,26 @@ def normalize_import_rows(rows: list[dict[str, Any]], source: str, default_weigh
             raise ValueError("Une ligne dépasse 100 bobines; réduisez la quantité avant l’import.")
         if len(normalized) + quantity > MAX_IMPORT_ROWS:
             raise ValueError(f"L’import dépasse la limite de {MAX_IMPORT_ROWS} bobines après décomposition des quantités.")
-        external_id = _text(_get(row, "id"), 240)
-        if not external_id:
+        external_id = row_external_id if source == "radis" else _text(_get(row, "id"), 240)
+        if not external_id and source != "radis":
             warnings.add("Certaines lignes n’ont pas d’identifiant source; la détection des doublons dépendra du fichier exact et de son ordre.")
         location = _text(_get(row, "location"), 120)
         lot = _text(_get(row, "lot"), 120)
         sku = _text(_get(row, "sku"), 120)
         for unit_index in range(quantity):
+            unit_source_id = source_row_id if source == "radis" else ""
+            unit_external_source = row_external_source if source == "radis" and row_external_source else ("radis" if source == "radis" else source)
             unit_external_id = external_id if quantity == 1 else f"{external_id}#{unit_index + 1}" if external_id else ""
+            if source == "radis" and not unit_external_id:
+                unit_external_id = unit_source_id
             if not unit_external_id:
                 # A row position keeps identical spools distinct while making the same upload idempotent.
                 unit_external_id = hashlib.sha256(f"{file_sha256}:{index}:{unit_index}".encode()).hexdigest()
             normalized.append({
+                "external_source": unit_external_source,
                 "external_id": unit_external_id,
+                "source_row_id": unit_source_id,
+                "source_line": line,
                 "brand": brand[:120], "material": material[:160] or "Inconnu", "color": color[:120],
                 "product_key": sku[:120], "sku": sku[:120], "initial_weight_g": round(initial, 2),
                 "remaining_weight_g": round(remaining, 2), "purchase_cost_eur": round(price, 2),
