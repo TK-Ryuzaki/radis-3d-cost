@@ -50,6 +50,10 @@ Les images suivent le versionnage sémantique. Les notes de chaque version sont 
 
 - L’aperçu et les PDF indiquent le total HT du lot et le montant de TVA en plus des prix unitaires et du total TTC.
 
+### Corrigé
+
+- L’endpoint de test d’impression charge les paramètres du site avant de produire l’étiquette descriptive; il ne renvoie plus une erreur 500.
+
 ## [0.6.4] - 2026-12-04
 
 ### Amélioré

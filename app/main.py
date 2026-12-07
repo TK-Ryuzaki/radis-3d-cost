@@ -5030,6 +5030,7 @@ def test_label_printer(payload: dict[str, Any]) -> dict[str, Any]:
     label_format = str(payload.get("format") or "")
     if label_format not in {"qr", "description"}:
         raise HTTPException(status_code=422, detail="Choisissez une imprimante QR ronde ou descriptive.")
+    settings = read_state(include_documents=False).get("app_settings", {})
     printer_ip = str(payload.get("printer_ip") or "").strip()
     if len(printer_ip) > 45 or "\n" in printer_ip or "\r" in printer_ip:
         raise HTTPException(status_code=422, detail="L’adresse IP de l’imprimante Brother est invalide.")
