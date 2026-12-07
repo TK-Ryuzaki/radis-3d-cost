@@ -2,6 +2,15 @@
 
 Les images suivent le versionnage sémantique. Les notes de chaque version sont reprises dans une Release GitHub et restent consignées ici.
 
+## [0.6.6] - 2026-12-07
+
+### Corrigé
+
+- Une modification de devis écrit les nouveaux PDF et JSON avant de rendre la version active. Si la génération ou l’écriture échoue, l’ancienne version reste accessible et la modification peut être retentée.
+- Après une déduction de stock liée à un devis, les grammes et les bobines de ce devis ne peuvent plus être modifiés; le document ne peut donc pas diverger des mouvements déjà enregistrés.
+- Les mouvements de bobines refusent les poids plus précis que 0,01 g avec un message clair, au lieu de laisser le solde et le journal diverger par arrondi.
+- L’export CSV RADIS complet est versionné et les colonnes sont lues par leur en-tête. Les anciens CSV RADIS non versionnés de v0.6.5 sont bloqués avant import; les conflits de données empêchent la confirmation et les doublons n’ajoutent aucun mouvement.
+
 ## [0.6.5] - 2026-12-05
 
 ### Corrigé
