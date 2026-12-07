@@ -53,6 +53,8 @@ Remplacez les deux valeurs vides par des secrets dédiés et uniques, par exempl
 
 Pour une base existante contenant déjà un compte, ne changez pas les secrets PostgreSQL sans effectuer la procédure de rotation des identifiants de base. `INITIAL_ADMIN_PASSWORD` n’y réinitialise pas le compte.
 
+Le service de pont Brother est défini dans Compose et démarre avec la stack. Il reste sur le réseau interne et n’ouvre aucun port sur l’hôte; la fonction d’impression reste désactivée tant que vous ne l’activez pas dans les paramètres. Il est distribué sous un tag d’image distinct (`brother-print-latest`) du même package GHCR et utilise `brother-ql-inventree` sous GPL-3.0; cela ne change pas la licence du code RADIS.
+
 La clé de chiffrement SMTP est générée dans `data/.smtp-encryption.key` si elle n’est pas configurée séparément. Sauvegardez-la avec `data`; une sauvegarde du fichier SMTP sans la clé ne suffit pas à restaurer les identifiants chiffrés. Une clé montée dans Docker Secret peut être définie avec `SMTP_ENCRYPTION_KEY_FILE`.
 
 ## 3. Accès à l’image GHCR
@@ -65,7 +67,9 @@ Le worker contrôle les releases publiques sans `GITHUB_TOKEN`, au plus toutes l
 
 Dans Portainer, créez une stack depuis le dépôt ou collez le `compose.yaml`, puis définissez les variables de `.env` dans **Environment variables**. Vérifiez que `DATA_ROOT` est le chemin hôte réel, puis déployez.
 
-Le Compose démarre l’application web, PostgreSQL, Redis, le worker RQ et le service qui prépare les permissions Redis. PostgreSQL et Redis n’ont aucun port publié. La web app écoute dans le container sur `8080`; par défaut le port hôte `8084` est lié à `127.0.0.1`.
+Le Compose démarre l’application web, le pont Brother, PostgreSQL, Redis, le worker RQ et le service qui prépare les permissions Redis. PostgreSQL, Redis et le pont Brother n’ont aucun port publié. La web app écoute dans le container sur `8080`; par défaut le port hôte `8084` est lié à `127.0.0.1`.
+
+La stack ajoute `radis-brother-print`. Ce service partage `data` en lecture seule pour lire un jeton généré par RADIS, n’expose aucun port sur l’hôte et ne peut transmettre qu’à une adresse IPv4 privée sur TCP 9100.
 
 Avec Docker Compose en ligne de commande :
 

@@ -39,6 +39,8 @@ Le code du projet est distribué sous **PolyForm Noncommercial License 1.0.0**. 
 
 L’image publique est publiée sous `ghcr.io/tk-ryuzaki/3dcost`, depuis la branche `Release` de ce dépôt. `latest` suit la dernière publication et les tags versionnés permettent d’épingler une version précise.
 
+L’impression directe Brother QL utilise un conteneur de pont réseau séparé; les PDF d’étiquettes restent disponibles sans imprimante Brother.
+
 ## Installation rapide
 
 Guides de déploiement et de configuration : [Installation](docs/Installation.md) · [Guide utilisateur et paramètres](docs/Userguide.md).
@@ -139,7 +141,7 @@ Un devis peut être émis en facture avec une numérotation distincte, les coord
 
 Dans **Identité du site**, configure une origine publique HTTPS (sans chemin) pour les liens invités et les étiquettes QR. Lorsqu'un devis ou une facture est envoyé par e-mail, le message inclut un lien temporaire, la référence et un code d’identification aléatoire unique; les deux champs sont requis pour ouvrir le document et télécharger son PDF. Le jeton et le code sont hachés en base, le code n’est jamais conservé en clair, le lien expire selon la rétention configurée et il est révoqué lors d'un nouvel envoi. La rétention concerne l’accès invité en ligne; l’historique interne reste conservé. Un devis peut être créé sans adresse e-mail; dans ce cas, il n’est pas envoyé. L'adresse e-mail, le téléphone et le site renseignés dans **Contact** apparaissent sur les nouveaux PDF. Le logo et le favicon du site sont aussi appliqués aux pages Compte et Connexion.
 
-La page **Stock** (`/stock`) est réservée au groupe **GestionStock**. Elle suit les bobines une par une (catalogue, marque, couleur, poids initial et restant, emplacement, lot, coût) et les matériels d'entretien et de réparation. Les détails sont modifiables; les achats, consommations et corrections restent horodatés. Une bobine peut être associée à un devis; la sortie de matière se valide après fabrication. Les liens d'étiquette génèrent un PDF QR rond de 24 mm ou descriptif de 54 × 17 mm, à imprimer à l'échelle réelle depuis le navigateur sur une Brother QL ou une autre imprimante. Aucun envoi réseau direct vers l'imprimante n'est effectué. La page **Budget** (`/budget`) montre les dépenses d'achat enregistrées et les factures payées ou en attente, regroupées par devise.
+La page **Stock** (`/stock`) est réservée au groupe **GestionStock**. Elle suit les bobines une par une (catalogue, marque, couleur, poids initial et restant, emplacement, lot, coût) et les matériels d'entretien et de réparation. Les détails sont modifiables; les achats, consommations et corrections restent horodatés. Une bobine peut être associée à un devis; la sortie de matière se valide après fabrication. Les liens PDF génèrent une étiquette QR ronde de 24 mm ou descriptive de 54 × 17 mm; le pont Brother permet aussi l'envoi direct vers une QL-810W ou QL-820NWB sur le réseau privé. La page **Budget** (`/budget`) montre les dépenses d'achat enregistrées et les factures payées ou en attente, regroupées par devise.
 
 Le stock accepte les exports CSV/TSV/XLSX InvenTree et les exports CSV/JSON Spoolman, avec aperçu avant validation. Les identifiants de bobine source empêchent un nouvel import en double; les quantités InvenTree sont séparées en bobines distinctes. Si le poids est absent, l'opérateur indique un poids par défaut à l'import. L'export propose un CSV complet RADIS ou un format CSV Spoolman/InvenTree. Les tableaux de bobines, matériels et historique ont des filtres de recherche. Les catégories de matériels se créent, se renomment et se suppriment; leur suppression laisse les éléments sans catégorie.
 
@@ -162,7 +164,7 @@ Le mode **OIDC (OpenID Connect)** utilise l'URL Well-known, l'Application ID et 
 - Une installation neuve ne contient aucune machine, bobine de filament, prix catalogue ni tarif électrique. Ajoutez une machine et actualisez les sources ou saisissez vos propres tarifs avant de créer un devis.
 - Les pages publiques des catalogues et le PDF CREG peuvent évoluer. Toute extraction échouée conserve les données valides déjà présentes; le statut et le journal indiquent l'échec par source.
 - Les coordonnées et mentions TVA de l'émetteur et du client doivent être vérifiées avant usage commercial. Tous les utilisateurs partagent les mêmes réglages et archives; les documents ne sont pas cloisonnés par utilisateur.
-- Les liens invités et QR nécessitent une origine HTTPS publique configurée. Les étiquettes sont envoyées au navigateur en PDF; l'impression réseau Brother n'est pas pilotée par le serveur.
+- Les liens invités et QR nécessitent une origine HTTPS publique configurée. L'impression directe exige une QL réseau compatible, le conteneur Brother actif et une connexion LAN au port TCP 9100.
 - Pas de modification ni d'export Excel.
 
 ## Devis multidevises et anglais

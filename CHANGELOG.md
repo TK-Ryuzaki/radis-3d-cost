@@ -2,6 +2,12 @@
 
 Les images suivent le versionnage sémantique. Les notes de chaque version sont reprises dans une Release GitHub et restent consignées ici.
 
+## [Unreleased]
+
+### Ajouté
+
+- Les paramètres Brother QL proposent un test d’impression séparé pour le QR rond et l’étiquette descriptive 17 × 54 mm. Le test utilise l’adresse et le modèle saisis, imprime un exemple fictif et ne sauvegarde pas les réglages.
+
 ## [0.6.4] - 2026-12-04
 
 ### Amélioré

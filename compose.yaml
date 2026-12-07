@@ -30,6 +30,27 @@ services:
       redis:
         condition: service_healthy
 
+  radis-brother-print:
+    image: ghcr.io/tk-ryuzaki/3dcost:brother-print-latest
+    pull_policy: always
+    container_name: radis-brother-print
+    restart: unless-stopped
+    user: "${PUID:-1001}:${PGID:-1001}"
+    environment:
+      BROTHER_PRINT_TOKEN_FILE: /data/.brother-print-token
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+    volumes:
+      - ${DATA_ROOT:-/volume1/docker/radis-3d-cost}/data:/data:ro
+    expose:
+      - "8090"
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid
+    cap_drop: ["ALL"]
+    security_opt:
+      - no-new-privileges:true
+
   radis-3d-worker:
     image: ghcr.io/tk-ryuzaki/3dcost:latest
     pull_policy: always
