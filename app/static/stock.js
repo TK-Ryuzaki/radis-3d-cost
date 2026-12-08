@@ -41,6 +41,7 @@ function localizedStockError(message){
     'La consommation de ce document a déjà été enregistrée.':'Stock consumption for this document has already been recorded.',
     'Enregistrez d’abord le changement d’unité, puis corrigez la quantité séparément pour conserver un historique cohérent.':'Save the unit change first, then adjust the quantity separately to keep the history consistent.',
     'Le fichier ne contient pas d’en-têtes exploitables.':'The file has no usable headers.','Le classeur XLSX est invalide ou illisible.':'The XLSX workbook is invalid or unreadable.',
+    'Le champ quantité initiale doit être un nombre entier.':'Initial quantity must be a whole number.','Le champ seuil minimum doit être un nombre entier.':'Minimum threshold must be a whole number.',
     'La première feuille ne contient pas d’en-têtes exploitables.':'The first sheet has no usable headers.','Le fichier JSON est invalide.':'The JSON file is invalid.',
     'Le JSON doit contenir une liste de bobines (spools).':'The JSON must contain a list of spools.','Formats acceptés : CSV, TSV, XLSX ou JSON.':'Supported formats: CSV, TSV, XLSX or JSON.',
     'Un poids de bobine dépasse 100 000 g; corrigez la valeur avant l’import.':'A spool weight exceeds 100,000 g; correct it before importing.',
@@ -98,7 +99,7 @@ function translateStock() {
 async function api(url, method = 'GET', body) {
   const response = await fetch(url, {method, headers: body ? {'Content-Type': 'application/json'} : undefined, body: body ? JSON.stringify(body) : undefined});
   const result = await response.json();
-  if (!response.ok) throw new Error(localizedStockError(result.detail || 'Request failed.'));
+  if (!response.ok) {const error=new Error(localizedStockError(result.detail || 'Request failed.'));error.status=response.status;throw error;}
   return result;
 }
 function setStatus(message, error = false) { $('stock-status').textContent = message; $('stock-status').classList.toggle('error', error); }
@@ -181,7 +182,7 @@ function openStockEditor(type,item){
     addEditorField(fields,'category',tr('Catégorie','Category'),item.category,{options:[[tr('Sans catégorie','Uncategorized'),''],...inventory.categories.map(category=>[category.name,category.name])]});
     addEditorField(fields,'quantity',tr('Quantité','Quantity'),item.quantity,{type:'number',min:'0',max:'1000000000',step:'0.001',required:true});
     addEditorField(fields,'unit',tr('Unité','Unit'),item.unit,{max:32,required:true});
-    addEditorField(fields,'minimum_quantity',tr('Seuil minimum','Minimum threshold'),item.minimum_quantity,{type:'number',min:'0',max:'1000000000',step:'0.001'});
+    addEditorField(fields,'minimum_quantity',tr('Seuil minimum','Minimum threshold'),item.minimum_quantity,{type:'number',min:'0',max:'1000000000',step:'1'});
     addEditorField(fields,'low_stock_alert_enabled',tr('Alerter quand le stock atteint le seuil minimum','Alert when stock reaches the minimum threshold'),item.low_stock_alert_enabled,{type:'checkbox'});
     addEditorField(fields,'unit_cost_eur',tr('Prix unitaire (€)','Unit price (€)'),item.unit_cost_eur,{type:'number',min:'0',max:'1000000',step:'0.01'});
     addEditorField(fields,'location',tr('Emplacement','Location'),item.location,{max:120});
@@ -343,8 +344,38 @@ function updateFilamentPrintProgress(ids,total,accepted){
 
 function finalFormatLabel(format){return format==='qr'?tr('QR','QR'):tr('descriptif','description');}
 
+function filamentPrintQueueStorageKey(){
+  const username=String(window.radisAuth?.user?.username||'').trim().toLowerCase();
+  return username?`radis.stock.print-queue.v1:${username}`:null;
+}
+
+function savePendingFilamentPrintQueue(queue){
+  const key=filamentPrintQueueStorageKey();if(!key)return false;
+  try{localStorage.setItem(key,JSON.stringify(queue));return true;}catch{return false;}
+}
+
+function readPendingFilamentPrintQueue(){
+  const key=filamentPrintQueueStorageKey();if(!key)return null;
+  try{
+    const queue=JSON.parse(localStorage.getItem(key)||'null');
+    if(!queue||!/^[a-f0-9]{32}$/.test(queue.request_id)||!Array.isArray(queue.ids)||!queue.ids.length||queue.ids.length>MAX_FILAMENT_PRINT_QUEUE||!queue.ids.every(id=>typeof id==='string'&&/^[a-f0-9]{32}$/.test(id))||!['qr','description'].includes(queue.format)||queue.job_id&&!/^[a-f0-9]{32}$/.test(queue.job_id))return null;
+    return queue;
+  }catch{return null;}
+}
+
+function clearPendingFilamentPrintQueue(requestId){
+  const key=filamentPrintQueueStorageKey();if(!key)return;
+  try{const queue=JSON.parse(localStorage.getItem(key)||'null');if(queue?.request_id===requestId)localStorage.removeItem(key);}catch{}
+}
+
+function newFilamentPrintRequestId(){
+  if(!window.crypto?.randomUUID)throw new Error(tr('Le navigateur ne permet pas de créer une file sécurisée.','This browser cannot create a secure print queue.'));
+  return window.crypto.randomUUID().replaceAll('-','').toLowerCase();
+}
+
 async function waitForFilamentPrintJob(jobId,ids,format){
   const total=ids.length;let accepted=0;const timeoutAt=Date.now()+3*60*60*1000;
+  let terminal=false;
   while(Date.now()<timeoutAt){
     let response,state;
     try{
@@ -363,6 +394,7 @@ async function waitForFilamentPrintJob(jobId,ids,format){
     if(['failed','stopped','canceled'].includes(state.status)){
       const detail=state.error||tr('La tâche du worker a échoué. Vérifiez l’imprimante avant de relancer.','The worker task failed. Check the printer before trying again.');
       $('filament-print-queue-status').textContent=tr(`${accepted}/${total} étiquette(s) transmise(s). ${localizedStockError(detail)} Les étiquettes restantes sont toujours sélectionnées.`,`${accepted}/${total} label(s) sent. ${localizedStockError(detail)} Remaining labels are still selected.`).trim();
+      terminal=true;
       break;
     }
     if(state.status==='finished'){
@@ -374,6 +406,7 @@ async function waitForFilamentPrintJob(jobId,ids,format){
         const uncertain=result.uncertain?tr('La dernière étiquette a un état incertain; vérifiez l’imprimante avant de la renvoyer.','The last label has an uncertain status; check the printer before resending it.'):'';
         $('filament-print-queue-status').textContent=tr(`${finalAccepted}/${total} étiquette(s) transmise(s). ${detail} ${uncertain} Les étiquettes restantes sont toujours sélectionnées.`,`${finalAccepted}/${total} label(s) sent. ${detail} ${uncertain} Remaining labels are still selected.`).trim();
       }
+      terminal=true;
       break;
     }
     const waiting=['queued','deferred','scheduled'].includes(state.status);
@@ -384,23 +417,45 @@ async function waitForFilamentPrintJob(jobId,ids,format){
   }
   if(Date.now()>=timeoutAt)$('filament-print-queue-status').textContent=tr('Le suivi dépasse le délai d’attente; la tâche reste visible dans Paramètres → Système → Tâches en arrière-plan.','Status polling timed out; the task remains visible in Settings → System → Background tasks.');
   $('filament-print-queue-dismiss').hidden=false;
+  return terminal;
+}
+
+async function followPendingFilamentPrintQueue(queue){
+  filamentPrintQueueRunning=true;showFilamentPrintQueue(queue.format,queue.ids.length);renderFilaments();
+  try{
+    if(!queue.job_id){
+      $('filament-print-queue-status').textContent=tr('Envoi ou reprise de la même file dans le worker…','Submitting or resuming the same worker queue…');
+      const queued=await api('/api/stock/filaments/print-queue','POST',{ids:queue.ids,format:queue.format,request_id:queue.request_id});
+      queue.job_id=queued.job_id;savePendingFilamentPrintQueue(queue);
+    }
+    if(await waitForFilamentPrintJob(queue.job_id,queue.ids,queue.format))clearPendingFilamentPrintQueue(queue.request_id);
+  }catch(error){
+    $('filament-print-queue-status').textContent=localizedStockError(error.message);$('filament-print-queue-dismiss').hidden=false;
+    setStatus(localizedStockError(error.message),true);
+    if([404,422].includes(error.status))clearPendingFilamentPrintQueue(queue.request_id);
+  }finally{
+    filamentPrintQueueRunning=false;renderFilaments();
+  }
+}
+
+async function resumePendingFilamentPrintQueue(){
+  const queue=readPendingFilamentPrintQueue();if(!queue||filamentPrintQueueRunning)return;
+  $('filament-print-queue-status').textContent=tr('Reprise du suivi de la file d’impression…','Resuming print queue tracking…');
+  await followPendingFilamentPrintQueue(queue);
 }
 
 async function printSelectedFilaments(format){
   if(filamentPrintQueueRunning)return;
+  const pending=readPendingFilamentPrintQueue();
+  if(pending){await followPendingFilamentPrintQueue(pending);return;}
   const ids=inventory.filaments.filter(item=>selectedFilaments.has(item.id)).map(item=>item.id);
   if(!ids.length)return;
   if(ids.length>MAX_FILAMENT_PRINT_QUEUE){setStatus(tr(`La file accepte au maximum ${MAX_FILAMENT_PRINT_QUEUE} bobines à la fois.`,`The queue accepts up to ${MAX_FILAMENT_PRINT_QUEUE} spools at a time.`),true);return;}
-  filamentPrintQueueRunning=true;showFilamentPrintQueue(format,ids.length);renderFilaments();
-  try{
-    const queued=await api('/api/stock/filaments/print-queue','POST',{ids,format});
-    await waitForFilamentPrintJob(queued.job_id,ids,format);
-  }catch(error){
-    $('filament-print-queue-status').textContent=localizedStockError(error.message);$('filament-print-queue-dismiss').hidden=false;
-    setStatus(localizedStockError(error.message),true);
-  }finally{
-    filamentPrintQueueRunning=false;renderFilaments();
-  }
+  let requestId;
+  try{requestId=newFilamentPrintRequestId();}catch(error){setStatus(error.message,true);return;}
+  const queue={request_id:requestId,ids,format,job_id:null};
+  if(!savePendingFilamentPrintQueue(queue)){setStatus(tr('Stockage local indisponible; la reprise après rechargement ne peut pas être garantie.','Local storage is unavailable; recovery after reload cannot be guaranteed.'),true);return;}
+  await followPendingFilamentPrintQueue(queue);
 }
 
 async function saveStockEditor(event){
@@ -553,4 +608,4 @@ function wireForms() {
   $('stock-edit-dialog').addEventListener('close',()=>{if(resetFilamentSearchAfterScan){resetFilamentSearchAfterScan=false;$('filament-search').value='';filamentPage=1;renderFilaments();$('filament-search').focus();}editingStock=null;});
 }
 
-document.addEventListener('DOMContentLoaded',async()=>{stockTabs();wireForms();try{await window.radisAuthReady;await loadStock();}catch(error){setStatus(error.message,true);}});
+document.addEventListener('DOMContentLoaded',async()=>{stockTabs();wireForms();try{await window.radisAuthReady;await loadStock();await resumePendingFilamentPrintQueue();}catch(error){setStatus(error.message,true);}});

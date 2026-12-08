@@ -87,6 +87,29 @@ class CalculationInputTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             prepare_calculation_inputs(inputs, self.state)
 
+    def test_saved_quote_vat_is_preserved_when_the_global_default_changes(self) -> None:
+        saved = {
+            "machine_name": "Printer A", "region": "Wallonie", "quantity": 1,
+            "materials": [{"product": "Filament fictif", "model_g": 1000, "price_eur_kg": 100}],
+            "failure_rate": 0, "markup_rate": 0, "vat_choice": "saved", "vat_rate": 0.21,
+        }
+        for default_vat in (20, 0):
+            with self.subTest(default_vat=default_vat):
+                self.state["app_settings"]["default_vat"] = default_vat
+                preserved = prepare_calculation_inputs(saved, self.state, allow_saved_vat=True)
+                self.assertEqual(preserved["vat_rate"], 0.21)
+                preserved_totals = calculate(preserved)
+                self.assertEqual((preserved_totals["sale_ht_total"], preserved_totals["sale_vat_total"], preserved_totals["sale_ttc_total"]), (100.0, 21.0, 121.0))
+                explicitly_changed = prepare_calculation_inputs(
+                    {**saved, "vat_choice": "default"}, self.state, allow_saved_vat=True,
+                )
+                self.assertEqual(explicitly_changed["vat_rate"], default_vat / 100)
+                changed_totals = calculate(explicitly_changed)
+                expected_ttc = 120.0 if default_vat == 20 else 100.0
+                self.assertEqual((changed_totals["sale_ht_total"], changed_totals["sale_vat_total"], changed_totals["sale_ttc_total"]), (100.0, expected_ttc - 100.0, expected_ttc))
+        with self.assertRaises(ValueError):
+            prepare_calculation_inputs(saved, self.state)
+
     def test_configured_personal_tariff_is_not_taken_from_request(self) -> None:
         inputs = {
             "machine_name": "Printer A",
@@ -370,7 +393,7 @@ class DocumentMigrationTests(unittest.TestCase):
 
         migrated = app_main.migrate_quote_document(quote, {"logo_url": "/uploads/logo.webp"})
 
-        self.assertEqual(migrated["quote_pdf_version"], 4)
+        self.assertEqual(migrated["quote_pdf_version"], 5)
         self.assertEqual(migrated["app_settings"]["logo_url"], "/uploads/logo.webp")
         self.assertEqual(migrated["app_settings"]["site_title"], "RADIS")
 
@@ -392,7 +415,7 @@ class DocumentMigrationTests(unittest.TestCase):
             {"logo_url": "/uploads/logo.webp", "payment_iban": "BE68539007547034"},
         )
 
-        self.assertEqual(migrated["invoice_pdf_version"], 6)
+        self.assertEqual(migrated["invoice_pdf_version"], 7)
         self.assertEqual(migrated["app_settings"]["logo_url"], "/uploads/logo.webp")
 
     def test_document_maintenance_regenerates_quote_and_archives_previous_pdf(self) -> None:
@@ -429,7 +452,7 @@ class DocumentMigrationTests(unittest.TestCase):
 
             self.assertEqual(result["updated_quote_count"], 1)
             self.assertEqual(pdf_path.read_bytes(), b"new-pdf")
-            self.assertEqual(pdf_path.with_name(f"{quote_id}-before-v4.pdf").read_bytes(), b"old-pdf")
+            self.assertEqual(pdf_path.with_name(f"{quote_id}-before-v5.pdf").read_bytes(), b"old-pdf")
             migrated_quote = json.loads(json_path.read_text(encoding="utf-8"))
             self.assertEqual(migrated_quote["app_settings"]["logo_url"], "/uploads/logo.webp")
             write_state.assert_called_once()

@@ -6,6 +6,10 @@ Les images suivent le versionnage sémantique. Les notes de chaque version sont 
 
 ### Ajouté
 
+- Les paramètres de facturation distinguent le pays d’établissement (Belgique, France ou autre) et le régime de TVA pris en charge. La franchise belge ou française applique 0 % aux nouveaux devis et ajoute sa mention aux PDF; les factures à 0 % en régime normal demandent le motif et la mention correspondants.
+- Les mentions françaises sont adaptées à la date du document : références du CGI jusqu’au 31 décembre 2026, puis références du CIBS qui entre en vigueur le 1er janvier 2027.
+- Une facture à 0 % avec motif connu exige les numéros TVA de l’émetteur et du client pour l’autoliquidation et les livraisons intracommunautaires de biens. RADIS rappelle les limites de ses contrôles et les justificatifs à conserver.
+
 - La sélection de bobines peut maintenant envoyer jusqu’à 200 étiquettes QR ou descriptives à la file du worker, une par une, avec une progression visible dans Stock et dans le suivi des tâches.
 - Les paramètres Brother QL proposent un test d’impression séparé pour le QR rond et l’étiquette descriptive 17 × 54 mm. Le test utilise l’adresse et le modèle saisis, imprime un exemple fictif et ne sauvegarde pas les réglages.
 - L’étiquette 17 × 54 mm utilise maintenant un code-barres Code 128 qui remplace la ligne d’ID minuscule. Un scanner configuré pour envoyer Entrée peut le lire dans la recherche Stock et ouvrir la fiche de la bobine.
@@ -19,7 +23,10 @@ Les images suivent le versionnage sémantique. Les notes de chaque version sont 
 
 ### Corrigé
 
+- Le client OIDC d’Authlib utilise HTTPX2 dans l’image Python 3.12; HTTPX reste installé pour la compatibilité des outils de test.
 - L’endpoint de test d’impression charge les paramètres du site avant de produire l’étiquette descriptive; il ne renvoie plus une erreur 500.
+- La mise à jour des anciens PDF ne fabrique pas une justification pour une facture à 0 % qui n’en avait pas enregistré; elle signale le blocage et conserve le document existant.
+- Modifier uniquement la description, le client ou la validité d’un ancien devis conserve le calcul, les tarifs, la devise et le taux de change d’origine dans son JSON et son PDF. Les nouveaux devis continuent d’utiliser les réglages actuels.
 
 ## [0.6.4] - 2026-12-04
 
