@@ -9,10 +9,32 @@ let catalogDiscoveryResult = null;
 const backgroundJobPages = {finished: 1, running: 1, failed: 1};
 const BACKGROUND_JOBS_PER_PAGE = 5;
 const fx = () => Number(settings.currency_rates?.rates?.[$('currency')?.value || settings.app_settings.currency || 'EUR'] || 1);
+function configureVatRegimeOptions(country, selected='standard') {
+  const en=$('language')?.value==='en',select=$('vat-regime');
+  if(!select)return;
+  const options=[[en?'Standard VAT regime':'Régime normal de TVA','standard']];
+  if(country==='BE')options.push([en?'Small-business VAT exemption (Belgium)':'Franchise des petites entreprises (Belgique)','be_small_business']);
+  if(country==='FR')options.push([en?'VAT exemption scheme (France)':'Franchise en base de TVA (France)','fr_franchise_base']);
+  select.replaceChildren(...options.map(([label,value])=>new Option(label,value)));
+  select.value=options.some(([,value])=>value===selected)?selected:'standard';
+  const note=$('vat-regime-note');
+  if(note){
+    const regime=select.value;
+    const limitation=en
+      ?'RADIS does not check thresholds, eligibility or cross-border rules; confirm the treatment for each transaction.'
+      :'RADIS ne vérifie ni les seuils, ni l’éligibilité, ni les règles transfrontalières ; confirmez le traitement applicable à chaque opération.';
+    note.textContent=regime==='be_small_business'
+      ?(en?`New quotes use 0% and show the Belgian small-business exemption wording. ${limitation}`:`Les nouveaux devis utilisent 0 % et affichent la mention belge de franchise. ${limitation}`)
+      :regime==='fr_franchise_base'
+        ?(en?`New quotes use 0% and show the French exemption wording valid on the document date. ${limitation}`:`Les nouveaux devis utilisent 0 % et affichent la mention française valide à la date du document. ${limitation}`)
+        :(en?`For a standard regime, choose the legal reason when issuing an invoice with 0% VAT. ${limitation}`:`En régime normal, choisissez le motif légal lors de l’émission d’une facture à 0 %. ${limitation}`);
+  }
+}
 const currencyRateMessage = () => { const rate=settings.currency_rates?.rates?.[$('currency').value]; return rate?`1 EUR = ${Number(rate).toFixed(4)} ${$('currency').value} · ECB ${settings.currency_rates.period||''}`:($('language').value==='en'?'Exchange rate unavailable. Refresh ECB sources first.':'Taux indisponible. Actualisez les sources BCE avant de choisir cette devise.'); };
 function localizedSettingsError(message, english=$('language')?.value==='en') {
   if(!english)return message;
   const translations={
+    'Choisissez la Belgique, la France ou un autre pays pour le siège de l’entreprise.':'Choose Belgium, France or another country for the company headquarters.','Le régime belge de franchise doit être associé à une entreprise établie en Belgique.':'The Belgian exemption scheme must be used for a business established in Belgium.','La franchise en base française doit être associée à une entreprise établie en France.':'The French exemption scheme must be used for a business established in France.','Le régime de TVA sélectionné n’est pas pris en charge.':'The selected VAT regime is not supported.',
     'Impossible de charger les réglages.':'Could not load settings.','Enregistrement impossible.':'Could not save settings.',
     'Contrôle des documents impossible.':'Could not check the saved documents.','Contrôle des documents impossible':'Could not check the saved documents.',
     'Mise à jour des documents impossible.':'Could not update the documents.','Impossible de suivre la tâche en arrière-plan.':'Could not follow the background task.',
@@ -35,6 +57,9 @@ function localizedSettingsError(message, english=$('language')?.value==='en') {
     'Le domaine public doit être une origine HTTPS sans chemin, identifiants, paramètres ou fragment.':'The public domain must be an HTTPS origin without a path, credentials, query or fragment.',
     'L’IBAN doit être complet et valide (contrôle IBAN incorrect).':'The IBAN is incomplete or invalid (IBAN checksum failed).',
     'La TVA par défaut doit être comprise entre 0 et 100 %.':'Default VAT must be between 0 and 100%.',
+    'La description d’un frais prédéfini ne peut pas dépasser 500 caractères.':'A saved fee description cannot exceed 500 characters.',
+    'Choisissez un tarif électrique disponible pour les nouveaux devis.':'Choose an available electricity tariff for new quotes.',
+    'Le tarif électrique personnel doit être compris entre 0 et 1 000 000 EUR/kWh.':'The personal electricity rate must be between EUR 0 and 1,000,000 per kWh.',
     'Le taux d’échec par défaut doit être compris entre 0 et 99 %.':'The default failure rate must be between 0 and 99%.',
     'Le préfixe de devis doit contenir au plus 24 caractères (lettres, chiffres, tiret ou souligné).':'The quote prefix can contain up to 24 letters, numbers, hyphens or underscores.',
     'Le préfixe de facture doit contenir de 1 à 24 caractères (lettres, chiffres, tiret ou souligné).':'The invoice prefix must contain 1 to 24 letters, numbers, hyphens or underscores.',
@@ -168,10 +193,31 @@ function renderTariffs() {
     const row = document.createElement('div'); row.className = 'settings-row tariff-row'; row.dataset.id = tariff.id || '';
     row.append(field('Pays', tariff.country).wrapper, field('Région', tariff.region).wrapper, field(`Prix ${$('currency')?.value || 'EUR'}/kWh`, Number(tariff.price_eur_kwh||0)*fx(), 'number', '0.001').wrapper, removeButton(row)); host.append(row);
   }
+  renderElectricityDefault();
+}
+function renderElectricityDefault() {
+  const select = $('electricity-default-region');
+  if (!select) return;
+  const configured = settings.app_settings?.electricity_default_region || '';
+  const selected = select.value || configured;
+  const english = $('language')?.value === 'en';
+  const regionLabels = english ? {Wallonie:'Wallonia', Belgique:'Belgium', Flandre:'Flanders', Bruxelles:'Brussels'} : {};
+  select.replaceChildren();
+  const rates = settings.electricity?.rates || {};
+  for (const name of Object.keys(rates).filter(key => Number.isFinite(Number(rates[key])) && Number(rates[key]) >= 0)) {
+    select.add(new Option(regionLabels[name] || name, name));
+  }
+  for (const tariff of settings.manual_tariffs || []) {
+    select.add(new Option(`${tariff.country} — ${tariff.region}`, `tariff:${tariff.id}`));
+  }
+  select.add(new Option(english ? 'Personal' : 'Personnel', 'Personnel'));
+  const choices = [...select.options].map(option => option.value);
+  select.value = choices.includes(selected) ? selected : choices[0] || 'Personnel';
 }
 function readDefaultFeeTemplates(rate=fx()) {
   return [...document.querySelectorAll('.default-fee-row')].map(row => ({
     name:row.querySelector('.default-fee-name').value.trim(),
+    description:row.querySelector('.default-fee-description').value.trim(),
     price_eur:Number(row.querySelector('.default-fee-price').value||0)/rate
   }));
 }
@@ -181,8 +227,9 @@ function renderDefaultFees(rows=settings.app_settings.custom_fee_templates||[]) 
   for(const fee of rows){
     const row=document.createElement('div');row.className='settings-row default-fee-row';
     const name=field(en?'Fee name':'Nom du frais',fee.name||'');name.input.className='default-fee-name';name.input.maxLength=200;
+    const description=field(en?'Description':'Description',fee.description||'');description.input.className='default-fee-description';description.input.maxLength=500;description.input.placeholder=en?'Printed on the quote and invoice':'Affichée sur le devis et la facture';
     const price=field(`${en?'Price':'Prix'} (${currency})`,Number(fee.price_eur||0)*fx(),'number','0.01');price.input.className='default-fee-price';
-    row.append(name.wrapper,price.wrapper,removeButton(row));host.append(row);
+    row.append(name.wrapper,description.wrapper,price.wrapper,removeButton(row));host.append(row);
   }
 }
 function renderMachines() {
@@ -326,7 +373,7 @@ async function init() {
     await window.radisAuthReady;
     settings = await (await fetch('/api/settings')).json();
     settingsLoaded = true;
-    settings.catalog_sources ||= []; settings.manual_tariffs ||= [];
+    settings.catalog_sources ||= []; settings.manual_tariffs ||= []; settings.electricity ||= {rates:{}};
     settings.app_settings ||= {};
     const app = settings.app_settings;
     $('auth-provider').value=app.auth_provider||'local';$('authentik-proxies').value=(app.authentik_trusted_proxy_cidrs||[]).join('\n');
@@ -342,8 +389,12 @@ async function init() {
     $('invoice-title').value = app.invoice_title || 'Facture — Impression 3D'; $('invoice-prefix').value = app.invoice_prefix || 'RADIS-F';
     $('payment-terms-days').value = app.payment_terms_days ?? 30; $('legal-name').value = app.legal_name || '';
     $('legal-address').value = app.legal_address || ''; $('legal-vat-number').value = app.legal_vat_number || '';
+    $('company-country').value=app.company_country||'';configureVatRegimeOptions($('company-country').value,app.vat_regime||'standard');
+    $('company-country').addEventListener('change',()=>configureVatRegimeOptions($('company-country').value,'standard'));
+    $('vat-regime').addEventListener('change',()=>configureVatRegimeOptions($('company-country').value,$('vat-regime').value));
     $('payment-iban').value = app.payment_iban || '';
     $('default-vat').value = app.default_vat ?? 0; $('default-labor-rate').value=Number(app.default_labor_eur_h??0)*fx();$('default-failure-rate').value=app.default_failure_rate??0;$('default-validity').value = app.default_validity || '30 jours';
+    $('electricity-personal-rate').value = app.electricity_personal_rate_eur_kwh == null ? '' : app.electricity_personal_rate_eur_kwh;
     app.custom_fee_templates=Array.isArray(app.custom_fee_templates)?app.custom_fee_templates:[];
     $('site-title').value = app.site_title || 'RADIS Laboratory'; $('page-title').value = app.page_title || 'Calculateur impression 3D';
     $('manyfold-url').value=app.manyfold_url||'';$('manyfold-button-enabled').checked=app.manyfold_button_enabled===true;
@@ -371,7 +422,7 @@ async function init() {
   $('catalog-discovery-start').onclick = discoverCatalogs;
   $('catalog-discovery-query').addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); discoverCatalogs(); } });
   $('add-tariff').onclick = () => { settings.manual_tariffs = readRows('.tariff-row', 'tariff'); settings.manual_tariffs.push({id:crypto.randomUUID(),country:'',region:'',price_eur_kwh:0}); renderTariffs(); applyLocale($('language').value||'fr'); };
-  $('add-default-fee').onclick = () => { settings.app_settings.custom_fee_templates=readDefaultFeeTemplates();settings.app_settings.custom_fee_templates.push({name:'',price_eur:0});renderDefaultFees();applyLocale($('language').value||'fr'); };
+  $('add-default-fee').onclick = () => { settings.app_settings.custom_fee_templates=readDefaultFeeTemplates();settings.app_settings.custom_fee_templates.push({name:'',description:'',price_eur:0});renderDefaultFees();applyLocale($('language').value||'fr'); };
   $('add-machine').onclick = () => { settings.machines = Object.fromEntries(readRows('.machine-row', 'machine').map(item => [item.name, item.machine])); const machine = Object.keys(settings.machines).length + 1; settings.machines[`Nouvelle machine ${machine}`] = {power_w:0,purchase_eur:0,life_hours:1,maintenance_eur_h:0}; renderMachines(); applyLocale($('language').value||'fr'); };
   $('logo-file').addEventListener('change', () => uploadAsset('logo'));
   $('favicon-file').addEventListener('change', () => uploadAsset('favicon'));
@@ -387,7 +438,7 @@ async function init() {
   $('notification-frequency').onchange=syncNotificationSettings;
   $('user-form').addEventListener('submit',async event=>{event.preventDefault();const button=event.currentTarget.querySelector('button[type=submit]');button.disabled=true;try{const roles=[...event.currentTarget.querySelectorAll('[name="new-user-roles"]:checked')].map(input=>input.value);const response=await fetch('/api/auth/users',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:$('new-username').value.trim(),display_name:$('new-display-name').value.trim(),roles,password:$('new-user-password').value})});const result=await response.json();if(!response.ok)throw new Error(result.detail||'Création impossible.');$('users-status').textContent=$('language').value==='en'?`Account ${result.username} created. A password change is required at first sign-in.`:`Compte ${result.username} créé. Changement du mot de passe requis à la première connexion.`;$('user-form').reset();await loadUsers();}catch(error){$('users-status').textContent=error.message;}finally{button.disabled=false;}});
   $('currency').onchange = () => { const previousRate=Number(settings.currency_rates?.rates?.[settings.app_settings.currency||'EUR']||1);settings.app_settings.default_labor_eur_h=Number($('default-labor-rate').value||0)/previousRate;settings.app_settings.custom_fee_templates=readDefaultFeeTemplates(previousRate);settings.app_settings.currency=$('currency').value;$('default-labor-rate').value=Number(settings.app_settings.default_labor_eur_h||0)*fx();renderTariffs();renderMachines();renderDefaultFees();applyLocale($('language').value||'fr');$('currency-rate-status').textContent=currencyRateMessage(); };
-  $('language').onchange = () => {settings.app_settings.custom_fee_templates=readDefaultFeeTemplates();applyLocale($('language').value);renderDefaultFees(settings.app_settings.custom_fee_templates);$('currency-rate-status').textContent=currencyRateMessage();syncAuthControls();loadUsers();refreshDocumentMaintenance();loadBackgroundJobs();if(lastHealthCheck)runSystemHealthCheck();};
+  $('language').onchange = () => {settings.app_settings.custom_fee_templates=readDefaultFeeTemplates();configureVatRegimeOptions($('company-country').value,$('vat-regime').value);applyLocale($('language').value);renderDefaultFees(settings.app_settings.custom_fee_templates);$('currency-rate-status').textContent=currencyRateMessage();syncAuthControls();loadUsers();refreshDocumentMaintenance();loadBackgroundJobs();if(lastHealthCheck)runSystemHealthCheck();};
   window.setInterval(()=>{if(document.visibilityState==='visible'&&!$('settings-panel-system').hidden)loadBackgroundJobs();},10000);
 }
 async function refreshDocumentMaintenance() {
@@ -570,7 +621,8 @@ async function save() {
   const smtp = {host:$('smtp-host').value.trim(), port:Number($('smtp-port').value), security:$('smtp-security').value,
     username:$('smtp-username').value.trim(), sender_email:$('smtp-sender-email').value.trim(), sender_name:$('smtp-sender-name').value.trim(),
     password:$('smtp-password').value, clear_password:$('smtp-clear-password').checked};
-  const app_settings = {...settings.app_settings,quote_title:$('quote-title').value.trim(), quote_prefix:$('quote-prefix').value.trim(), invoice_title:$('invoice-title').value.trim(), invoice_prefix:$('invoice-prefix').value.trim(), payment_terms_days:Number($('payment-terms-days').value), legal_name:$('legal-name').value.trim(), legal_address:$('legal-address').value.trim(), legal_vat_number:$('legal-vat-number').value.trim(), payment_iban:$('payment-iban').value.replace(/\s+/g,'').toUpperCase(), default_vat:Number($('default-vat').value), default_labor_eur_h:Number($('default-labor-rate').value||0)/fx(), default_failure_rate:Number($('default-failure-rate').value||0), custom_fee_templates:readDefaultFeeTemplates(), default_validity:$('default-validity').value.trim(), site_title:$('site-title').value.trim(), page_title:$('page-title').value.trim(), manyfold_url:$('manyfold-url').value.trim(), manyfold_button_enabled:$('manyfold-button-enabled').checked, time_zone:$('time-zone').value.trim(), public_base_url:$('public-base-url').value.trim(),guest_link_days:Number($('guest-link-days').value),contact_email:$('contact-email').value.trim(),contact_phone:$('contact-phone').value.trim(),contact_website:$('contact-website').value.trim(), logo_url:settings.app_settings.logo_url||'/static/logo.svg', favicon_url:settings.app_settings.favicon_url||'/static/favicon.svg', currency:$('currency').value, language:$('language').value,
+  const personalRateValue = $('electricity-personal-rate').value.trim();
+  const app_settings = {...settings.app_settings,quote_title:$('quote-title').value.trim(), quote_prefix:$('quote-prefix').value.trim(), invoice_title:$('invoice-title').value.trim(), invoice_prefix:$('invoice-prefix').value.trim(), payment_terms_days:Number($('payment-terms-days').value), legal_name:$('legal-name').value.trim(), legal_address:$('legal-address').value.trim(), legal_vat_number:$('legal-vat-number').value.trim(), company_country:$('company-country').value, vat_regime:$('vat-regime').value, payment_iban:$('payment-iban').value.replace(/\s+/g,'').toUpperCase(), default_vat:Number($('default-vat').value), default_labor_eur_h:Number($('default-labor-rate').value||0)/fx(), default_failure_rate:Number($('default-failure-rate').value||0), custom_fee_templates:readDefaultFeeTemplates(), electricity_default_region:$('electricity-default-region').value, electricity_personal_rate_eur_kwh:personalRateValue===''?null:Number(personalRateValue), default_validity:$('default-validity').value.trim(), site_title:$('site-title').value.trim(), page_title:$('page-title').value.trim(), manyfold_url:$('manyfold-url').value.trim(), manyfold_button_enabled:$('manyfold-button-enabled').checked, time_zone:$('time-zone').value.trim(), public_base_url:$('public-base-url').value.trim(),guest_link_days:Number($('guest-link-days').value),contact_email:$('contact-email').value.trim(),contact_phone:$('contact-phone').value.trim(),contact_website:$('contact-website').value.trim(), logo_url:settings.app_settings.logo_url||'/static/logo.svg', favicon_url:settings.app_settings.favicon_url||'/static/favicon.svg', currency:$('currency').value, language:$('language').value,
     ui_font_body_px:Number($('ui-font-body').value),ui_font_small_px:Number($('ui-font-small').value),ui_font_table_px:Number($('ui-font-table').value),ui_font_title_px:Number($('ui-font-title').value),ui_content_width_px:Number($('ui-content-width').value),ui_density:$('ui-density').value,
     auth_provider:$('auth-provider').value,authentik_trusted_proxy_cidrs:$('authentik-proxies').value.split(/\r?\n/).map(value=>value.trim()).filter(Boolean),authentik_username_header:$('authentik-username-header').value.trim(),authentik_groups_header:$('authentik-groups-header').value.trim(),authentik_admin_group:$('authentik-admin-group').value.trim(),authentik_quotes_group:$('authentik-quotes-group').value.trim(),authentik_billing_group:$('authentik-billing-group').value.trim(),authentik_stock_group:$('authentik-stock-group').value.trim(),authentik_budget_group:$('authentik-budget-group').value.trim(),authentik_country_header:$('authentik-country-header').value.trim(),oidc_well_known_url:$('oidc-well-known-url').value.trim(),oidc_fqdn:$('oidc-fqdn').value.trim(),oidc_client_id:$('oidc-client-id').value.trim(),oidc_client_secret:$('oidc-client-secret').value,clear_oidc_client_secret:$('oidc-secret-clear').checked,oidc_groups_claim:$('oidc-groups-claim').value.trim(),oidc_admin_group:$('oidc-admin-group').value.trim(),oidc_quotes_group:$('oidc-quotes-group').value.trim(),oidc_billing_group:$('oidc-billing-group').value.trim(),oidc_stock_group:$('oidc-stock-group').value.trim(),oidc_budget_group:$('oidc-budget-group').value.trim(),oidc_scope:$('oidc-scope').value.trim(),local_admin_fallback_enabled:$('local-admin-fallback-enabled').checked,local_admin_ip_restriction_enabled:$('local-admin-ip-restriction-enabled').checked,local_admin_allowed_cidrs:$('local-admin-allowed-cidrs').value.split(/\r?\n/).map(value=>value.trim()).filter(Boolean),stock_label_printer_name:$('stock-label-printer-name').value.trim(),stock_qr_label_mm:Number($('stock-qr-label-mm').value),stock_label_width_mm:Number($('stock-label-width-mm').value),stock_label_height_mm:Number($('stock-label-height-mm').value),stock_round_printer_enabled:$('stock-round-printer-enabled').checked,stock_round_printer_ip:$('stock-round-printer-ip').value.trim(),stock_round_printer_model:$('stock-round-printer-model').value,stock_description_printer_enabled:$('stock-description-printer-enabled').checked,stock_description_printer_ip:$('stock-description-printer-ip').value.trim(),stock_description_printer_model:$('stock-description-printer-model').value,notifications_stock_enabled:$('notifications-stock-enabled').checked,notifications_overdue_enabled:$('notifications-overdue-enabled').checked,notification_email_enabled:$('notification-email-enabled').checked,notification_recipients:$('notification-recipients').value.split(/[;,\r\n]+/).map(value=>value.trim()).filter(Boolean),notification_frequency:$('notification-frequency').value,notification_weekday:Number($('notification-weekday').value),notification_weekdays:[...document.querySelectorAll('[name="notification-weekday-choice"]:checked')].map(input=>Number(input.value)),notification_time:$('notification-time').value};
   const payload = {machines, catalog_sources:readRows('.catalog-row', 'catalog'), manual_tariffs:readRows('.tariff-row', 'tariff'), app_settings, smtp};
@@ -603,7 +655,9 @@ function applyBranding(app) {
 function applyLocale(language) {
   const en = language === 'en'; document.documentElement.lang = en ? 'en' : 'fr';
   const enMap = {'Paramètres':'Settings','Retour au calculateur':'Back to calculator','CONFIGURATION':'CONFIGURATION','Sources, machines et e-mail':'Catalogues, printers and email','Ces réglages sont conservés dans le volume de données Docker.':'These settings are stored in the Docker data volume.','Devis et identité du site':'Quotes and site identity','Valeurs utilisées pour les nouveaux devis et l’en-tête des pages.':'Defaults for new quotes and page branding.','Titre des devis':'Quote title','Préfixe de référence':'Reference prefix','TVA par défaut (%)':'Default VAT (%)','Validité par défaut':'Default validity','Devise des devis':'Quote currency','Langue de l’application':'Application language','Titre du site (onglet navigateur)':'Site title (browser tab)','Titre affiché sur les pages':'Page heading','Logo du site':'Site logo','Favicon':'Favicon','Catalogues de filaments':'Filament catalogues','Sources publiques compatibles, dont Shopify, eSUN et ArianePlast.':'Compatible public sources, including Shopify, eSUN and ArianePlast.','Ajouter un catalogue':'Add catalogue','Tarifs électriques personnalisés':'Custom electricity rates','Ajoutez un tarif en €/kWh pour un pays ou une région.':'Add a rate per kWh for a country or region.','Ajouter un tarif':'Add rate','Machines':'Printers','Créez, modifiez ou supprimez des profils de machine.':'Create, edit or remove printer profiles.','Ajouter une machine':'Add printer','Envoi des devis par e-mail (SMTP)':'Send quotes by email (SMTP)','Enregistrer les réglages':'Save settings','Supprimer':'Remove','Nom du catalogue':'Catalogue name','URL du catalogue':'Catalogue URL','Actif':'Enabled','Pays':'Country','Région':'Region','Nom':'Name','Puissance moyenne (W)':'Average power (W)','Durée de vie (h)':'Lifespan (h)','Serveur SMTP':'SMTP server','Sécurité':'Security','Nom d’utilisateur':'Username','Mot de passe SMTP':'SMTP password','Adresse d’expédition':'Sender address','Nom d’expéditeur':'Sender name','Effacer le mot de passe enregistré':'Clear saved password','Adresse pour le test':'Test recipient','Enregistrer et envoyer un e-mail de test':'Save and send test email','Sources, machines et e-mail':'Catalogues, printers and email'};
-  Object.assign(enMap, {'Main-d’œuvre par heure':'Default labor rate','Main-d’œuvre par heure (EUR)':'Default labor rate (EUR/h)','Taux d’échec par défaut (%)':'Default failure rate (%)','Frais personnalisés prédéfinis':'Saved custom fees','Ces lignes seront disponibles dans la liste des frais du calculateur.':'These items will be available in the calculator fee list.','Ajouter un frais':'Add a fee','Nom du frais':'Fee name','Prix':'Price','Facture d’achat':'Purchase invoice','Voir la facture':'View invoice','Compte actif':'Active account'});
+  Object.assign(enMap, {'Pays de résidence de l’entreprise':'Company country of residence','Choisissez le pays où l’entreprise est établie.':'Choose the country where the business is established.','Régime de TVA':'VAT regime','Les traitements à 0 % liés au client se précisent lors de l’émission de la facture.':'Choose a customer-specific 0% tax treatment when issuing the invoice.','Belgique':'Belgium','France':'France','Autre pays':'Other country'});
+  Object.assign(enMap, {'Main-d’œuvre par heure':'Default labor rate','Main-d’œuvre par heure (EUR)':'Default labor rate (EUR/h)','Taux d’échec par défaut (%)':'Default failure rate (%)','Frais personnalisés prédéfinis':'Saved custom fees','Ces lignes seront disponibles dans la liste des frais du calculateur.':'These items will be available in the calculator fee list.','Ajouter un frais':'Add a fee','Nom du frais':'Fee name','Prix':'Price','Affichée sur le devis et la facture':'Shown on the quote and invoice','Facture d’achat':'Purchase invoice','Voir la facture':'View invoice','Compte actif':'Active account'});
+  Object.assign(enMap, {'Tarifs électriques':'Electricity rates','Choisissez le tarif proposé par défaut sur les nouveaux devis et configurez le tarif personnel.':'Choose the default tariff for new quotes and configure the personal rate.','Tarif par défaut des nouveaux devis':'Default tariff for new quotes','Tarif personnel (€/kWh)':'Personal rate (€/kWh)','Valeur enregistrée en EUR; elle est convertie selon la devise du devis.':'Stored in EUR; converted to the quote currency.','Personnel':'Personal'});
   Object.assign(enMap, {'Devis, facturation et identité du site':'Quotes, invoicing and site identity','Les valeurs sont rangées par usage pour faciliter leur réglage.':'Settings are grouped by purpose.','Réglages des devis':'Quote settings','Facturation':'Invoicing','Coordonnées de l’émetteur affichées sur les nouvelles factures. Le nom légal et l’adresse sont requis pour émettre une facture.':'Seller details shown on new invoices. The legal name and address are required to issue an invoice.','Préfixe des devis':'Quote prefix','Titre des factures':'Invoice title','Préfixe des factures':'Invoice prefix','Délai de paiement (jours)':'Payment terms (days)','Nom légal de l’émetteur':'Seller legal name','N° TVA de l’émetteur':'Seller VAT number','Adresse de facturation de l’émetteur':'Seller billing address','IBAN du compte à créditer':'IBAN for payments','IBAN complet, vérifié avant enregistrement et imprimé sur les nouvelles factures.':'Full IBAN, validated when saved and printed on new invoices.','Contrôle des devis et factures enregistrés…':'Checking saved quotes and invoices…','Mettre à jour les devis et factures existants':'Update existing quotes and invoices','La mise à jour applique le logo actuellement configuré aux PDF concernés; les anciens PDF sont conservés dans les archives.':'The update applies the currently configured logo to affected PDFs; previous PDFs are kept in the archive.','Identité du site':'Site identity','Envoi des devis et factures par e-mail (SMTP)':'Send quotes and invoices by email (SMTP)'});
   Object.assign(enMap, {'Connexion et utilisateurs':'Login and users','Choisissez les comptes locaux ou Authentik pour contrôler l’accès à l’application.':'Choose local users or Authentik to control application access.','Système de connexion':'Login system','Utilisateurs locaux':'Local users','Les utilisateurs et leurs mots de passe sont gérés dans cette application.':'Users and passwords are managed in this application.','Authentik':'Authentik','Authentik est vérifié côté serveur.':'Authentik is validated on the server.','Renseignez uniquement les réseaux IP de votre proxy inverse. Configurez ce proxy pour supprimer les en-têtes reçus du client puis définir ses propres en-têtes Authentik.':'Enter only the IP networks of your reverse proxy. Configure it to remove client supplied headers and set its own Authentik headers.','Réseaux IP de confiance du proxy (un CIDR par ligne)':'Trusted proxy IP networks (one CIDR per line)','En-tête utilisateur':'Username header','En-tête groupes':'Groups header','Groupe administrateurs':'Admin group','Groupe devis':'Quotes group','Groupe facturation':'Billing group','Comptes locaux':'Local accounts','Il n’y a pas d’inscription publique. Les nouveaux comptes reçoivent un mot de passe temporaire et doivent le changer à la connexion.':'There is no public registration. New accounts get a temporary password that must be changed at sign-in.','Nom d’utilisateur':'Username','Nom affiché':'Display name','Groupe':'Group','Mot de passe temporaire (12 caractères min.)':'Temporary password (12 characters minimum)','Créer le compte':'Create account','Déconnexion':'Sign out','Compte':'Account','Retour au calculateur':'Back to calculator'});
   Object.assign(enMap, {'Paramètres de l’application':'Application settings','Devis':'Quotes','Facturation':'Invoicing','Identité du site':'Site identity','Sources et machines':'Catalogues and printers','E-mail':'Email','Utilisateurs':'Users','Groupes':'Groups','Mes documents':'My documents','Catalogues de filaments':'Filament catalogues','Réglages des devis':'Quote defaults','Facturation':'Invoicing','Identité du site':'Site identity'});
@@ -698,6 +752,7 @@ function applyLocale(language) {
     }
   }
   const laborLabel=$('default-labor-rate-label');if(laborLabel?.firstChild)laborLabel.firstChild.nodeValue=`${en?'Default labor rate':'Main-d’œuvre par heure'} (${$('currency').value||'EUR'}/h)`;
+  renderElectricityDefault();
   if($('default-validity').value==='30 jours')$('default-validity').value=en?'30 days':'30 jours';
   if($('quote-title').value==='Devis — Impression 3D'||$('quote-title').value==='3D Printing Quote')$('quote-title').value=en?'3D Printing Quote':'Devis — Impression 3D';
   if($('invoice-title').value==='Facture — Impression 3D'||$('invoice-title').value==='3D Printing Invoice')$('invoice-title').value=en?'3D Printing Invoice':'Facture — Impression 3D';

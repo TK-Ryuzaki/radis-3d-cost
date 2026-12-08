@@ -5,7 +5,7 @@ from copy import deepcopy
 from typing import Any
 
 
-def prepare_calculation_inputs(payload: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+def prepare_calculation_inputs(payload: dict[str, Any], state: dict[str, Any], *, allow_saved_vat: bool = False) -> dict[str, Any]:
     """Replace client-controlled configuration with the saved server settings."""
     if not isinstance(payload, dict):
         raise ValueError("Données de calcul invalides.")
@@ -57,8 +57,14 @@ def prepare_calculation_inputs(payload: dict[str, Any], state: dict[str, Any]) -
     clean["labor_eur_h"] = labor_rate * exchange_rate
 
     vat_choice = str(payload.get("vat_choice") or "default")
-    if vat_choice not in {"default", "zero"}:
+    allowed_vat_choices = {"default", "zero"} | ({"saved"} if allow_saved_vat else set())
+    if vat_choice not in allowed_vat_choices:
         raise ValueError("Choisissez la TVA configurée ou 0 %.")
+    vat_regime = str(settings.get("vat_regime") or "standard")
+    if vat_regime in {"be_small_business", "fr_franchise_base"} and vat_choice != "saved":
+        # A small-business VAT exemption does not permit the normal configured
+        # rate to be applied to new quotes.
+        vat_choice = "zero"
     try:
         default_vat = float(settings.get("default_vat", 0))
     except (TypeError, ValueError) as exc:
@@ -66,10 +72,21 @@ def prepare_calculation_inputs(payload: dict[str, Any], state: dict[str, Any]) -
     if not math.isfinite(default_vat) or not 0 <= default_vat <= 100:
         raise ValueError("Le taux de TVA configuré est invalide.")
     clean["vat_choice"] = vat_choice
-    clean["vat_rate"] = 0.0 if vat_choice == "zero" else default_vat / 100
+    if vat_choice == "saved":
+        try:
+            saved_vat = float(payload.get("vat_rate"))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Le taux de TVA enregistré dans le devis est invalide.") from exc
+        if not math.isfinite(saved_vat) or not 0 <= saved_vat <= 1:
+            raise ValueError("Le taux de TVA enregistré dans le devis est invalide.")
+        clean["vat_rate"] = saved_vat
+    else:
+        clean["vat_rate"] = 0.0 if vat_choice == "zero" else default_vat / 100
 
-    region = str(payload.get("region") or "")
+    region = str(payload.get("region") or settings.get("electricity_default_region") or "")
     tariff_id = str(payload.get("tariff_id") or "")
+    if not tariff_id and region.startswith("tariff:"):
+        tariff_id = region.partition(":")[2]
     if tariff_id:
         tariff = next((item for item in state.get("manual_tariffs", [])
                        if isinstance(item, dict) and str(item.get("id") or "") == tariff_id), None)
@@ -81,9 +98,12 @@ def prepare_calculation_inputs(payload: dict[str, Any], state: dict[str, Any]) -
             raise ValueError("Le tarif électrique configuré est invalide.") from exc
     elif region in {"Personnel", "Personal", "Custom", "Custom rate"}:
         try:
-            electricity_rate = float(payload.get("electricity_rate"))
+            personal_rate = settings.get("electricity_personal_rate_eur_kwh")
+            if personal_rate is None:
+                raise ValueError("missing personal rate")
+            electricity_rate = float(personal_rate) * exchange_rate
         except (TypeError, ValueError) as exc:
-            raise ValueError("Saisissez un tarif électrique personnel valide.") from exc
+            raise ValueError("Configurez le tarif électrique personnel dans les paramètres.") from exc
     else:
         regional_rates = state.get("electricity", {}).get("rates", {})
         try:
@@ -120,6 +140,8 @@ def calculate(payload: dict[str, Any]) -> dict[str, Any]:
     for fee in payload.get("other_fees", []):
         if len(str(fee.get("name", ""))) > 200:
             raise ValueError("Le nom d’un frais est trop long.")
+        if len(str(fee.get("description") or "")) > 500:
+            raise ValueError("La description d’un frais est trop longue.")
     quantity = max(1, int(number(payload.get("quantity", 1))))
     hours = max(0.0, number(payload.get("hours", 0))) + max(0.0, number(payload.get("minutes", 0))) / 60
     power_w = max(0.0, number(machine.get("power_w", 0)))

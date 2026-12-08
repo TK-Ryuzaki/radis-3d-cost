@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import re
+import secrets
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
@@ -20,6 +22,7 @@ ACTIVE_JOB_TTL = 24 * 60 * 60
 JOB_HISTORY_KEY = "radis:background-jobs"
 JOB_HISTORY_LIMIT = 100
 JOB_RETENTION_SECONDS = 30 * 24 * 60 * 60
+IDEMPOTENCY_LOCK_TTL = 60
 LOGGER = logging.getLogger(__name__)
 
 # The retry API can only enqueue these fixed, application-owned task paths.
@@ -54,13 +57,119 @@ def background_queue(connection: Redis | None = None) -> Queue:
     return Queue(QUEUE_NAME, connection=connection or redis_connection())
 
 
-def enqueue_background_task(task_path: str, task_kind: str, timeout: int, *, unique_key: str = "", task_args: tuple[object, ...] = ()) -> tuple[Job, bool]:
+class IdempotencyConflict(ValueError):
+    """The same idempotency key was reused for a different request."""
+
+
+class IdempotencyPending(RuntimeError):
+    """A matching job is being created; the caller can retry the same key."""
+
+
+class IdempotencyExpired(LookupError):
+    """The original job record expired, so creating a replacement is unsafe."""
+
+
+def _idempotency_key(task_kind: str, scope_key: str, request_id: str) -> str:
+    if not re.fullmatch(r"[a-z0-9-]{1,48}", task_kind):
+        raise ValueError("Type de tâche invalide.")
+    if not re.fullmatch(r"[a-f0-9]{32,64}", scope_key):
+        raise ValueError("Portée d’idempotence invalide.")
+    if not re.fullmatch(r"[a-f0-9]{32}", request_id):
+        raise ValueError("Identifiant de requête invalide.")
+    return f"radis:idempotent-job:{task_kind}:{scope_key}:{request_id}"
+
+
+def _read_idempotency_record(connection: Redis, key: str, fingerprint: str) -> dict[str, str] | None:
+    raw_record = connection.get(key)
+    if not raw_record:
+        return None
+    try:
+        record = json.loads(raw_record.decode("utf-8") if isinstance(raw_record, bytes) else str(raw_record))
+    except (TypeError, ValueError, UnicodeDecodeError) as exc:
+        raise IdempotencyExpired("La référence du lot d’impression est illisible; aucun doublon n’a été créé.") from exc
+    if not isinstance(record, dict) or not re.fullmatch(r"[a-f0-9]{32}", str(record.get("job_id") or "")):
+        raise IdempotencyExpired("La référence du lot d’impression est invalide; aucun doublon n’a été créé.")
+    if not secrets.compare_digest(str(record.get("fingerprint") or ""), fingerprint):
+        raise IdempotencyConflict("Cet identifiant de requête est déjà associé à une autre sélection d’étiquettes.")
+    return {str(key): str(value) for key, value in record.items()}
+
+
+def find_idempotent_background_job(task_kind: str, scope_key: str, request_id: str,
+                                    fingerprint: str) -> Job | None:
+    """Return the original request's job, including completed jobs, if retained."""
+    if not re.fullmatch(r"[a-f0-9]{64}", fingerprint):
+        raise ValueError("Empreinte de requête invalide.")
+    connection = redis_connection()
+    key = _idempotency_key(task_kind, scope_key, request_id)
+    record = _read_idempotency_record(connection, key, fingerprint)
+    if not record:
+        return None
+    try:
+        return Job.fetch(record["job_id"], connection=connection)
+    except NoSuchJobError as exc:
+        if record.get("state") == "submitted":
+            raise IdempotencyExpired("Le suivi de ce lot a expiré; vérifiez l’imprimante et l’historique avant de créer une nouvelle file.") from exc
+        return None
+
+
+def enqueue_idempotent_background_task(task_path: str, task_kind: str, timeout: int, *,
+                                       scope_key: str, request_id: str, fingerprint: str,
+                                       task_args: tuple[object, ...] = ()) -> tuple[Job, bool]:
+    """Enqueue once per user-scoped request ID, even after the job has finished."""
+    if not re.fullmatch(r"[a-f0-9]{64}", fingerprint):
+        raise ValueError("Empreinte de requête invalide.")
+    key = _idempotency_key(task_kind, scope_key, request_id)
+    connection = redis_connection()
+    existing = _read_idempotency_record(connection, key, fingerprint)
+    if existing:
+        try:
+            return Job.fetch(existing["job_id"], connection=connection), True
+        except NoSuchJobError as exc:
+            if existing.get("state") == "submitted":
+                raise IdempotencyExpired("Le suivi de ce lot a expiré; vérifiez l’imprimante et l’historique avant de créer une nouvelle file.") from exc
+
+    lock_key = f"{key}:lock"
+    lock_token = uuid4().hex
+    if not connection.set(lock_key, lock_token, nx=True, ex=IDEMPOTENCY_LOCK_TTL):
+        raise IdempotencyPending("La mise en file de ce lot est en cours; réessayez avec le même identifiant.")
+    try:
+        existing = _read_idempotency_record(connection, key, fingerprint)
+        if existing:
+            try:
+                return Job.fetch(existing["job_id"], connection=connection), True
+            except NoSuchJobError as exc:
+                if existing.get("state") == "submitted":
+                    raise IdempotencyExpired("Le suivi de ce lot a expiré; vérifiez l’imprimante et l’historique avant de créer une nouvelle file.") from exc
+                job_id = existing["job_id"]
+        else:
+            job_id = uuid4().hex
+            record = {"job_id": job_id, "fingerprint": fingerprint, "state": "reserved"}
+            connection.set(key, json.dumps(record, separators=(",", ":")), ex=JOB_RETENTION_SECONDS)
+
+        unique_key = hashlib.sha256(f"{scope_key}:{request_id}".encode("ascii")).hexdigest()[:32]
+        job, already_active = enqueue_background_task(
+            task_path, task_kind, timeout, unique_key=unique_key, task_args=task_args,
+            job_id_override=job_id,
+        )
+        record = {"job_id": job.id, "fingerprint": fingerprint, "state": "submitted"}
+        connection.set(key, json.dumps(record, separators=(",", ":")), ex=JOB_RETENTION_SECONDS)
+        return job, already_active
+    finally:
+        connection.eval(
+            "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
+            1, lock_key, lock_token,
+        )
+
+
+def enqueue_background_task(task_path: str, task_kind: str, timeout: int, *, unique_key: str = "", task_args: tuple[object, ...] = (), job_id_override: str | None = None) -> tuple[Job, bool]:
     """Enqueue one known task per kind; repeated requests reuse the active job."""
     definition = BACKGROUND_TASKS.get(task_kind)
     if not definition or task_path != definition["task_path"]:
         raise ValueError("Type de tâche en arrière-plan non autorisé.")
     if unique_key and not re.fullmatch(r"[a-f0-9]{32}", unique_key):
         raise ValueError("Clé de tâche invalide.")
+    if job_id_override is not None and not re.fullmatch(r"[a-f0-9]{32}", job_id_override):
+        raise ValueError("Identifiant de tâche invalide.")
     connection = redis_connection()
     queue = background_queue(connection)
     active_key = f"radis:active-job:{task_kind}:{unique_key}" if unique_key else f"radis:active-job:{task_kind}"
@@ -78,7 +187,7 @@ def enqueue_background_task(task_path: str, task_kind: str, timeout: int, *, uni
                 pass
             connection.delete(active_key)
 
-        job_id = uuid4().hex
+        job_id = job_id_override or uuid4().hex
         if not connection.set(active_key, job_id, nx=True, ex=ACTIVE_JOB_TTL):
             continue
         try:

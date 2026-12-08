@@ -2,6 +2,26 @@
 
 Les images suivent le versionnage sémantique. Les notes de chaque version sont reprises dans une Release GitHub et restent consignées ici.
 
+## [0.6.12] - 2026-12-08
+
+### Ajouté
+
+- Les paramètres de facturation distinguent le pays d’établissement et le régime de TVA. RADIS prend en charge la franchise des petites entreprises en Belgique et la franchise en base en France, avec les mentions correspondant au pays et à la date du document.
+- Pour une facture à 0 % en régime normal, l’utilisateur peut choisir l’autoliquidation, une livraison intracommunautaire, une exportation, une prestation B2B hors du pays d’établissement ou un autre motif. Les numéros de TVA requis sont demandés; RADIS rappelle les contrôles et justificatifs qui restent à la charge de l’entreprise.
+- Les paramètres permettent de choisir le tarif électrique par défaut des nouveaux devis, de définir un tarif personnel et d’ajouter une description aux frais personnalisés. La description est imprimée sur les devis et factures. Les quantités initiales et seuils des matériels sont des nombres entiers.
+
+### Amélioré
+
+- Une modification limitée à la description, au client ou à la validité d’un ancien devis conserve le calcul, les tarifs, la devise et le taux de change d’origine dans le JSON et le PDF. Modifier un paramètre de calcul déclenche son recalcul; un nouveau devis utilise les réglages actuels.
+- Après émission d’une facture, son numéro et son PDF restent visibles même si l’envoi de l’e-mail échoue. L’interface permet de relancer uniquement l’e-mail.
+- La file d’impression des étiquettes reprend le lot d’origine après expiration de session ou réponse perdue, sans créer un second lot ni transmettre une étiquette deux fois.
+
+### Corrigé
+
+- Authlib utilise HTTPX2 sous Python 3.12.
+- La migration d’une ancienne facture à 0 % sans motif sauvegardé ne fabrique pas de justification légale; elle signale le blocage et conserve le PDF existant.
+
+
 ## [0.6.11] - 2026-12-08
 
 ### Ajouté

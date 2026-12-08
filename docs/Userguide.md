@@ -20,7 +20,13 @@ Chaque devis enregistre sa devise, son taux de conversion et sa langue. Les PDF 
 
 ## Facturation
 
-Dans l’onglet **Facturation**, réglez le titre, le préfixe, le délai de paiement, le nom légal, l’adresse, le numéro de TVA et l’IBAN. Le nom légal, l’adresse et l’IBAN doivent être valides avant l’émission d’une facture. L’IBAN est imprimé sur les nouvelles factures avec la communication libre correspondant à la référence de la facture.
+Dans l’onglet **Facturation**, réglez le titre, le préfixe, le délai de paiement, le pays d’établissement, le régime de TVA, le nom légal, l’adresse, le numéro de TVA et l’IBAN. Le nom légal, l’adresse et l’IBAN doivent être valides avant l’émission d’une facture. L’IBAN est imprimé sur les nouvelles factures avec la communication libre correspondant à la référence de la facture.
+
+Choisissez **Belgique**, **France** ou **Autre pays** selon l’établissement qui émet la facture. Pour la Belgique et la France, le régime **Franchise des petites entreprises** force la TVA à 0 % sur les nouveaux devis et ajoute la mention correspondante au PDF. N’activez ce régime que si l’entreprise est effectivement éligible : RADIS ne calcule pas les seuils et ne vérifie pas les opérations exclues, les ventes transfrontalières ou une éventuelle inscription au régime européen des PME.
+
+En régime normal, un devis à 0 % demande de choisir le motif lors de l’émission de la facture : autoliquidation, livraison intracommunautaire de biens, exportation, prestation B2B située hors du pays d’établissement ou autre motif avec mention saisie. Pour l’autoliquidation et la livraison intracommunautaire, les numéros de TVA de l’émetteur et du client sont obligatoires. RADIS ne vérifie pas leur validité dans VIES, le statut du client, le lieu de taxation ni les preuves de transport ou d’exportation; conservez les justificatifs et confirmez le traitement applicable à l’opération avec votre comptable. Le pays d’établissement sélectionne les règles de mention par défaut, mais ne suffit pas à décider de la TVA d’une vente.
+
+Les références françaises du CGI sont utilisées jusqu’au 31 décembre 2026. Pour les documents datés à partir du 1er janvier 2027, RADIS utilise les références du Code des impositions sur les biens et services (CIBS), entré en vigueur à cette date. Chaque nouveau document conserve la mention enregistrée à son émission. Une ancienne facture à 0 % sans motif sauvegardé ne peut pas être mise à jour automatiquement : l’application bloque cette migration au lieu d’inventer une justification.
 
 Le contrôle des documents permet de repérer les PDF plus anciens qui peuvent être mis à jour avec les fonctionnalités récentes. Lancez une migration uniquement lorsque l’interface indique qu’il reste des documents à corriger. Sauvegardez la base et le dossier des devis avant une migration importante.
 

@@ -20,6 +20,7 @@ import unicodedata
 import anyio
 import urllib.error
 import urllib.request
+from copy import deepcopy
 from decimal import Decimal, InvalidOperation
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
@@ -57,7 +58,10 @@ from reportlab.platypus import Flowable, Image as PDFImage, KeepTogether, Paragr
 
 from .pricing import calculate, prepare_calculation_inputs, sale_totals
 from .database import CURRENT_SCHEMA_VERSION, DatabaseLock, connect_database, current_connection, initialize_database, read_persisted_document, read_persisted_state, write_persisted_state
-from .jobs import background_job_history, background_job_status, enqueue_background_task, redis_connection, retry_background_job
+from .jobs import (IdempotencyConflict, IdempotencyExpired, IdempotencyPending,
+                   background_job_history, background_job_status, enqueue_background_task,
+                   enqueue_idempotent_background_task, find_idempotent_background_job,
+                   redis_connection, retry_background_job)
 from .sources import (CatalogRateLimitedError, catalog_rate_limit_delay, discover_catalog_sources,
                       normalize_esun_url, now_iso, refresh_catalog_source, refresh_creg,
                       refresh_currency_rates, validate_catalog_url)
@@ -83,8 +87,8 @@ MAX_BULK_STOCK_DELETE = 5_000
 MAX_BULK_LABEL_PRINT = 200
 MAX_IMAGE_OUTPUT_BYTES = 2 * 1024 * 1024
 MAX_IMAGE_PIXELS = 24_000_000
-INVOICE_PDF_VERSION = 6
-QUOTE_PDF_VERSION = 4
+INVOICE_PDF_VERSION = 7
+QUOTE_PDF_VERSION = 5
 
 
 class UploadBodyTooLarge(Exception):
@@ -186,10 +190,12 @@ def seed_state() -> dict[str, Any]:
             "quote_title": "Devis — Impression 3D", "quote_prefix": "RADIS",
             "invoice_title": "Facture — Impression 3D", "invoice_prefix": "RADIS-F",
             "payment_terms_days": 30, "payment_iban": "", "legal_name": "",
+            "company_country": "", "vat_regime": "standard",
             "legal_address": "", "legal_vat_number": "", "contact_email": "",
             "contact_phone": "", "contact_website": "", "public_base_url": "",
             "guest_link_days": 90, "default_vat": 0, "default_labor_eur_h": 0,
             "default_failure_rate": 0, "custom_fee_templates": [], "default_validity": "30 jours",
+            "electricity_default_region": "", "electricity_personal_rate_eur_kwh": None,
             "site_title": "RADIS Laboratory", "page_title": "Calculateur impression 3D",
             "manyfold_url": "", "manyfold_button_enabled": False,
             "logo_url": "/static/logo.svg", "favicon_url": "/static/favicon.svg",
@@ -417,6 +423,65 @@ def valid_iban(value: Any) -> bool:
 def format_iban(value: Any) -> str:
     iban = normalize_iban(value)
     return " ".join(iban[index:index + 4] for index in range(0, len(iban), 4))
+
+
+def vat_rule_date(value: Any) -> date | None:
+    """Parse the effective date saved with a quote or invoice for VAT-law wording."""
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    raw = str(value or "").strip()
+    for pattern in ("%Y-%m-%d", "%d/%m/%Y"):
+        try:
+            return datetime.strptime(raw[:10], pattern).date()
+        except ValueError:
+            continue
+    return None
+
+
+def vat_regime_mention(company_country: str, vat_regime: str, effective_date: Any = None, language: str = "fr") -> str:
+    """Return the supported domestic small-business exemption wording."""
+    english = language == "en"
+    if company_country == "BE" and vat_regime == "be_small_business":
+        return "Special small-business exemption scheme (Article 56bis of the Belgian VAT Code)" if english else "Régime particulier de franchise des petites entreprises (art. 56bis du Code de la TVA)"
+    if company_country == "FR" and vat_regime == "fr_franchise_base":
+        if (vat_rule_date(effective_date) or date.today()) >= date(2027, 1, 1):
+            return "VAT not applicable — small-business exemption scheme (CIBS Article L. 233-21)" if english else "TVA non applicable — entreprise franchisée au titre du CIBS (art. L. 233-21)"
+        return "VAT not applicable, Article 293 B of the French General Tax Code" if english else "TVA non applicable, art. 293 B du code général des impôts"
+    return ""
+
+
+def invoice_zero_vat_mention(company_country: str, treatment: str, custom_mention: str = "", effective_date: Any = None, language: str = "fr") -> str:
+    """Build an invoice note for the selected, zero-rated tax treatment."""
+    french_2027 = company_country == "FR" and (vat_rule_date(effective_date) or date.today()) >= date(2027, 1, 1)
+    english = language == "en"
+    if treatment == "reverse_charge":
+        return "Reverse charge" if english else "Autoliquidation"
+    if treatment == "intra_eu_goods":
+        if company_country == "BE":
+            return "VAT exempt — intra-Community supply of goods, Article 39bis of the Belgian VAT Code" if english else "Exonération de TVA — livraison intracommunautaire, art. 39bis du Code de la TVA"
+        if company_country == "FR":
+            if french_2027:
+                return "VAT exempt — intra-EU supply of goods (CIBS Articles L. 213-12(1) and L. 213-13)" if english else "Exonération de TVA — livraison intra-européenne de biens (art. L. 213-12, 1°, et L. 213-13 du CIBS)"
+            return "VAT exempt — intra-Community supply of goods, Article 262 ter I of the French CGI" if english else "Exonération de TVA — livraison intracommunautaire, art. 262 ter I du CGI"
+    if treatment == "export_goods":
+        if company_country == "BE":
+            return "VAT exempt — export, Article 39, § 1, 1°, of the Belgian VAT Code" if english else "Exonération de TVA — exportation, art. 39, § 1, 1°, du Code de la TVA"
+        if company_country == "FR":
+            if french_2027:
+                return "VAT exempt — export of goods (CIBS Articles L. 213-12(2) and L. 213-14)" if english else "Exonération de TVA — exportation de biens (art. L. 213-12, 2°, et L. 213-14 du CIBS)"
+            return "VAT exempt — export, Article 262 I of the French CGI" if english else "Exonération de TVA — exportation, art. 262 I du CGI"
+    if treatment == "non_eu_b2b_services":
+        if company_country == "BE":
+            return "VAT not due in Belgium — B2B service located where the customer is established (Article 21, § 2, Belgian VAT Code)" if english else "TVA non due en Belgique — prestation B2B localisée chez le preneur, art. 21, § 2, du Code de la TVA"
+        if company_country == "FR":
+            if french_2027:
+                return "VAT not due in France — B2B service located where the customer is established outside France" if english else "TVA non due en France — prestation B2B localisée chez le preneur hors de France"
+            return "VAT not applicable — B2B service supplied outside France, Article 259, 1° of the French CGI" if english else "TVA non applicable — prestation B2B située hors de France, art. 259, 1° du CGI"
+    if treatment == "other":
+        return " ".join(str(custom_mention or "").split())
+    return ""
 
 
 def invoice_payment_details(invoice: dict[str, Any]) -> dict[str, Any]:
@@ -1682,7 +1747,8 @@ def get_settings() -> dict[str, Any]:
             safe_machine["invoice_url"] = "/api/settings/machine-invoice?" + urlencode({"machine": name})
         machines[name] = safe_machine
     return {"machines": machines, "catalog_sources": state["catalog_sources"],
-            "manual_tariffs": state["manual_tariffs"], "app_settings": app_settings, "currency_rates": state.get("currency_rates", seed_state()["currency_rates"]), "smtp": public_smtp_settings()}
+            "manual_tariffs": state["manual_tariffs"], "electricity": state.get("electricity", {}),
+            "app_settings": app_settings, "currency_rates": state.get("currency_rates", seed_state()["currency_rates"]), "smtp": public_smtp_settings()}
 
 
 def normalize_uploaded_image(raw: bytes, asset_name: str) -> tuple[bytes, str, int, int]:
@@ -1835,7 +1901,8 @@ def save_settings(payload: dict[str, Any]) -> dict[str, str]:
     machines = payload.get("machines")
     catalogs = payload.get("catalog_sources")
     tariffs = payload.get("manual_tariffs")
-    stored_settings = read_state(include_documents=False).get("app_settings", seed_state()["app_settings"])
+    settings_state = read_state(include_documents=False)
+    stored_settings = settings_state.get("app_settings", seed_state()["app_settings"])
     submitted_settings = payload.get("app_settings", stored_settings)
     if not isinstance(submitted_settings, dict):
         raise HTTPException(status_code=422, detail="Les paramètres généraux doivent être un objet valide.")
@@ -1902,6 +1969,20 @@ def save_settings(payload: dict[str, Any]) -> dict[str, str]:
                 raise ValueError("Vérifiez le pays, la région et le tarif électrique.")
             if not tariff.get("id"):
                 tariff["id"] = uuid4().hex[:12]
+        default_electricity_region = str(app_settings.get("electricity_default_region") or "").strip()
+        available_regions = set(settings_state.get("electricity", {}).get("rates", {})) | {"Personnel"}
+        available_tariffs = {f"tariff:{item.get('id')}" for item in tariffs if item.get("id")}
+        if default_electricity_region and default_electricity_region not in available_regions | available_tariffs:
+            raise ValueError("Choisissez un tarif électrique disponible pour les nouveaux devis.")
+        app_settings["electricity_default_region"] = default_electricity_region
+        personal_electricity_rate = app_settings.get("electricity_personal_rate_eur_kwh")
+        if personal_electricity_rate in (None, ""):
+            app_settings["electricity_personal_rate_eur_kwh"] = None
+        else:
+            personal_electricity_rate = float(personal_electricity_rate)
+            if not math.isfinite(personal_electricity_rate) or not 0 <= personal_electricity_rate <= 1_000_000:
+                raise ValueError("Le tarif électrique personnel doit être compris entre 0 et 1 000 000 EUR/kWh.")
+            app_settings["electricity_personal_rate_eur_kwh"] = personal_electricity_rate
         for key in ("quote_title", "invoice_title", "default_validity", "site_title", "page_title"):
             if not str(app_settings.get(key, "")).strip():
                 raise ValueError(f"Le réglage {key} ne peut pas être vide.")
@@ -1958,6 +2039,18 @@ def save_settings(payload: dict[str, Any]) -> dict[str, str]:
         vat = float(app_settings.get("default_vat", 0))
         if not math.isfinite(vat) or vat < 0 or vat > 100:
             raise ValueError("La TVA par défaut doit être comprise entre 0 et 100 %.")
+        company_country = str(app_settings.get("company_country", "BE")).upper().strip()
+        if company_country not in {"BE", "FR", "OTHER"}:
+            raise ValueError("Choisissez la Belgique, la France ou un autre pays pour le siège de l’entreprise.")
+        vat_regime = str(app_settings.get("vat_regime", "standard")).strip()
+        if vat_regime not in {"standard", "be_small_business", "fr_franchise_base"}:
+            raise ValueError("Le régime de TVA sélectionné n’est pas pris en charge.")
+        if vat_regime == "be_small_business" and company_country != "BE":
+            raise ValueError("Le régime belge de franchise doit être associé à une entreprise établie en Belgique.")
+        if vat_regime == "fr_franchise_base" and company_country != "FR":
+            raise ValueError("La franchise en base française doit être associée à une entreprise établie en France.")
+        app_settings["company_country"] = company_country
+        app_settings["vat_regime"] = vat_regime
         default_labor = float(app_settings.get("default_labor_eur_h", 0))
         if not math.isfinite(default_labor) or default_labor < 0 or default_labor > 1_000_000:
             raise ValueError("Le tarif de main-d’œuvre doit être compris entre 0 et 1 000 000 EUR/h.")
@@ -1974,12 +2067,15 @@ def save_settings(payload: dict[str, Any]) -> dict[str, str]:
             if not isinstance(fee, dict):
                 raise ValueError("Chaque frais prédéfini doit contenir un nom et un prix.")
             fee_name = str(fee.get("name") or "").strip()
+            fee_description = str(fee.get("description") or "").strip()
             fee_price = float(fee.get("price_eur", 0))
             if not fee_name or len(fee_name) > 200 or "\n" in fee_name or "\r" in fee_name:
                 raise ValueError("Le nom d’un frais prédéfini doit contenir entre 1 et 200 caractères.")
+            if len(fee_description) > 500:
+                raise ValueError("La description d’un frais prédéfini ne peut pas dépasser 500 caractères.")
             if not math.isfinite(fee_price) or fee_price < 0 or fee_price > 1_000_000_000:
                 raise ValueError("Le prix d’un frais prédéfini doit être compris entre 0 et 1 000 000 000 EUR.")
-            normalized_templates.append({"name": fee_name, "price_eur": fee_price})
+            normalized_templates.append({"name": fee_name, "description": fee_description, "price_eur": fee_price})
         app_settings["custom_fee_templates"] = normalized_templates
         if app_settings.get("currency", "EUR") not in {"EUR", "USD", "GBP", "CHF", "CAD", "AUD", "JPY"}:
             raise ValueError("Devise non prise en charge.")
@@ -2210,7 +2306,7 @@ def test_smtp(payload: dict[str, Any]) -> dict[str, str]:
 def calculate_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
     try:
         state = read_state(include_documents=False)
-        inputs = prepare_calculation_inputs(payload, state)
+        inputs = prepare_calculation_inputs(payload, state, allow_saved_vat=True)
         canonicalize_stock_materials(inputs, inputs["exchange_rate"])
         return calculate(inputs)
     except (TypeError, ValueError, ZeroDivisionError) as exc:
@@ -2569,7 +2665,9 @@ def make_pdf(quote: dict[str, Any], document_type: str = "quote") -> bytes:
         rows.append([designation, f"{item['grams']:.0f} g", amount(item['cost'])])
     for fee in inputs.get("other_fees", []):
         name = escape(str(fee.get("name") or tr("Frais", "Fee")))
-        rows.append([name, f"{fee.get('quantity', 1)} × {amount(fee.get('price_eur', 0))}", amount(float(fee.get('quantity', 1))*float(fee.get('price_eur', 0)))])
+        description = escape(str(fee.get("description") or "")).replace("\n", "<br/>")
+        fee_label = f"<b>{name}</b>" + (f"<br/><font size='7' color='#526a7d'>{description}</font>" if description else "")
+        rows.append([Paragraph(fee_label, designation_style), f"{fee.get('quantity', 1)} × {amount(fee.get('price_eur', 0))}", amount(float(fee.get('quantity', 1))*float(fee.get('price_eur', 0)))])
     if inputs.get("other_fees") or calc.get("other", 0):
         rows.append([tr("Total autres frais", "Other costs total"), "", amount(calc['other'])])
     rows.extend([
@@ -2599,6 +2697,19 @@ def make_pdf(quote: dict[str, Any], document_type: str = "quote") -> bytes:
                                        ("FONTSIZE", (0, 7), (-1, 7), 13), ("TOPPADDING", (0, 0), (-1, -1), 5), ("BOTTOMPADDING", (0, 0), (-1, -1), 5)]))
     footer_text = tr("Facture établie à partir du devis et des coordonnées enregistrés.", "Invoice issued from the saved quote and billing details.") if invoice else tr("Prix calculé selon les paramètres et tarifs enregistrés à la date du devis.", "Price calculated from the settings and rates saved on the quote date.")
     story.extend([table, Spacer(1, 6 * mm), summary_table])
+    vat_mention = invoice.get("vat_mention", "") if invoice else ""
+    if not invoice and float(inputs.get("vat_rate", 0) or 0) == 0:
+        vat_mention = vat_regime_mention(
+            str(app_settings.get("company_country", "BE")),
+            str(app_settings.get("vat_regime", "standard")),
+            quote.get("date") or quote.get("created_at"),
+            language,
+        )
+    if vat_mention:
+        story.extend([
+            Spacer(1, 3 * mm),
+            Paragraph(f"<b>{tr('Mention TVA', 'VAT note')} :</b> {escape(str(vat_mention))}", styles["Normal"]),
+        ])
     if invoice:
         payment = invoice_payment_details(invoice)
         payment_iban = format_iban(payment.get("iban"))
@@ -2797,14 +2908,9 @@ def update_quote(quote_id: str, payload: dict[str, Any], request: Request) -> di
         raise HTTPException(status_code=422, detail="Un champ du devis dépasse la longueur maximale autorisée.")
     if client_input.get("email") and not valid_email(str(client_input["email"])):
         raise HTTPException(status_code=422, detail="L’adresse e-mail du client est invalide.")
+    preserve_calculation = payload.get("preserve_calculation") is True
     with LOCK:
         state = read_state()
-        try:
-            inputs = prepare_calculation_inputs(payload["inputs"], state)
-            canonicalize_stock_materials(inputs, inputs["exchange_rate"])
-            calc = calculate(inputs)
-        except (TypeError, ValueError, ZeroDivisionError) as exc:
-            raise HTTPException(status_code=422, detail="Données de devis invalides.") from exc
         quotes = state.get("quotes", [])
         index = next((i for i, item in enumerate(quotes) if item.get("id") == quote_id), None)
         if index is None:
@@ -2817,6 +2923,33 @@ def update_quote(quote_id: str, payload: dict[str, Any], request: Request) -> di
             previous = {**previous, **json.loads(old_json.read_text(encoding="utf-8"))}
         except (OSError, json.JSONDecodeError):
             pass
+        previous_inputs = previous.get("inputs") if isinstance(previous.get("inputs"), dict) else {}
+        previous_calculation = previous.get("calculation") if isinstance(previous.get("calculation"), dict) else {}
+        if preserve_calculation:
+            if not previous_inputs or not previous_calculation:
+                raise HTTPException(status_code=409, detail="Le calcul d’origine du devis est incomplet et ne peut pas être conservé.")
+            # A metadata-only edit (description, client details, validity) must
+            # reuse the quote snapshot. Never trust the client-submitted inputs
+            # to determine whether the saved price should be retained.
+            inputs = deepcopy(previous_inputs)
+            calc = deepcopy(previous_calculation)
+        else:
+            try:
+                inputs = prepare_calculation_inputs(payload["inputs"], state, allow_saved_vat=True)
+                canonicalize_stock_materials(inputs, inputs["exchange_rate"])
+                calc = calculate(inputs)
+            except (TypeError, ValueError, ZeroDivisionError) as exc:
+                raise HTTPException(status_code=422, detail="Données de devis invalides.") from exc
+        if not preserve_calculation and str(payload["inputs"].get("vat_choice") or "") == "saved":
+            try:
+                submitted_saved_rate = float(payload["inputs"].get("vat_rate"))
+                original_saved_rate = float(previous_inputs.get("vat_rate", previous_calculation.get("vat_rate")))
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(status_code=422, detail="Le taux de TVA enregistré dans le devis est invalide.") from exc
+            if (not math.isfinite(submitted_saved_rate) or not math.isfinite(original_saved_rate)
+                    or not 0 <= submitted_saved_rate <= 1
+                    or not math.isclose(submitted_saved_rate, original_saved_rate, rel_tol=0, abs_tol=1e-9)):
+                raise HTTPException(status_code=422, detail="Le taux TVA sauvegardé ne peut être conservé qu’à sa valeur d’origine.")
         version = int(previous.get("version", 1))
         source_document_id = f"quote:{quote_id}"
         connection = current_connection()
@@ -2839,12 +2972,30 @@ def update_quote(quote_id: str, payload: dict[str, Any], request: Request) -> di
         local_now = datetime.now(app_timezone(settings))
         client = {"name": str(client_input.get("name") or "").strip(), "email": str(client_input.get("email") or "").strip(),
                   "validity": str(client_input.get("validity") or settings["default_validity"]).strip()}
-        currency = settings.get("currency", "EUR")
-        rate = float(state.get("currency_rates", {}).get("rates", {}).get(currency, 1))
+        if preserve_calculation:
+            currency = str(previous.get("currency") or previous_inputs.get("currency") or "EUR").upper()
+            try:
+                rate = float(previous.get("exchange_rate", previous_inputs.get("exchange_rate", 1)))
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(status_code=409, detail="Le taux de change d’origine du devis est invalide.") from exc
+            if not math.isfinite(rate) or rate <= 0:
+                raise HTTPException(status_code=409, detail="Le taux de change d’origine du devis est invalide.")
+            snapshot_settings = deepcopy(previous.get("app_settings")) if isinstance(previous.get("app_settings"), dict) else settings
+            language = str(previous.get("language") or previous_inputs.get("language") or snapshot_settings.get("language") or "fr")
+            electricity_snapshot = deepcopy(previous.get("electricity_snapshot"))
+            catalog_snapshot = deepcopy(previous.get("catalog_snapshot"))
+        else:
+            currency = settings.get("currency", "EUR")
+            rate = float(state.get("currency_rates", {}).get("rates", {}).get(currency, 1))
+            snapshot_settings = settings
+            language = settings.get("language", "fr")
+            electricity_snapshot = state.get("electricity")
+            catalog_snapshot = state.get("catalog_sync")
         quote = {**previous, "version": current_version, "date": local_now.strftime("%d/%m/%Y"), "client": client,
                  "description": str(payload.get("description") or "").strip(), "inputs": inputs, "calculation": calc,
-                 "updated_at": now_iso(), "updated_by": request.state.user["username"], "app_settings": settings, "currency": currency, "exchange_rate": rate,
-                 "language": settings.get("language", "fr"), "quote_pdf_version": QUOTE_PDF_VERSION}
+                 "updated_at": now_iso(), "updated_by": request.state.user["username"], "app_settings": snapshot_settings, "currency": currency, "exchange_rate": rate,
+                 "language": language, "electricity_snapshot": electricity_snapshot, "catalog_snapshot": catalog_snapshot,
+                 "quote_pdf_version": QUOTE_PDF_VERSION}
         quote["versions"] = [*previous.get("versions", []), {"version": version, "pdf_path": str(archived_pdf), "json_path": str(archived_json), "updated_at": quote.get("updated_at")}]
         pdf_path = old_pdf.with_name(f"{quote_id}-v{current_version}.pdf")
         json_path = old_json.with_name(f"{quote_id}-v{current_version}.json")
@@ -2926,11 +3077,18 @@ def list_quotes(request: Request, mine: bool = False) -> list[dict[str, Any]]:
 def available_quotes_for_invoice() -> list[dict[str, Any]]:
     state = read_state()
     active_quote_ids = {str(invoice.get("source_quote_id")) for invoice in state.get("invoices", []) if invoice.get("status") != "cancelled"}
-    return [{"id": quote.get("id"), "number": quote.get("number"), "date": quote.get("date"),
-             "client": {key: str((quote.get("client") if isinstance(quote.get("client"), dict) else {}).get(key) or "") for key in ("name", "email", "validity")},
-             "calculation": {"sale_ttc_total": (quote.get("calculation") or {}).get("sale_ttc_total")},
-             "currency": quote.get("currency", "EUR")}
-            for quote in state.get("quotes", []) if quote.get("id") and quote.get("id") not in active_quote_ids]
+    available = []
+    for quote in state.get("quotes", []):
+        quote_id = str(quote.get("id") or "")
+        if not quote_id or quote_id in active_quote_ids:
+            continue
+        saved_quote = read_quote_file(quote) or {}
+        inputs = saved_quote.get("inputs") if isinstance(saved_quote.get("inputs"), dict) else {}
+        available.append({"id": quote_id, "number": quote.get("number"), "date": quote.get("date"),
+                          "client": {key: str((quote.get("client") if isinstance(quote.get("client"), dict) else {}).get(key) or "") for key in ("name", "email", "validity")},
+                          "calculation": {"sale_ttc_total": (quote.get("calculation") or {}).get("sale_ttc_total")},
+                          "vat_rate": inputs.get("vat_rate", 0), "currency": quote.get("currency", "EUR")})
+    return available
 
 
 @app.delete("/api/quotes/{quote_id}")
@@ -2978,7 +3136,7 @@ def invoice_paths(invoice: dict[str, Any], invoice_id: str) -> tuple[Path, Path]
 
 
 def invoice_summary(invoice: dict[str, Any]) -> dict[str, Any]:
-    return {key: invoice.get(key) for key in ("id", "invoice_number", "source_quote_id", "source_quote_number", "invoice_date", "due_date", "status", "bill_to", "currency", "language", "calculation", "created_at", "created_by", "paid_at", "updated_at", "events", "invoice_pdf_version")}
+    return {key: invoice.get(key) for key in ("id", "invoice_number", "source_quote_id", "source_quote_number", "invoice_date", "due_date", "status", "bill_to", "currency", "language", "calculation", "vat_treatment", "vat_mention", "created_at", "created_by", "paid_at", "updated_at", "events", "invoice_pdf_version")}
 
 
 def read_invoice_file(record: dict[str, Any]) -> dict[str, Any] | None:
@@ -3066,6 +3224,10 @@ def migrate_quote_document(quote: dict[str, Any], current_settings: dict[str, An
         quote["app_settings"] = app_settings
         version = 4
         quote["quote_pdf_version"] = version
+    if version < 5:
+        # Version 5 adds the supported small-business VAT note to quote PDFs.
+        version = 5
+        quote["quote_pdf_version"] = version
     if version != QUOTE_PDF_VERSION:
         raise ValueError(f"Aucune migration de devis n’est définie depuis la version {version}.")
     return quote
@@ -3115,6 +3277,30 @@ def migrate_invoice_document(invoice: dict[str, Any], current_settings: dict[str
             app_settings["logo_url"] = configured_logo_url(current_settings)
             invoice["app_settings"] = app_settings
             version = 6
+            invoice["invoice_pdf_version"] = version
+        elif version < 7:
+            quote = invoice.get("quote_snapshot") if isinstance(invoice.get("quote_snapshot"), dict) else {}
+            quote_inputs = quote.get("inputs") if isinstance(quote.get("inputs"), dict) else {}
+            calculation = invoice.get("calculation") if isinstance(invoice.get("calculation"), dict) else {}
+            saved_vat_rate = quote_inputs.get("vat_rate", calculation.get("vat_rate"))
+            try:
+                is_zero_vat = saved_vat_rate is not None and float(saved_vat_rate) == 0
+            except (TypeError, ValueError):
+                is_zero_vat = False
+            if is_zero_vat and not str(invoice.get("vat_mention") or "").strip():
+                app_settings = invoice.get("app_settings") if isinstance(invoice.get("app_settings"), dict) else {}
+                vat_regime = str(app_settings.get("vat_regime") or "standard")
+                company_country = str(app_settings.get("company_country") or "")
+                if vat_regime in {"be_small_business", "fr_franchise_base"}:
+                    invoice["vat_mention"] = vat_regime_mention(company_country, vat_regime, invoice.get("invoice_date"), str(invoice.get("language") or "fr"))
+                elif invoice.get("vat_treatment"):
+                    invoice["vat_mention"] = invoice_zero_vat_mention(
+                        company_country, str(invoice.get("vat_treatment")),
+                        str(invoice.get("vat_mention_custom") or ""), invoice.get("invoice_date"), str(invoice.get("language") or "fr"),
+                    )
+                if not str(invoice.get("vat_mention") or "").strip():
+                    raise ValueError("Facture historique à 0 % sans motif de TVA enregistré : sa mise à jour automatique est bloquée pour éviter d’inventer une justification fiscale.")
+            version = 7
             invoice["invoice_pdf_version"] = version
         else:
             # Add the next explicit version step before raising INVOICE_PDF_VERSION.
@@ -3279,7 +3465,7 @@ def migrate_existing_documents() -> dict[str, Any]:
                     events = []
                     invoice["events"] = events
                 events.append({"at": now, "type": "document_migrated",
-                               "details": f"PDF de facture mis à jour de la version {previous_version} à {INVOICE_PDF_VERSION}; logo actuel du site appliqué, ancien PDF conservé."})
+                               "details": f"PDF de facture mis à jour de la version {previous_version} à {INVOICE_PDF_VERSION}; ancien PDF conservé."})
                 pdf_path.parent.mkdir(parents=True, exist_ok=True)
                 pdf_path.write_bytes(make_pdf(invoice, "invoice"))
                 json_path.write_text(json.dumps(invoice, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -3362,8 +3548,45 @@ def create_invoice_from_quote(quote_id: str, payload: dict[str, Any], request: R
             due_date = invoice_date + timedelta(days=payment_days)
         if due_date > invoice_date + timedelta(days=3650):
             raise HTTPException(status_code=422, detail="La date d’échéance doit se situer dans les dix prochaines années.")
-        for key in ("legal_name", "legal_address", "legal_vat_number", "invoice_title", "payment_iban", "logo_url", "contact_email", "contact_phone", "contact_website", "site_title", "page_title", "guest_link_days"):
+        for key in ("legal_name", "legal_address", "legal_vat_number", "company_country", "vat_regime", "invoice_title", "payment_iban", "logo_url", "contact_email", "contact_phone", "contact_website", "site_title", "page_title", "guest_link_days"):
             app_settings[key] = current_settings.get(key, app_settings.get(key, ""))
+        try:
+            quote_vat_rate = float(quote.get("inputs", {}).get("vat_rate", 0) or 0)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail="Le taux de TVA enregistré dans le devis est invalide.") from exc
+        if not math.isfinite(quote_vat_rate) or not 0 <= quote_vat_rate <= 1:
+            raise HTTPException(status_code=422, detail="Le taux de TVA enregistré dans le devis est invalide.")
+        company_country = str(current_settings.get("company_country", "BE"))
+        vat_regime = str(current_settings.get("vat_regime", "standard"))
+        if company_country not in {"BE", "FR", "OTHER"}:
+            raise HTTPException(status_code=422, detail="Choisissez le pays de résidence de l’entreprise dans Paramètres avant d’émettre une facture.")
+        vat_treatment = ""
+        vat_mention = ""
+        if vat_regime in {"be_small_business", "fr_franchise_base"}:
+            if quote_vat_rate > 0:
+                raise HTTPException(status_code=422, detail="Ce devis applique déjà de la TVA. Vérifiez ou recréez-le avant d’émettre une facture sous le régime de franchise.")
+            document_language = str(quote.get("language") or app_settings.get("language") or "fr")
+            vat_mention = vat_regime_mention(company_country, vat_regime, invoice_date, document_language)
+            if not vat_mention:
+                raise HTTPException(status_code=422, detail="Le pays et le régime de TVA de l’émetteur ne correspondent pas.")
+        elif quote_vat_rate == 0:
+            vat_treatment = str(payload.get("vat_treatment") or "").strip()
+            custom_mention = " ".join(str(payload.get("vat_mention_custom") or "").split())
+            allowed_treatments = {"reverse_charge", "other"}
+            if company_country in {"BE", "FR"}:
+                allowed_treatments |= {"intra_eu_goods", "export_goods", "non_eu_b2b_services"}
+            if vat_treatment not in allowed_treatments:
+                raise HTTPException(status_code=422, detail="Choisissez le motif légal qui justifie la TVA à 0 % sur cette facture.")
+            if vat_treatment in {"reverse_charge", "intra_eu_goods"}:
+                if not customer["vat_number"]:
+                    raise HTTPException(status_code=422, detail="Le numéro de TVA du client est requis pour ce traitement.")
+                if not str(current_settings.get("legal_vat_number") or "").strip():
+                    raise HTTPException(status_code=422, detail="Le numéro de TVA de l’émetteur doit être renseigné dans Paramètres pour ce traitement.")
+            if vat_treatment == "other" and (not custom_mention or len(custom_mention) > 500):
+                raise HTTPException(status_code=422, detail="Saisissez la mention légale correspondant à l’autre motif (1 à 500 caractères).")
+            vat_mention = invoice_zero_vat_mention(company_country, vat_treatment, custom_mention, invoice_date, str(quote.get("language") or app_settings.get("language") or "fr"))
+            if not vat_mention:
+                raise HTTPException(status_code=422, detail="Cette mention n’est pas disponible pour le pays de l’émetteur configuré.")
         try:
             seq = max(1, int(state.get("next_invoice_sequence", 1)))
         except (TypeError, ValueError):
@@ -3380,6 +3603,7 @@ def create_invoice_from_quote(quote_id: str, payload: dict[str, Any], request: R
                    "invoice_date": invoice_date.isoformat(), "due_date": due_date.isoformat(), "status": "unpaid",
                    "bill_to": customer, "quote_snapshot": quote, "app_settings": app_settings,
                    "currency": quote.get("currency", "EUR"), "exchange_rate": quote.get("exchange_rate", 1),
+                   "vat_treatment": vat_treatment, "vat_mention": vat_mention,
                    "language": quote.get("language", app_settings.get("language", "fr")), "created_by": request.state.user["username"],
                    "calculation": quote["calculation"], "created_at": now_iso(), "events": [],
                    "invoice_pdf_version": INVOICE_PDF_VERSION,
@@ -3893,6 +4117,13 @@ def stock_require_precision(value: Decimal, label: str, decimal_places: int) -> 
 
 def stock_number(value: Any, label: str, minimum: float = 0, maximum: float = 1_000_000_000) -> float:
     return float(stock_decimal(value, label, Decimal(str(minimum)), Decimal(str(maximum))))
+
+
+def stock_integer(value: Any, label: str, minimum: int = 0, maximum: int = 1_000_000_000) -> int:
+    number = stock_decimal(value, label, Decimal(minimum), Decimal(maximum))
+    if number != number.to_integral_value():
+        raise HTTPException(status_code=422, detail=f"Le champ {label} doit être un nombre entier.")
+    return int(number)
 
 
 def stock_document_allocations(lines: Any) -> dict[str, Decimal]:
@@ -4592,9 +4823,9 @@ def delete_stock_filament(item_id: str, request: Request) -> dict[str, bool]:
 def create_stock_material(payload: dict[str, Any], request: Request) -> dict[str, Any]:
     name = stock_text(payload.get("name"), "nom du matériel", 160, True)
     category = stock_text(payload.get("category"), "catégorie", 100) or None
-    quantity = stock_number(payload.get("quantity"), "quantité", 0, 1_000_000_000)
+    quantity = stock_integer(payload.get("quantity"), "quantité initiale", 0, 1_000_000_000)
     unit = stock_text(payload.get("unit"), "unité", 32) or "pièce"
-    minimum = stock_number(payload.get("minimum_quantity"), "seuil minimum", 0, 1_000_000_000)
+    minimum = stock_integer(payload.get("minimum_quantity"), "seuil minimum", 0, 1_000_000_000)
     cost = float(stock_require_precision(stock_decimal(payload.get("unit_cost_eur"), "prix unitaire", Decimal("0"), Decimal("1000000")), "prix unitaire", 2))
     location = stock_text(payload.get("location"), "emplacement", 120)
     sku = stock_text(payload.get("sku"), "référence", 120)
@@ -4627,7 +4858,7 @@ def update_stock_material(item_id: str, payload: dict[str, Any], request: Reques
     category = stock_text(payload.get("category"), "catégorie", 100) or None
     name = stock_text(payload.get("name"), "nom du matériel", 160, True)
     unit = stock_text(payload.get("unit"), "unité", 32) or "pièce"
-    minimum = stock_number(payload.get("minimum_quantity"), "seuil minimum", 0, 1_000_000_000)
+    minimum = stock_integer(payload.get("minimum_quantity"), "seuil minimum", 0, 1_000_000_000)
     cost = float(stock_require_precision(stock_decimal(payload.get("unit_cost_eur"), "prix unitaire", Decimal("0"), Decimal("1000000")), "prix unitaire", 2))
     location = stock_text(payload.get("location"), "emplacement", 120)
     sku = stock_text(payload.get("sku"), "référence", 120)
@@ -5075,17 +5306,47 @@ def print_filament_label(item_id: str, payload: dict[str, Any]) -> dict[str, Any
 
 
 @app.post("/api/stock/filaments/print-queue", status_code=202)
-def queue_stock_label_print(payload: dict[str, Any]) -> dict[str, Any]:
+def queue_stock_label_print(payload: dict[str, Any], request: Request) -> dict[str, Any]:
     item_ids = payload.get("ids")
     label_format = str(payload.get("format") or "")
+    request_id = str(payload.get("request_id") or "")
     if label_format not in {"qr", "description"}:
         raise HTTPException(status_code=422, detail="Choisissez une étiquette QR ou descriptive.")
+    if not re.fullmatch(r"[a-f0-9]{32}", request_id):
+        raise HTTPException(status_code=422, detail="Identifiant de file d’impression invalide.")
     if not isinstance(item_ids, list) or not item_ids or len(item_ids) > MAX_BULK_LABEL_PRINT:
         raise HTTPException(status_code=422, detail=f"Sélectionnez entre 1 et {MAX_BULK_LABEL_PRINT} bobines pour l’impression.")
     if any(not isinstance(item_id, str) or not re.fullmatch(r"[a-f0-9]{32}", item_id) for item_id in item_ids):
         raise HTTPException(status_code=422, detail="La sélection contient un identifiant de bobine invalide.")
     if len(set(item_ids)) != len(item_ids):
         raise HTTPException(status_code=422, detail="La sélection contient des identifiants en double.")
+
+    username = str(request.state.user.get("username") or "").strip().casefold()
+    if not username:
+        raise HTTPException(status_code=401, detail="Connexion requise.")
+    scope_key = hashlib.sha256(f"stock-label-print|{username}".encode("utf-8")).hexdigest()
+    request_fingerprint = hashlib.sha256(json.dumps(
+        {"ids": item_ids, "format": label_format}, ensure_ascii=False,
+        sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")).hexdigest()
+
+    # Look up the durable key before revalidating stock or printer settings. A
+    # lost HTTP response must resume the original batch even if settings changed
+    # or the selected stock was edited after the worker started.
+    try:
+        existing_job = find_idempotent_background_job(
+            "stock-label-print", scope_key, request_id, request_fingerprint,
+        )
+    except IdempotencyConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except IdempotencyExpired as exc:
+        raise HTTPException(status_code=410, detail=str(exc)) from exc
+    except Exception as exc:
+        LOGGER.exception("Lecture de l’idempotence de la file d’impression impossible")
+        raise HTTPException(status_code=503, detail="La file Redis est indisponible; réessayez avec le même identifiant de requête.") from exc
+    if existing_job:
+        return {"status": "queued", "job_id": existing_job.id, "total": len(item_ids),
+                "format": label_format, "reused": True}
 
     settings = read_state(include_documents=False).get("app_settings", {})
     label_kind = "round" if label_format == "qr" else "description"
@@ -5104,14 +5365,22 @@ def queue_stock_label_print(payload: dict[str, Any]) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="Une ou plusieurs bobines sélectionnées sont introuvables.")
 
     try:
-        job, _ = enqueue_background_task(
+        job, already_active = enqueue_idempotent_background_task(
             "app.tasks.print_stock_labels_task", "stock-label-print", 3600,
-            unique_key=uuid4().hex, task_args=(item_ids, label_format),
+            scope_key=scope_key, request_id=request_id, fingerprint=request_fingerprint,
+            task_args=(item_ids, label_format),
         )
+    except IdempotencyConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except IdempotencyExpired as exc:
+        raise HTTPException(status_code=410, detail=str(exc)) from exc
+    except IdempotencyPending as exc:
+        raise HTTPException(status_code=503, detail="La mise en file est en cours; réessayez avec le même identifiant.") from exc
     except Exception as exc:
         LOGGER.exception("Mise en file de l’impression d’étiquettes impossible")
-        raise HTTPException(status_code=503, detail="La file du worker est indisponible; impression non lancée.") from exc
-    return {"status": "queued", "job_id": job.id, "total": len(item_ids), "format": label_format}
+        raise HTTPException(status_code=503, detail="La file du worker est indisponible; réessayez avec le même identifiant de requête.") from exc
+    return {"status": "queued", "job_id": job.id, "total": len(item_ids), "format": label_format,
+            "reused": bool(already_active)}
 
 
 @app.get("/api/stock/print-jobs/{job_id}")
