@@ -12,6 +12,7 @@ Les images suivent le versionnage sémantique. Les notes de chaque version sont 
 ### Amélioré
 
 - Les accents français sont rendus avec une police Unicode; le texte long est réduit puis tronqué proprement pour tenir sur l’étiquette. Le favicon du site apparaît sur l’étiquette quand il est configuré, avec l’icône RADIS par défaut.
+- Le code-barres Code 128 17 × 54 mm utilise davantage la largeur, tout en gardant sa zone de silence; le favicon est agrandi et la légende imprimée supprimée.
 
 ### Corrigé
 
