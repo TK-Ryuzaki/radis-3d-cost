@@ -2,6 +2,17 @@
 
 Les images suivent le versionnage sémantique. Les notes de chaque version sont reprises dans une Release GitHub et restent consignées ici.
 
+## [0.6.11] - 2026-12-08
+
+### Ajouté
+
+- La sélection de bobines peut envoyer jusqu’à 200 étiquettes QR ou descriptives à la file du worker, une par une, avec une progression visible dans Stock et dans le suivi des tâches.
+
+### Amélioré
+
+- Quand l’imprimante correspondant au format est configurée, le tableau des bobines garde le bouton d’impression et masque le lien PDF de ce même format.
+- En cas d’erreur, la file s’arrête et conserve les bobines restantes sélectionnées. Une étiquette à l’état incertain n’est pas relancée automatiquement; l’état de la file indique l’acceptation par le service d’impression, pas la sortie physique.
+
 ## [0.6.10] - 2026-12-08
 
 ### Amélioré

@@ -74,3 +74,12 @@ def export_stock_task(job_id: str, active_key: str, export_id: str, export_forma
         return process_stock_export(export_id, export_format, job_id)
     finally:
         release_active_job(active_key, job_id)
+
+
+def print_stock_labels_task(job_id: str, active_key: str, filament_ids: list[str], label_format: str) -> dict[str, object]:
+    from .main import process_stock_label_print
+
+    try:
+        return process_stock_label_print(filament_ids, label_format, job_id)
+    finally:
+        release_active_job(active_key, job_id)
