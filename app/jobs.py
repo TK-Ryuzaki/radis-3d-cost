@@ -42,6 +42,7 @@ BACKGROUND_TASKS: dict[str, dict[str, object]] = {
     "document-email": {"task_path": "app.tasks.send_document_email_task", "label": "Envoi d’un devis ou d’une facture", "timeout": 300},
     "stock-import": {"task_path": "app.tasks.import_stock_task", "label": "Import du stock de filaments", "timeout": 1800},
     "stock-export": {"task_path": "app.tasks.export_stock_task", "label": "Export du stock de filaments", "timeout": 1800},
+    "stock-label-print": {"task_path": "app.tasks.print_stock_labels_task", "label": "Impression d’étiquettes de stock", "timeout": 3600},
 }
 
 
@@ -324,7 +325,8 @@ def _result_summary(result: object) -> dict[str, object] | None:
     summary: dict[str, object] = {}
     for key in ("status", "catalog_count", "candidate_count", "rate_limited_count", "retry_after_seconds", "updated_quote_count", "updated_invoice_count",
                 "blocked_invoice_count", "quote_pdf_version", "invoice_pdf_version",
-                "imported", "duplicates", "renumbered_lots", "skipped_unavailable", "filename"):
+                "imported", "duplicates", "renumbered_lots", "skipped_unavailable", "filename",
+                "accepted", "total", "remaining", "uncertain"):
         value = result.get(key)
         if isinstance(value, (str, int, float, bool)):
             summary[key] = value

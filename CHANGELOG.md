@@ -6,11 +6,14 @@ Les images suivent le versionnage sémantique. Les notes de chaque version sont 
 
 ### Ajouté
 
+- La sélection de bobines peut maintenant envoyer jusqu’à 200 étiquettes QR ou descriptives à la file du worker, une par une, avec une progression visible dans Stock et dans le suivi des tâches.
 - Les paramètres Brother QL proposent un test d’impression séparé pour le QR rond et l’étiquette descriptive 17 × 54 mm. Le test utilise l’adresse et le modèle saisis, imprime un exemple fictif et ne sauvegarde pas les réglages.
 - L’étiquette 17 × 54 mm utilise maintenant un code-barres Code 128 qui remplace la ligne d’ID minuscule. Un scanner configuré pour envoyer Entrée peut le lire dans la recherche Stock et ouvrir la fiche de la bobine.
 
 ### Amélioré
 
+- Quand l’imprimante correspondant au format est configurée, le tableau des bobines affiche son bouton d’impression et masque le lien PDF de ce même format.
+- Les impressions groupées s’arrêtent sur la première erreur et conservent les bobines restantes sélectionnées; une étiquette à l’état incertain n’est jamais relancée automatiquement.
 - Les accents français sont rendus avec une police Unicode; le texte long est réduit puis tronqué proprement pour tenir sur l’étiquette. Le favicon du site apparaît sur l’étiquette quand il est configuré, avec l’icône RADIS par défaut.
 - Le code-barres Code 128 17 × 54 mm utilise davantage la largeur, tout en gardant sa zone de silence; le favicon est agrandi et la légende imprimée supprimée.
 

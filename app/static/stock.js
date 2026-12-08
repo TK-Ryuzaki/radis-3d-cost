@@ -4,6 +4,9 @@ let pendingImportFile = null;
 let editingStock = null;
 let resetFilamentSearchAfterScan = false;
 const selectedFilaments = new Set();
+let filamentPrintQueueRunning=false;
+let filamentDirectPrintRunning=false;
+const MAX_FILAMENT_PRINT_QUEUE=200;
 const stockPageSize=25;
 let filamentPage=1,materialPage=1,historyPage=1;
 const tr = (fr, en) => inventory.language === 'en' ? en : fr;
@@ -15,6 +18,8 @@ function localizedStockError(message){
   if(duplicate)return `Lot / ID “${duplicate[1]}” is already in use. Choose another or leave the field blank to generate one.`;
   const bulkLimit=message.match(/^Sélectionnez entre 1 et ([\d ]+) bobines\.$/);
   if(bulkLimit)return `Select between 1 and ${bulkLimit[1]} spools.`;
+  const printLimit=message.match(/^Sélectionnez entre 1 et ([\d ]+) bobines pour l’impression\.$/);
+  if(printLimit)return `Select between 1 and ${printLimit[1]} spools to print.`;
   const translations={
     'Ce Lot / ID de bobine est déjà utilisé.':'This spool Lot / ID is already in use.',
     'Impossible de générer un identifiant de bobine unique.':'Could not generate a unique spool ID.',
@@ -26,7 +31,7 @@ function localizedStockError(message){
     'Nom de fichier invalide.':'Invalid filename.','Devise d’import non prise en charge.':'Import currency is not supported.',
     'Le fichier dépasse la limite de 10 Mo.':'The file exceeds the 10 MB limit.','Formats disponibles : radis, spoolman ou inventree.':'Available formats: RADIS, Spoolman or InvenTree.',
     'L’imprimante doit être sur une adresse IPv4 privée.':'The printer must use a private IPv4 address.','L’adresse de l’imprimante doit être une IPv4 privée.':'The printer address must be a private IPv4 address.','Modèle ou format d’étiquette non pris en charge.':'Unsupported printer model or label format.','Connexion à l’imprimante impossible sur le port TCP 9100.':'Could not connect to the printer on TCP port 9100.','Service d’impression indisponible. Vérifiez que le service Brother est démarré dans Docker.':'Printing service is unavailable. Check that the Brother service is running in Docker.',
-    'Configurez et activez l’imprimante Brother dans Paramètres.':'Configure and enable the Brother printer in Settings.','Configurez et activez l’imprimante QR dans Paramètres.':'Configure and enable the QR printer in Settings.','Configurez et activez l’imprimante descriptive dans Paramètres.':'Configure and enable the description printer in Settings.','Configurez d’abord le domaine HTTPS public pour créer une étiquette QR utilisable.':'Set the public HTTPS domain first to create a usable QR label.','L’imprimante n’a pas accepté l’étiquette.':'The printer did not accept the label.',
+    'Configurez et activez l’imprimante Brother dans Paramètres.':'Configure and enable the Brother printer in Settings.','Configurez et activez l’imprimante QR dans Paramètres.':'Configure and enable the QR printer in Settings.','Configurez et activez l’imprimante descriptive dans Paramètres.':'Configure and enable the description printer in Settings.','Configurez d’abord le domaine HTTPS public pour créer une étiquette QR utilisable.':'Set the public HTTPS domain first to create a usable QR label.','L’imprimante n’a pas accepté l’étiquette.':'The printer did not accept the label.','La file du worker est indisponible; impression non lancée.':'The worker queue is unavailable; printing was not started.','Erreur inattendue pendant l’impression; vérifiez l’imprimante avant de relancer.':'Unexpected printing error; check the printer before trying again.',
     'Bobine introuvable.':'Spool not found.','Matériel introuvable.':'Item not found.','Type de stock inconnu.':'Unknown stock type.',
     'Type de mouvement non pris en charge.':'Unsupported stock movement type.','L’ajustement doit être différent de zéro.':'The adjustment must not be zero.',
     'Créez une ligne par bobine pour suivre séparément son lot, son poids et son prix d’achat.':'Create one row per spool to track its lot, weight and purchase price separately.',
@@ -71,6 +76,7 @@ function translateStock() {
     'Catégories':'Categories','Supprimer une catégorie laisse les matériels concernés sans catégorie.':'Deleting a category leaves its items uncategorized.','Nouvelle catégorie':'New category','Ajouter une catégorie':'Add category',
     'Matériels et consommables':'Materials and consumables','Rechercher un matériel':'Search materials','Matériel':'Item','Stock':'Stock','Seuil':'Threshold','Prix / unité':'Price / unit',
     'Historique de stock':'Stock history','Filtrez les mouvements par élément, catégorie de stock et type de mouvement.':'Filter movements by stock item and movement type.','Rechercher':'Search','Type d’élément':'Item type','Mouvement':'Movement','Date':'Date','Élément':'Item','Quantité':'Quantity','Référence':'Reference','Réf. fabricant':'Manufacturer reference','Réf. fabricant / SKU':'Manufacturer reference / SKU','SKU':'SKU','Auteur':'User',
+    'File d’impression':'Print queue','Masquer':'Dismiss','La progression indique les instructions acceptées par le service d’impression; l’imprimante ne confirme pas la sortie physique des étiquettes.':'Progress shows print instructions accepted by the print service; the printer does not confirm physical label output.',
     'Filament':'Filament','Achat':'Purchase','Consommation':'Consumption','Ajustement':'Adjustment','Projet par RADIS Laboratory':'Project by RADIS Laboratory','Les tarifs catalogues restent des estimations; vérifiez le prix final auprès du fournisseur.':'Catalogue prices are estimates; verify the final price with the supplier.',
     'Enregistrer':'Save','Modifier les détails':'Edit details','Détails':'Details','Renommer':'Rename','Correction':'Adjust','Supprimer':'Delete','Sortie':'Consume','Sélectionner…':'Select…','Matériel ajouté.':'Item added.','Bobine ajoutée.':'Spool added.','Le SKU enregistré sert de référence fabricant.':'The saved SKU is used as the manufacturer reference.','Fermer':'Close',
     'Lot / ID source':'Source Lot / ID','Modifier le stock':'Edit stock','Modifier la bobine':'Edit spool','Modifier le matériel':'Edit item','Enregistrer les modifications':'Save changes','Annuler':'Cancel','Poids restant (g)':'Remaining weight (g)','Catégorie':'Category','Quantité':'Quantity','Seuil minimum':'Minimum threshold','Prix unitaire (€)':'Unit price (€)','Sans catégorie':'Uncategorized','Le poids restant ne peut pas dépasser le poids initial.':'Remaining weight cannot exceed initial weight.'
@@ -85,7 +91,7 @@ function translateStock() {
   }
   const placeholders = {'Rechercher ou saisir un filament':'Search for or enter a filament','Étagère A · bac 2':'Shelf A · bin 2','Marque, matière, couleur, lot…':'Brand, material, color, lot…'};
   document.querySelectorAll('input[placeholder]').forEach(input => {const original=input.dataset.stockFrPlaceholder||input.placeholder;input.dataset.stockFrPlaceholder=original;if(placeholders[original])input.placeholder=placeholders[original];});
-  const attributes={'Étagère A · bac 2':'Shelf A · bin 2','Marque, matière, couleur, lot…':'Brand, material, color, lot…','Fermer':'Close','Logo':'Logo'};
+  const attributes={'Étagère A · bac 2':'Shelf A · bin 2','Marque, matière, couleur, lot…':'Brand, material, color, lot…','Fermer':'Close','Logo':'Logo','Progression de l’impression':'Print progress'};
   for(const node of document.querySelectorAll('[title],[aria-label],[alt]'))for(const attribute of ['title','aria-label','alt'])if(node.hasAttribute(attribute)){const original=node.getAttribute(attribute);if(attributes[original])node.setAttribute(attribute,attributes[original]);}
 }
 
@@ -132,12 +138,18 @@ function renderFilamentSelection(pageItems){
   $('filament-selected-count').textContent=tr(`${count} bobine(s) sélectionnée(s).`,`${count} spool(s) selected.`);
   $('filament-clear-selection').textContent=tr('Effacer la sélection','Clear selection');
   $('filament-delete-selected').textContent=tr(`Supprimer la sélection (${count})`,`Delete selected (${count})`);
-  $('filament-delete-selected').disabled=count===0;
+  $('filament-delete-selected').disabled=count===0||filamentPrintQueueRunning;
+  $('filament-clear-selection').disabled=filamentPrintQueueRunning;
+  const qrButton=$('filament-print-selected-qr'),descriptionButton=$('filament-print-selected-description');
+  qrButton.hidden=!inventory.label_printer?.qr_enabled;qrButton.textContent=tr(`Imprimer les QR (${count})`,`Print QR labels (${count})`);qrButton.disabled=count===0||filamentPrintQueueRunning||filamentDirectPrintRunning;
+  descriptionButton.hidden=!inventory.label_printer?.description_enabled;descriptionButton.textContent=tr(`Imprimer les descriptifs (${count})`,`Print descriptions (${count})`);descriptionButton.disabled=count===0||filamentPrintQueueRunning||filamentDirectPrintRunning;
   const selectedOnPage=pageItems.filter(item=>selectedFilaments.has(item.id)).length;
   selectPage.checked=pageItems.length>0&&selectedOnPage===pageItems.length;
   selectPage.indeterminate=selectedOnPage>0&&selectedOnPage<pageItems.length;
-  selectPage.disabled=pageItems.length===0;
+  selectPage.disabled=pageItems.length===0||filamentPrintQueueRunning;
   selectPage.setAttribute('aria-label',tr('Sélectionner toutes les bobines de la page','Select all spools on this page'));
+  for(const button of document.querySelectorAll('.stock-print-direct'))button.disabled=filamentPrintQueueRunning||filamentDirectPrintRunning;
+  for(const button of document.querySelectorAll('.stock-print-delete'))button.disabled=filamentPrintQueueRunning;
 }
 function addEditorField(host,key,label,value,{type='text',step='',min='',max='',required=false,wide=false,options=null}={}){
   const wrapper=document.createElement('label');if(wide)wrapper.className='stock-wide';wrapper.append(document.createTextNode(label));
@@ -263,7 +275,7 @@ function renderFilaments() {
   for(const item of pageItems){
     const row=document.createElement('tr');
     const nameCell=document.createElement('td');const nameWrap=document.createElement('span');nameWrap.className='stock-spool-label';
-    const checkbox=document.createElement('input');checkbox.type='checkbox';checkbox.className='stock-spool-select';checkbox.checked=selectedFilaments.has(item.id);
+    const checkbox=document.createElement('input');checkbox.type='checkbox';checkbox.className='stock-spool-select';checkbox.checked=selectedFilaments.has(item.id);checkbox.dataset.spoolId=item.id;checkbox.disabled=filamentPrintQueueRunning;
     const spoolLabel=[item.brand,item.material,item.color,item.sku].filter(Boolean).join(' · ');
     checkbox.setAttribute('aria-label',tr(`Sélectionner la bobine ${spoolLabel}`,`Select spool ${spoolLabel}`));
     checkbox.onchange=()=>{if(checkbox.checked)selectedFilaments.add(item.id);else selectedFilaments.delete(item.id);renderFilaments();};
@@ -273,21 +285,23 @@ function renderFilaments() {
     const actions=document.createElement('td');actions.className='stock-actions';
     const edit=makeButton(tr('Détails','Details'));edit.onclick=()=>openStockEditor('filament',item);
     const consume=makeButton(tr('Sortie','Consume'));consume.onclick=async()=>{const amount=promptStockNumber(tr('Poids consommé en grammes :','Consumed weight in grams:'),'0');if(amount===null||amount===undefined)return;try{await api(`/api/stock/filament/${item.id}/movement`,'POST',{type:'consume',quantity:amount,details:tr('Sortie manuelle','Manual use')});setStatus(tr('Stock déduit.','Stock consumed.'));await loadStock();}catch(error){setStatus(error.message,true);}};
-    const qr=document.createElement('a');qr.href=`/api/stock/filaments/${item.id}/label.pdf?format=qr`;qr.textContent='QR 24 mm';qr.className='history-link';qr.target='_blank';
-    const label=document.createElement('a');label.href=`/api/stock/filaments/${item.id}/label.pdf?format=description`;label.textContent='54 × 17 mm';label.className='history-link';label.target='_blank';
-    const directPrintButtons=[];
+    const outputButtons=[];
     if(inventory.label_printer?.qr_enabled){
-      const printQr=makeButton(tr('Imprimer QR','Print QR'),'history-link');
-      printQr.onclick=async()=>{printQr.disabled=true;try{await api(`/api/stock/filaments/${item.id}/print-label`,'POST',{format:'qr'});setStatus(tr('Instructions envoyées. L’imprimante ne fournit pas de confirmation d’impression.','Print instructions sent. The printer does not report when physical printing is complete.'));}catch(error){setStatus(error.message,true);}finally{printQr.disabled=false;}};
-      directPrintButtons.push(printQr);
+      const printQr=makeButton(tr('Imprimer QR','Print QR'),'history-link stock-print-direct');
+      printQr.onclick=async()=>{if(filamentPrintQueueRunning||filamentDirectPrintRunning)return;filamentDirectPrintRunning=true;printQr.disabled=true;renderFilamentSelection(pageItems);try{await api(`/api/stock/filaments/${item.id}/print-label`,'POST',{format:'qr'});setStatus(tr('Instructions envoyées. L’imprimante ne fournit pas de confirmation d’impression.','Print instructions sent. The printer does not report when physical printing is complete.'));}catch(error){setStatus(error.message,true);}finally{filamentDirectPrintRunning=false;renderFilamentSelection(inventory.filaments.filter(filamentMatches).slice((filamentPage-1)*stockPageSize,filamentPage*stockPageSize));}};
+      outputButtons.push(printQr);
+    }else{
+      const qr=document.createElement('a');qr.href=`/api/stock/filaments/${item.id}/label.pdf?format=qr`;qr.textContent='QR 24 mm';qr.className='history-link';qr.target='_blank';outputButtons.push(qr);
     }
     if(inventory.label_printer?.description_enabled){
-      const printDescription=makeButton(tr('Imprimer descriptif','Print details'),'history-link');
-      printDescription.onclick=async()=>{printDescription.disabled=true;try{await api(`/api/stock/filaments/${item.id}/print-label`,'POST',{format:'description'});setStatus(tr('Instructions envoyées. L’imprimante ne fournit pas de confirmation d’impression.','Print instructions sent. The printer does not report when physical printing is complete.'));}catch(error){setStatus(error.message,true);}finally{printDescription.disabled=false;}};
-      directPrintButtons.push(printDescription);
+      const printDescription=makeButton(tr('Imprimer descriptif','Print details'),'history-link stock-print-direct');
+      printDescription.onclick=async()=>{if(filamentPrintQueueRunning||filamentDirectPrintRunning)return;filamentDirectPrintRunning=true;printDescription.disabled=true;renderFilamentSelection(pageItems);try{await api(`/api/stock/filaments/${item.id}/print-label`,'POST',{format:'description'});setStatus(tr('Instructions envoyées. L’imprimante ne fournit pas de confirmation d’impression.','Print instructions sent. The printer does not report when physical printing is complete.'));}catch(error){setStatus(error.message,true);}finally{filamentDirectPrintRunning=false;renderFilamentSelection(inventory.filaments.filter(filamentMatches).slice((filamentPage-1)*stockPageSize,filamentPage*stockPageSize));}};
+      outputButtons.push(printDescription);
+    }else{
+      const label=document.createElement('a');label.href=`/api/stock/filaments/${item.id}/label.pdf?format=description`;label.textContent='54 × 17 mm';label.className='history-link';label.target='_blank';outputButtons.push(label);
     }
-    const del=makeButton(tr('Supprimer','Delete'),'history-link history-delete');del.onclick=async()=>{if(!confirm(tr('Supprimer cette bobine ?','Delete this spool?')))return;try{await api(`/api/stock/filaments/${item.id}`,'DELETE');await loadStock();}catch(error){setStatus(error.message,true);}};
-    actions.append(edit,consume,qr,label,...directPrintButtons,del);row.append(actions);host.append(row);
+    const del=makeButton(tr('Supprimer','Delete'),'history-link history-delete stock-print-delete');del.disabled=filamentPrintQueueRunning;del.onclick=async()=>{if(!confirm(tr('Supprimer cette bobine ?','Delete this spool?')))return;try{await api(`/api/stock/filaments/${item.id}`,'DELETE');await loadStock();}catch(error){setStatus(error.message,true);}};
+    actions.append(edit,consume,...outputButtons,del);row.append(actions);host.append(row);
   }
   renderFilamentSelection(pageItems);
 }
@@ -304,6 +318,91 @@ async function deleteSelectedFilaments(){
   }catch(error){setStatus(error.message,true);}
   finally{button.disabled=selectedFilaments.size===0;}
 }
+
+function showFilamentPrintQueue(format,total){
+  const panel=$('filament-print-queue');panel.hidden=false;panel.classList.remove('hidden');
+  $('filament-print-queue-title').textContent=format==='qr'?tr('File d’impression · QR','Print queue · QR'):tr('File d’impression · descriptifs','Print queue · descriptions');
+  const progress=$('filament-print-queue-progress');progress.max=Math.max(1,total);progress.value=0;
+  progress.setAttribute('aria-valuetext',tr(`0 sur ${total} instruction(s) transmises`,`0 of ${total} print instruction(s) sent`));
+  $('filament-print-queue-count').textContent=`0 / ${total}`;
+  $('filament-print-queue-status').textContent=tr('Préparation de la file dans le worker…','Preparing the worker queue…');
+  $('filament-print-queue-dismiss').hidden=true;
+}
+
+function updateFilamentPrintProgress(ids,total,accepted){
+  const sent=Math.min(total,Math.max(0,Number(accepted)||0));
+  const progress=$('filament-print-queue-progress');progress.max=Math.max(1,total);progress.value=sent;
+  progress.setAttribute('aria-valuetext',tr(`${sent} sur ${total} instruction(s) transmises`,`${sent} of ${total} print instruction(s) sent`));
+  $('filament-print-queue-count').textContent=`${sent} / ${total}`;
+  for(const id of ids.slice(0,sent))selectedFilaments.delete(id);
+  for(const checkbox of document.querySelectorAll('.stock-spool-select'))checkbox.checked=selectedFilaments.has(checkbox.dataset.spoolId);
+  const pageItems=inventory.filaments.filter(filamentMatches).slice((filamentPage-1)*stockPageSize,filamentPage*stockPageSize);
+  renderFilamentSelection(pageItems);
+  return sent;
+}
+
+function finalFormatLabel(format){return format==='qr'?tr('QR','QR'):tr('descriptif','description');}
+
+async function waitForFilamentPrintJob(jobId,ids,format){
+  const total=ids.length;let accepted=0;const timeoutAt=Date.now()+3*60*60*1000;
+  while(Date.now()<timeoutAt){
+    let response,state;
+    try{
+      response=await fetch(`/api/stock/print-jobs/${encodeURIComponent(jobId)}`,{cache:'no-store'});
+      state=await response.json();
+      if(!response.ok){
+        if(response.status>=500){$('filament-print-queue-status').textContent=tr('Suivi temporairement indisponible; la file continue dans le worker…','Status check temporarily unavailable; the worker queue is still running…');await new Promise(resolve=>setTimeout(resolve,2500));continue;}
+        throw new Error(state.detail||tr('Impossible de suivre la file d’impression.','Could not follow the print queue.'));
+      }
+    }catch(error){
+      if(error instanceof TypeError){$('filament-print-queue-status').textContent=tr('Connexion au worker interrompue; nouvelle vérification…','Connection to the worker was interrupted; checking again…');await new Promise(resolve=>setTimeout(resolve,2500));continue;}
+      throw error;
+    }
+    const progress=state.progress||{},result=state.result||{};
+    accepted=updateFilamentPrintProgress(ids,total,Math.max(accepted,Number(result.accepted??progress.completed??0)));
+    if(['failed','stopped','canceled'].includes(state.status)){
+      const detail=state.error||tr('La tâche du worker a échoué. Vérifiez l’imprimante avant de relancer.','The worker task failed. Check the printer before trying again.');
+      $('filament-print-queue-status').textContent=tr(`${accepted}/${total} étiquette(s) transmise(s). ${localizedStockError(detail)} Les étiquettes restantes sont toujours sélectionnées.`,`${accepted}/${total} label(s) sent. ${localizedStockError(detail)} Remaining labels are still selected.`).trim();
+      break;
+    }
+    if(state.status==='finished'){
+      const finalAccepted=updateFilamentPrintProgress(ids,total,Math.max(accepted,Number(result.accepted)||0));
+      if(result.status==='finished'){
+        $('filament-print-queue-status').textContent=tr(`${finalAccepted} étiquette(s) transmise(s) au service d’impression.`,` ${finalAccepted} label(s) handed to the print service.`).trim();
+      }else{
+        const detail=result.error?localizedStockError(result.error):tr('La file s’est arrêtée avant la fin.','The queue stopped before completing.');
+        const uncertain=result.uncertain?tr('La dernière étiquette a un état incertain; vérifiez l’imprimante avant de la renvoyer.','The last label has an uncertain status; check the printer before resending it.'):'';
+        $('filament-print-queue-status').textContent=tr(`${finalAccepted}/${total} étiquette(s) transmise(s). ${detail} ${uncertain} Les étiquettes restantes sont toujours sélectionnées.`,`${finalAccepted}/${total} label(s) sent. ${detail} ${uncertain} Remaining labels are still selected.`).trim();
+      }
+      break;
+    }
+    const waiting=['queued','deferred','scheduled'].includes(state.status);
+    $('filament-print-queue-status').textContent=waiting
+      ?tr('En attente dans la file du worker…','Waiting in the worker queue…')
+      :tr(`Impression en cours · ${finalFormatLabel(format)} · ${accepted}/${total} transmise(s)…`,`Printing · ${finalFormatLabel(format)} · ${accepted}/${total} sent…`);
+    await new Promise(resolve=>setTimeout(resolve,waiting?4000:1500));
+  }
+  if(Date.now()>=timeoutAt)$('filament-print-queue-status').textContent=tr('Le suivi dépasse le délai d’attente; la tâche reste visible dans Paramètres → Système → Tâches en arrière-plan.','Status polling timed out; the task remains visible in Settings → System → Background tasks.');
+  $('filament-print-queue-dismiss').hidden=false;
+}
+
+async function printSelectedFilaments(format){
+  if(filamentPrintQueueRunning)return;
+  const ids=inventory.filaments.filter(item=>selectedFilaments.has(item.id)).map(item=>item.id);
+  if(!ids.length)return;
+  if(ids.length>MAX_FILAMENT_PRINT_QUEUE){setStatus(tr(`La file accepte au maximum ${MAX_FILAMENT_PRINT_QUEUE} bobines à la fois.`,`The queue accepts up to ${MAX_FILAMENT_PRINT_QUEUE} spools at a time.`),true);return;}
+  filamentPrintQueueRunning=true;showFilamentPrintQueue(format,ids.length);renderFilaments();
+  try{
+    const queued=await api('/api/stock/filaments/print-queue','POST',{ids,format});
+    await waitForFilamentPrintJob(queued.job_id,ids,format);
+  }catch(error){
+    $('filament-print-queue-status').textContent=localizedStockError(error.message);$('filament-print-queue-dismiss').hidden=false;
+    setStatus(localizedStockError(error.message),true);
+  }finally{
+    filamentPrintQueueRunning=false;renderFilaments();
+  }
+}
+
 async function saveStockEditor(event){
   event.preventDefault();if(!editingStock)return;
   const {type,item}=editingStock,payload={};
@@ -436,6 +535,9 @@ function wireForms() {
   $('filament-select-page').addEventListener('change',event=>{const pageItems=inventory.filaments.filter(filamentMatches).slice((filamentPage-1)*stockPageSize,filamentPage*stockPageSize);for(const item of pageItems){if(event.target.checked)selectedFilaments.add(item.id);else selectedFilaments.delete(item.id);}renderFilaments();});
   $('filament-clear-selection').addEventListener('click',()=>{selectedFilaments.clear();renderFilaments();});
   $('filament-delete-selected').addEventListener('click',deleteSelectedFilaments);
+  $('filament-print-selected-qr').addEventListener('click',()=>printSelectedFilaments('qr'));
+  $('filament-print-selected-description').addEventListener('click',()=>printSelectedFilaments('description'));
+  $('filament-print-queue-dismiss').addEventListener('click',()=>{$('filament-print-queue').hidden=true;$('filament-print-queue').classList.add('hidden');});
   for(const id of ['material-search','material-category-filter','material-location-filter'])$(id).addEventListener(id==='material-search'?'input':'change',()=>{materialPage=1;renderMaterials();});
   for(const id of ['history-search','history-item-filter','history-movement-filter'])$(id).addEventListener(id==='history-search'?'input':'change',()=>{historyPage=1;renderMovements();});
   $('filament-product').addEventListener('change',selectCatalogProduct);

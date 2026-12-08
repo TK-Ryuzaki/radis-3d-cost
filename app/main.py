@@ -80,6 +80,7 @@ MAX_IMAGE_UPLOAD_BYTES = 5 * 1024 * 1024
 MAX_MACHINE_INVOICE_BYTES = 10 * 1024 * 1024
 MAX_STOCK_IMPORT_BYTES = 10 * 1024 * 1024
 MAX_BULK_STOCK_DELETE = 5_000
+MAX_BULK_LABEL_PRINT = 200
 MAX_IMAGE_OUTPUT_BYTES = 2 * 1024 * 1024
 MAX_IMAGE_PIXELS = 24_000_000
 INVOICE_PDF_VERSION = 6
@@ -4999,6 +5000,56 @@ def send_direct_label_to_printer(image: Image.Image, media: str, printer_ip: str
         raise HTTPException(status_code=502, detail="L’imprimante n’a pas accepté l’étiquette.")
 
 
+def process_stock_label_print(item_ids: list[str], label_format: str, job_id: str = "") -> dict[str, Any]:
+    """Send a stock-label batch sequentially and expose accepted-label progress."""
+    total = len(item_ids)
+    settings = read_state(include_documents=False).get("app_settings", {})
+    label_kind = "round" if label_format == "qr" else "description"
+    enabled_key = f"stock_{label_kind}_printer_enabled"
+    ip_key = f"stock_{label_kind}_printer_ip"
+    if not settings.get(enabled_key) or not settings.get(ip_key):
+        destination = "l’imprimante QR" if label_format == "qr" else "l’imprimante descriptive"
+        return {"status": "failed", "accepted": 0, "total": total, "remaining": total,
+                "error": f"Configurez et activez {destination} dans Paramètres."}
+    if label_format == "qr" and not str(settings.get("public_base_url") or "").strip():
+        return {"status": "failed", "accepted": 0, "total": total, "remaining": total,
+                "error": "Configurez d’abord le domaine HTTPS public pour créer une étiquette QR utilisable."}
+
+    with connect_database() as connection:
+        rows = connection.execute(
+            "SELECT id,brand,material,color,sku,remaining_weight_g,location,lot_code "
+            "FROM radis_stock_filaments WHERE id=ANY(%s::text[]) AND archived_at IS NULL",
+            (item_ids,),
+        ).fetchall()
+    rows_by_id = {str(row[0]): row for row in rows}
+    missing = [item_id for item_id in item_ids if item_id not in rows_by_id]
+    if missing:
+        return {"status": "failed", "accepted": 0, "total": total, "remaining": total,
+                "error": "Une ou plusieurs bobines sélectionnées sont introuvables."}
+
+    update_job_progress(job_id, "printing", 0, total)
+    accepted = 0
+    model_key = f"stock_{label_kind}_printer_model"
+    for item_id in item_ids:
+        try:
+            image, media = direct_filament_label_image(rows_by_id[item_id], settings, label_format)
+            send_direct_label_to_printer(image, media, settings[ip_key], settings.get(model_key, "QL-820NWB"))
+        except HTTPException as exc:
+            uncertain = exc.status_code == 503
+            status = "uncertain" if uncertain else ("partial" if accepted else "failed")
+            return {"status": status, "accepted": accepted, "total": total,
+                    "remaining": total - accepted, "uncertain": uncertain, "error": exc.detail}
+        except Exception:
+            LOGGER.exception("Impression groupée interrompue pour une bobine")
+            return {"status": "partial" if accepted else "failed", "accepted": accepted,
+                    "total": total, "remaining": total - accepted,
+                    "error": "Erreur inattendue pendant l’impression; vérifiez l’imprimante avant de relancer."}
+        accepted += 1
+        update_job_progress(job_id, "printing", accepted, total)
+
+    return {"status": "finished", "accepted": accepted, "total": total, "remaining": 0}
+
+
 @app.post("/api/stock/filaments/{item_id}/print-label")
 def print_filament_label(item_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     if not re.fullmatch(r"[a-f0-9]{32}", item_id):
@@ -5021,6 +5072,59 @@ def print_filament_label(item_id: str, payload: dict[str, Any]) -> dict[str, Any
     image, media = direct_filament_label_image(row, settings, label_format)
     send_direct_label_to_printer(image, media, settings[ip_key], settings.get(model_key, "QL-820NWB"))
     return {"ok": True, "status": "sent", "message": "Instructions envoyées. L’imprimante ne fournit pas de confirmation d’impression.", "format": label_format}
+
+
+@app.post("/api/stock/filaments/print-queue", status_code=202)
+def queue_stock_label_print(payload: dict[str, Any]) -> dict[str, Any]:
+    item_ids = payload.get("ids")
+    label_format = str(payload.get("format") or "")
+    if label_format not in {"qr", "description"}:
+        raise HTTPException(status_code=422, detail="Choisissez une étiquette QR ou descriptive.")
+    if not isinstance(item_ids, list) or not item_ids or len(item_ids) > MAX_BULK_LABEL_PRINT:
+        raise HTTPException(status_code=422, detail=f"Sélectionnez entre 1 et {MAX_BULK_LABEL_PRINT} bobines pour l’impression.")
+    if any(not isinstance(item_id, str) or not re.fullmatch(r"[a-f0-9]{32}", item_id) for item_id in item_ids):
+        raise HTTPException(status_code=422, detail="La sélection contient un identifiant de bobine invalide.")
+    if len(set(item_ids)) != len(item_ids):
+        raise HTTPException(status_code=422, detail="La sélection contient des identifiants en double.")
+
+    settings = read_state(include_documents=False).get("app_settings", {})
+    label_kind = "round" if label_format == "qr" else "description"
+    if not settings.get(f"stock_{label_kind}_printer_enabled") or not settings.get(f"stock_{label_kind}_printer_ip"):
+        destination = "l’imprimante QR" if label_format == "qr" else "l’imprimante descriptive"
+        raise HTTPException(status_code=409, detail=f"Configurez et activez {destination} dans Paramètres.")
+    if label_format == "qr" and not str(settings.get("public_base_url") or "").strip():
+        raise HTTPException(status_code=409, detail="Configurez d’abord le domaine HTTPS public pour créer une étiquette QR utilisable.")
+
+    with connect_database() as connection:
+        rows = connection.execute(
+            "SELECT id FROM radis_stock_filaments WHERE id=ANY(%s::text[]) AND archived_at IS NULL",
+            (item_ids,),
+        ).fetchall()
+    if len(rows) != len(item_ids):
+        raise HTTPException(status_code=404, detail="Une ou plusieurs bobines sélectionnées sont introuvables.")
+
+    try:
+        job, _ = enqueue_background_task(
+            "app.tasks.print_stock_labels_task", "stock-label-print", 3600,
+            unique_key=uuid4().hex, task_args=(item_ids, label_format),
+        )
+    except Exception as exc:
+        LOGGER.exception("Mise en file de l’impression d’étiquettes impossible")
+        raise HTTPException(status_code=503, detail="La file du worker est indisponible; impression non lancée.") from exc
+    return {"status": "queued", "job_id": job.id, "total": len(item_ids), "format": label_format}
+
+
+@app.get("/api/stock/print-jobs/{job_id}")
+def get_stock_label_print_job(job_id: str) -> dict[str, Any]:
+    if not re.fullmatch(r"[a-f0-9]{32}", job_id):
+        raise HTTPException(status_code=404, detail="Tâche introuvable.")
+    try:
+        job = background_job_status(job_id)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="La file Redis est indisponible.") from exc
+    if not job or job.get("task_kind") != "stock-label-print":
+        raise HTTPException(status_code=404, detail="Tâche d’impression introuvable ou expirée.")
+    return job
 
 
 @app.post("/api/settings/test-print")
