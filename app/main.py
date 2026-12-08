@@ -4876,10 +4876,11 @@ def draw_stock_label_code128(draw: ImageDraw.ImageDraw, spool_id: str,
     units = sum(ord(char) - (ord("a") - 1 if char.islower() else ord("A") - 1) for char in pattern)
     if not units:
         return
-    nominal_module_px = 0.17 * image_width / 54.0
-    module_px = min(nominal_module_px, (image_width - 36) / units)
+    quiet_zone_modules = 10
+    edge_safety_px = 2
+    module_px = (image_width - 2 * edge_safety_px) / (units + 2 * quiet_zone_modules)
     pattern_width = units * module_px
-    cursor = (image_width - pattern_width) / 2
+    cursor = edge_safety_px + quiet_zone_modules * module_px
     for char in pattern:
         char_width = ord(char) - (ord("a") - 1 if char.islower() else ord("A") - 1)
         next_cursor = cursor + char_width * module_px
@@ -4907,7 +4908,7 @@ def direct_filament_label_image(row: tuple[Any, ...], settings: dict[str, Any], 
     width, height = 566, 165
     image = Image.new("RGB", (width, height), "white")
     draw = ImageDraw.Draw(image)
-    image.paste(stock_label_favicon(settings), (8, 7))
+    image.paste(stock_label_favicon(settings, size=40), (6, 5))
     title_parts = [str(value).strip() for value in (row[1], row[2], row[3]) if str(value or "").strip()]
     title = " · ".join(title_parts) or "Filament"
     lot = str(row[7] or str(row[0])[:8])
@@ -4922,12 +4923,9 @@ def direct_filament_label_image(row: tuple[Any, ...], settings: dict[str, Any], 
         (lot_line, 37, 17, 11, False),
         (detail_line, 66, 16, 10, False),
     ):
-        fitted, font = stock_label_fit_text(draw, text, width - 56, max_size, min_size, bold)
-        draw.text((48, y), fitted, font=font, fill="black")
-    caption = "Code 128 | scan in Stock search" if english else "Code 128 | scanner dans recherche Stock"
-    caption_font = stock_label_font(10)
-    draw.text((10, 87), caption, font=caption_font, fill="#33485d")
-    draw_stock_label_code128(draw, str(row[0]), width, 101, 60)
+        fitted, font = stock_label_fit_text(draw, text, width - 62, max_size, min_size, bold)
+        draw.text((54, y), fitted, font=font, fill="black")
+    draw_stock_label_code128(draw, str(row[0]), width, 89, 70)
     return image, "17x54"
 
 
@@ -4962,7 +4960,7 @@ def direct_test_label_image(label_format: str, settings: dict[str, Any] | None =
         image = qr.make_image(fill_color="black", back_color="white").convert("RGB")
         return image.resize((236, 236), Image.Resampling.NEAREST), "d24"
     if label_format == "description":
-        sample = ("00000000000000000000000000000001", "RADIS", "PLA", "TEST", "TEST-001",
+        sample = ("ffffffffffffffffffffffffffffffff", "RADIS", "PLA", "TEST", "TEST-001",
                   750, "Étagère A", "TEST")
         return direct_filament_label_image(sample, settings or {}, "description")
     raise HTTPException(status_code=422, detail="Choisissez une imprimante QR ronde ou descriptive.")

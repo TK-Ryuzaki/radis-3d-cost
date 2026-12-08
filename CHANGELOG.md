@@ -2,6 +2,12 @@
 
 Les images suivent le versionnage sémantique. Les notes de chaque version sont reprises dans une Release GitHub et restent consignées ici.
 
+## [0.6.10] - 2026-12-08
+
+### Amélioré
+
+- Le code-barres Code 128 17 × 54 mm utilise presque toute la largeur avec une zone de silence de sécurité. Le favicon est agrandi, la légende imprimée supprimée et l’étiquette test emploie un identifiant fictif de longueur réaliste.
+
 ## [0.6.9] - 2026-12-07
 
 ### Corrigé
