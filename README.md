@@ -35,9 +35,9 @@ Le code du projet est distribué sous **PolyForm Noncommercial License 1.0.0**. 
 
 - **Dev** est la branche de travail : les modifications et contributions publiques y sont proposées par pull request.
 - Une fois les changements vérifiés et validés, les mainteneurs les publient dans **Release**, mettent à jour `VERSION` et consignent les changements dans `CHANGELOG.md`.
-- Le workflow GitHub contrôle `Release`, construit l’image Docker et la publie dans GHCR. Une release GitHub est créée depuis le changelog.
+- Le workflow GitHub valide `Dev`, puis publie les images de test `dev` et `brother-print-dev` dans GHCR. `Release` publie les images de distribution (`latest` et tags versionnés) et la release GitHub.
 
-L’image publique est publiée sous `ghcr.io/tk-ryuzaki/3dcost`, depuis la branche `Release` de ce dépôt. `latest` suit la dernière publication et les tags versionnés permettent d’épingler une version précise.
+Le package public est `ghcr.io/tk-ryuzaki/3dcost`. Utilise le tag `dev` uniquement pour un environnement de développement; il suit le dernier push validé sur `Dev`. Pour une installation de production, utilise `latest` ou un tag de version publié depuis `Release`.
 
 L’impression directe Brother QL utilise un conteneur de pont réseau séparé; les PDF d’étiquettes restent disponibles sans imprimante Brother.
 

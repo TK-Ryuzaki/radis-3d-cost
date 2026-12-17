@@ -71,6 +71,7 @@ from .auth import (authenticate_and_create_session, audit_event, authentik_user,
 from .passwords import hash_password, verify_password
 from .sso import normalize_oidc_fqdn, oidc_client, oidc_identity
 from .stock_import import RADIS_CSV_FORMAT_VERSION, parse_upload
+from .tigersystem import TigerSystemError, read_inventory as read_tigersystem_inventory
 from .releases import PUBLIC_LICENSE_URL, public_release_url, read_public_release_cache, _version_tuple
 from redis import Redis
 
@@ -213,6 +214,7 @@ def seed_state() -> dict[str, Any]:
             "oidc_stock_group": "GestionStock", "oidc_budget_group": "Budget",
             "oidc_scope": "openid email groups", "local_admin_fallback_enabled": True,
             "local_admin_ip_restriction_enabled": False, "local_admin_allowed_cidrs": [],
+            "stock_source": "local", "tigersystem_email": "", "tigersystem_password_encrypted": "",
             "stock_qr_label_mm": 24, "stock_label_width_mm": 54, "stock_label_height_mm": 17,
             "stock_label_printer_name": "",
             "stock_round_printer_enabled": False, "stock_round_printer_ip": "",
@@ -276,6 +278,12 @@ def read_state(include_documents: bool = True) -> dict[str, Any]:
     except Exception as exc:
         LOGGER.exception("Lecture de l’état PostgreSQL impossible")
         raise RuntimeError("La base PostgreSQL est indisponible.") from exc
+
+
+def document_settings_snapshot(settings: dict[str, Any]) -> dict[str, Any]:
+    """Keep connection credentials out of saved quote and invoice documents."""
+    private_keys = {"stock_source", "tigersystem_email", "tigersystem_password_encrypted", "tigersystem_password_saved"}
+    return {key: value for key, value in settings.items() if key not in private_keys}
 
 
 def smtp_fernet() -> Fernet:
@@ -1082,6 +1090,33 @@ async def security_headers(request: Request, call_next: Any) -> Response:
                 response = JSONResponse(status_code=403, content={"detail": "Votre groupe ne permet pas cette action."}) if path.startswith("/api/") else Response(status_code=403)
                 return secure_response(response)
 
+            if path.startswith("/api/stock"):
+                stock_settings = read_state(include_documents=False).get("app_settings", {})
+                if stock_settings.get("stock_source") == "tigersystem":
+                    safe_methods = {"GET", "HEAD", "OPTIONS"}
+                    readable_paths = {"/api/stock", "/api/stock/filament-options"}
+                    local_material_writes = (
+                        (request.method == "POST" and path in {"/api/stock/materials", "/api/stock/categories"})
+                        or (request.method in {"PUT", "DELETE"} and bool(
+                            re.fullmatch(r"/api/stock/(?:materials|categories)/[a-f0-9]{32}", path)
+                        ))
+                        or (request.method == "POST" and bool(
+                            re.fullmatch(r"/api/stock/material/[a-f0-9]{32}/movement", path)
+                        ))
+                    )
+                    if request.method in safe_methods and path in readable_paths:
+                        pass
+                    elif local_material_writes:
+                        pass
+                    elif request.method in safe_methods:
+                        return secure_response(JSONResponse(status_code=409, content={
+                            "detail": "Cette fonction concerne uniquement les filaments locaux; les matériels restent gérés dans RADIS."
+                        }))
+                    else:
+                        return secure_response(JSONResponse(status_code=409, content={
+                            "detail": "TigerSystem gère les filaments en lecture seule; seules les opérations sur le stock matériel local sont disponibles."
+                        }))
+
             if request.method not in {"GET", "HEAD", "OPTIONS"}:
                 if not same_origin_request(request):
                     return secure_response(JSONResponse(status_code=403, content={"detail": "Origine de la requête refusée."}))
@@ -1725,7 +1760,8 @@ def bootstrap() -> dict[str, Any]:
                         "authentik_groups_header", "authentik_admin_group", "authentik_quotes_group", "authentik_billing_group",
                         "authentik_stock_group", "authentik_budget_group", "oidc_client_secret_encrypted", "oidc_well_known_url", "oidc_client_id",
                         "oidc_groups_claim", "oidc_admin_group", "oidc_quotes_group", "oidc_billing_group", "oidc_stock_group", "oidc_budget_group",
-                        "oidc_scope", "local_admin_allowed_cidrs", "local_admin_fallback_enabled", "local_admin_ip_restriction_enabled"}
+                        "oidc_scope", "local_admin_allowed_cidrs", "local_admin_fallback_enabled", "local_admin_ip_restriction_enabled",
+                        "tigersystem_email", "tigersystem_password_encrypted", "tigersystem_password_saved"}
     private_settings |= {"notification_recipients", "notification_email_enabled", "notification_time",
                          "notification_frequency", "notification_weekday", "notification_weekdays",
                          "notifications_stock_enabled", "notifications_overdue_enabled"}
@@ -1738,6 +1774,7 @@ def get_settings() -> dict[str, Any]:
     state = read_state(include_documents=False)
     app_settings = dict(state["app_settings"])
     app_settings["oidc_client_secret_saved"] = bool(app_settings.pop("oidc_client_secret_encrypted", ""))
+    app_settings["tigersystem_password_saved"] = bool(app_settings.pop("tigersystem_password_encrypted", ""))
     machines = {}
     for name, machine in state["machines"].items():
         safe_machine = dict(machine)
@@ -1749,6 +1786,34 @@ def get_settings() -> dict[str, Any]:
     return {"machines": machines, "catalog_sources": state["catalog_sources"],
             "manual_tariffs": state["manual_tariffs"], "electricity": state.get("electricity", {}),
             "app_settings": app_settings, "currency_rates": state.get("currency_rates", seed_state()["currency_rates"]), "smtp": public_smtp_settings()}
+
+
+def decrypt_tigersystem_password(settings: dict[str, Any]) -> str:
+    encrypted = str(settings.get("tigersystem_password_encrypted") or "")
+    if not encrypted.startswith("fernet:v1:"):
+        raise HTTPException(status_code=409, detail="Enregistrez le mot de passe TigerSystem dans Paramètres > Sources et machines.")
+    try:
+        return smtp_fernet().decrypt(encrypted.removeprefix("fernet:v1:").encode("ascii")).decode("utf-8")
+    except (InvalidToken, UnicodeDecodeError) as exc:
+        raise HTTPException(status_code=503, detail="Impossible de déchiffrer le mot de passe TigerSystem; vérifiez la clé persistante du container.") from exc
+
+
+@app.post("/api/settings/tigersystem/test")
+def test_tigersystem_connection(payload: dict[str, Any]) -> dict[str, Any]:
+    settings = read_state(include_documents=False).get("app_settings", {})
+    email = str(payload.get("email") or settings.get("tigersystem_email") or "").strip()
+    password = str(payload.get("password") or "")
+    if not password:
+        password = decrypt_tigersystem_password(settings)
+    if len(email) > 254 or not valid_email(email):
+        raise HTTPException(status_code=422, detail="L’adresse e-mail du compte TigerSystem est invalide.")
+    if len(password) > 4096:
+        raise HTTPException(status_code=422, detail="Le mot de passe TigerSystem dépasse la taille autorisée.")
+    try:
+        result = read_tigersystem_inventory(email, password)
+    except TigerSystemError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return {"ok": True, "spool_count": result["count"]}
 
 
 def normalize_uploaded_image(raw: bytes, asset_name: str) -> tuple[bytes, str, int, int]:
@@ -1919,11 +1984,32 @@ def save_settings(payload: dict[str, Any]) -> dict[str, str]:
         app_settings["oidc_client_secret_encrypted"] = ""
     else:
         app_settings["oidc_client_secret_encrypted"] = stored_settings.get("oidc_client_secret_encrypted", "")
+    submitted_tigersystem_password = str(app_settings.pop("tigersystem_password", ""))
+    clear_tigersystem_password = bool(app_settings.pop("clear_tigersystem_password", False))
+    app_settings.pop("tigersystem_password_saved", None)
+    if submitted_tigersystem_password:
+        if len(submitted_tigersystem_password) > 4096:
+            raise HTTPException(status_code=422, detail="Le mot de passe TigerSystem dépasse la taille autorisée.")
+        app_settings["tigersystem_password_encrypted"] = "fernet:v1:" + smtp_fernet().encrypt(submitted_tigersystem_password.encode("utf-8")).decode("ascii")
+    elif clear_tigersystem_password:
+        app_settings["tigersystem_password_encrypted"] = ""
+    else:
+        app_settings["tigersystem_password_encrypted"] = stored_settings.get("tigersystem_password_encrypted", "")
     if not isinstance(machines, dict) or not isinstance(catalogs, list) or not isinstance(tariffs, list):
         raise HTTPException(status_code=422, detail="Vérifiez les machines, catalogues et tarifs configurés.")
     if not machines:
         raise HTTPException(status_code=422, detail="Ajoutez au moins une machine.")
     try:
+        stock_source = str(app_settings.get("stock_source") or "local").strip().lower()
+        if stock_source not in {"local", "tigersystem"}:
+            raise ValueError("Choisissez une source de stock valide.")
+        app_settings["stock_source"] = stock_source
+        tigersystem_email = str(app_settings.get("tigersystem_email") or "").strip()
+        if len(tigersystem_email) > 254 or (tigersystem_email and not valid_email(tigersystem_email)):
+            raise ValueError("L’adresse e-mail du compte TigerSystem est invalide.")
+        app_settings["tigersystem_email"] = tigersystem_email
+        if stock_source == "tigersystem" and (not tigersystem_email or not app_settings.get("tigersystem_password_encrypted")):
+            raise ValueError("Configurez l’adresse e-mail et le mot de passe TigerSystem avant de choisir cette source.")
         manyfold_enabled = app_settings.get("manyfold_button_enabled", False)
         if not isinstance(manyfold_enabled, bool):
             raise ValueError("L’option du bouton Manyfold doit être une case à cocher valide.")
@@ -2754,6 +2840,46 @@ def canonicalize_stock_materials(inputs: dict[str, Any], exchange_rate: float) -
         if not item_id:
             line.pop("stock_label", None)
             continue
+        if item_id.startswith("tigersystem:"):
+            settings = read_state(include_documents=False).get("app_settings", {})
+            if settings.get("stock_source") != "tigersystem":
+                raise HTTPException(status_code=409, detail="Reconnectez le stock TigerSystem pour modifier ce devis.")
+            try:
+                inventory = read_tigersystem_inventory(
+                    str(settings.get("tigersystem_email") or ""), decrypt_tigersystem_password(settings))
+            except TigerSystemError as exc:
+                raise HTTPException(status_code=502, detail=str(exc)) from exc
+            external_id = item_id.removeprefix("tigersystem:")
+            spool = next((row for row in inventory["filaments"]
+                          if row.get("external_source") == "tigersystem" and row.get("external_id") == external_id), None)
+            if not spool or float(spool.get("remaining_weight_g") or 0) <= 0:
+                raise HTTPException(status_code=409, detail="La bobine TigerSystem sélectionnée n’est plus disponible.")
+            try:
+                supplied_price = float(line.get("price_eur_kg") or 0)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise HTTPException(status_code=422, detail="Le prix du filament TigerSystem est invalide.") from exc
+            if not math.isfinite(supplied_price) or supplied_price < 0 or supplied_price > 1_000_000:
+                raise HTTPException(status_code=422, detail="Le prix du filament TigerSystem est hors limites.")
+            if line.get("price_is_manual"):
+                price_eur_kg = supplied_price
+            elif spool.get("purchase_cost_eur") is not None:
+                price_eur_kg = float(spool["purchase_cost_eur"]) * exchange_rate * 1000 / max(1.0, float(spool.get("initial_weight_g") or 1000))
+            else:
+                raise HTTPException(status_code=422, detail="Aucun prix TigerSystem n’est associé à ce produit. Saisissez un prix forcé au kg.")
+            parts = [str(value).strip() for value in (spool.get("brand"), spool.get("material"), spool.get("product_key"), spool.get("color"), spool.get("sku")) if value]
+            line.update({
+                "brand": str(spool.get("brand") or ""),
+                "product": str(spool.get("material") or "Filament"),
+                "color": str(spool.get("color") or ""),
+                "sku": str(spool.get("sku") or ""),
+                "format": "TigerSystem",
+                "catalog_source": "stock",
+                "price_eur_kg": price_eur_kg,
+            })
+            line.pop("price_is_manual", None)
+            line.pop("stock_filament_id", None)
+            line["stock_label"] = " · ".join(parts)[:300]
+            continue
         if not re.fullmatch(r"[a-f0-9]{32}", item_id):
             raise HTTPException(status_code=422, detail="La bobine sélectionnée est invalide.")
         query = """SELECT brand,material,color,sku,lot_code,purchase_cost_eur,initial_weight_g
@@ -2821,7 +2947,7 @@ def create_quote(payload: dict[str, Any], request: Request) -> dict[str, Any]:
                  "language": settings.get("language", "fr"),
                  "date": local_now.strftime("%d/%m/%Y"), "client": client, "description": str(payload.get("description") or "").strip(), "inputs": inputs,
                  "calculation": calc, "created_at": now_iso(), "electricity_snapshot": state.get("electricity"),
-                 "catalog_snapshot": state.get("catalog_sync"), "app_settings": settings, "versions": [],
+                 "catalog_snapshot": state.get("catalog_sync"), "app_settings": document_settings_snapshot(settings), "versions": [],
                  "created_by": request.state.user["username"],
                  "quote_pdf_version": QUOTE_PDF_VERSION}
         pdf = make_pdf(quote)
@@ -2993,7 +3119,7 @@ def update_quote(quote_id: str, payload: dict[str, Any], request: Request) -> di
             catalog_snapshot = state.get("catalog_sync")
         quote = {**previous, "version": current_version, "date": local_now.strftime("%d/%m/%Y"), "client": client,
                  "description": str(payload.get("description") or "").strip(), "inputs": inputs, "calculation": calc,
-                 "updated_at": now_iso(), "updated_by": request.state.user["username"], "app_settings": snapshot_settings, "currency": currency, "exchange_rate": rate,
+                 "updated_at": now_iso(), "updated_by": request.state.user["username"], "app_settings": document_settings_snapshot(snapshot_settings), "currency": currency, "exchange_rate": rate,
                  "language": language, "electricity_snapshot": electricity_snapshot, "catalog_snapshot": catalog_snapshot,
                  "quote_pdf_version": QUOTE_PDF_VERSION}
         quote["versions"] = [*previous.get("versions", []), {"version": version, "pdf_path": str(archived_pdf), "json_path": str(archived_json), "updated_at": quote.get("updated_at")}]
@@ -3550,6 +3676,7 @@ def create_invoice_from_quote(quote_id: str, payload: dict[str, Any], request: R
             raise HTTPException(status_code=422, detail="La date d’échéance doit se situer dans les dix prochaines années.")
         for key in ("legal_name", "legal_address", "legal_vat_number", "company_country", "vat_regime", "invoice_title", "payment_iban", "logo_url", "contact_email", "contact_phone", "contact_website", "site_title", "page_title", "guest_link_days"):
             app_settings[key] = current_settings.get(key, app_settings.get(key, ""))
+        app_settings = document_settings_snapshot(app_settings)
         try:
             quote_vat_rate = float(quote.get("inputs", {}).get("vat_rate", 0) or 0)
         except (TypeError, ValueError) as exc:
@@ -4206,6 +4333,43 @@ def ensure_stock_category(connection: Any, name: str | None) -> str | None:
 @app.get("/api/stock")
 def get_stock(history_limit: int = 1000) -> dict[str, Any]:
     history_limit = min(max(history_limit, 1), 5000)
+    state = read_state(include_documents=False)
+    app_settings = state.get("app_settings", {})
+    if app_settings.get("stock_source") == "tigersystem":
+        filament_error = ""
+        try:
+            inventory = read_tigersystem_inventory(
+                str(app_settings.get("tigersystem_email") or ""),
+                decrypt_tigersystem_password(app_settings),
+            )
+            filaments = inventory["filaments"]
+        except TigerSystemError as exc:
+            filament_error = str(exc)
+            filaments = []
+        except HTTPException as exc:
+            filament_error = str(exc.detail)
+            filaments = []
+        with connect_database() as connection:
+            materials = connection.execute(
+                """SELECT id,name,category,quantity,unit,minimum_quantity,unit_cost_eur,location,sku,notes,created_by,updated_at,low_stock_alert_enabled
+                   FROM radis_stock_materials WHERE archived_at IS NULL ORDER BY lower(category),lower(name)"""
+            ).fetchall()
+            movements = connection.execute(
+                """SELECT id,item_type,item_id,movement_type,quantity,unit,total_cost_eur,reference,details,actor,occurred_at,item_label
+                   FROM radis_stock_movements WHERE item_type='material'
+                   ORDER BY occurred_at DESC,id DESC LIMIT %s""", (history_limit,)
+            ).fetchall()
+            categories = connection.execute("SELECT id,name FROM radis_stock_categories ORDER BY lower(name)").fetchall()
+        return {"filaments": filaments, "filament_error": filament_error,
+                "materials": [material_stock_row(row) for row in materials],
+                "categories": [{"id": row[0], "name": row[1]} for row in categories],
+                "movements": [{"id": row[0], "item_type": row[1], "item_id": row[2], "type": row[3], "quantity": float(row[4]),
+                               "unit": row[5], "total_cost_eur": float(row[6]), "reference": row[7], "details": row[8],
+                               "actor": row[9], "occurred_at": row[10].isoformat(), "item_label": row[11]} for row in movements],
+                "catalog": [], "currency": app_settings.get("currency", "EUR"), "source": "tigersystem",
+                "source_name": "TigerSystem", "read_only": False, "filaments_read_only": True,
+                "label_printer": {"qr_enabled": False, "description_enabled": False},
+                "language": app_settings.get("language", "fr")}
     with connect_database() as connection:
         filaments = connection.execute(
             """SELECT id,brand,material,color,product_key,sku,initial_weight_g,remaining_weight_g,purchase_cost_eur,location,lot_code,notes,received_at,created_by,
@@ -4221,7 +4385,6 @@ def get_stock(history_limit: int = 1000) -> dict[str, Any]:
                FROM radis_stock_movements ORDER BY occurred_at DESC,id DESC LIMIT %s""", (history_limit,)
         ).fetchall()
         categories = connection.execute("SELECT id,name FROM radis_stock_categories ORDER BY lower(name)").fetchall()
-    state = read_state(include_documents=False)
     return {"filaments": [filament_stock_row(row) for row in filaments],
             "materials": [material_stock_row(row) for row in materials],
             "categories": [{"id": row[0], "name": row[1]} for row in categories],
@@ -4229,6 +4392,8 @@ def get_stock(history_limit: int = 1000) -> dict[str, Any]:
                            "unit": row[5], "total_cost_eur": float(row[6]), "reference": row[7], "details": row[8],
                            "actor": row[9], "occurred_at": row[10].isoformat(), "item_label": row[11]} for row in movements],
             "catalog": state.get("catalog", []), "currency": state.get("app_settings", {}).get("currency", "EUR"),
+            "source": "local", "source_name": "RADIS", "read_only": False,
+            "filaments_read_only": False,
             "label_printer": {
                 "qr_enabled": bool(state.get("app_settings", {}).get("stock_round_printer_enabled") and state.get("app_settings", {}).get("stock_round_printer_ip")),
                 "description_enabled": bool(state.get("app_settings", {}).get("stock_description_printer_enabled") and state.get("app_settings", {}).get("stock_description_printer_ip")),
@@ -4657,6 +4822,21 @@ def download_stock_export(export_id: str) -> Response:
 
 @app.get("/api/stock/filament-options")
 def stock_filament_options() -> list[dict[str, Any]]:
+    settings = read_state(include_documents=False).get("app_settings", {})
+    if settings.get("stock_source") == "tigersystem":
+        try:
+            inventory = read_tigersystem_inventory(
+                str(settings.get("tigersystem_email") or ""), decrypt_tigersystem_password(settings))
+        except TigerSystemError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        return [{"id": f"tigersystem:{row['external_id']}", "external_source": "tigersystem",
+                 "external_id": row["external_id"], "brand": row["brand"], "material": row["material"],
+                 "product_key": row.get("product_key", ""), "color": row["color"], "sku": row["sku"],
+                 "lot_code": row.get("lot_code", ""), "initial_weight_g": float(row["initial_weight_g"]),
+                 "remaining_weight_g": float(row["remaining_weight_g"]),
+                 "purchase_cost_eur": row.get("purchase_cost_eur"),
+                 "purchase_cost_source": row.get("purchase_cost_source", ""), "location": row.get("location", "")}
+                for row in inventory["filaments"] if float(row.get("remaining_weight_g") or 0) > 0]
     with connect_database() as connection:
         rows = connection.execute(
             """SELECT id,brand,material,color,sku,initial_weight_g,remaining_weight_g,purchase_cost_eur,location

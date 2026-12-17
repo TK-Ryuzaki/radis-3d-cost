@@ -47,7 +47,11 @@ function localizedStockError(message){
     'Un poids de bobine dépasse 100 000 g; corrigez la valeur avant l’import.':'A spool weight exceeds 100,000 g; correct it before importing.',
     'Un prix dépasse 1 000 000 EUR; corrigez la valeur avant l’import.':'A price exceeds EUR 1,000,000; correct it before importing.',
     'Une ligne dépasse 100 bobines; réduisez la quantité avant l’import.':'A row contains more than 100 spools; reduce its quantity before importing.',
-    'Aucune bobine exploitable n’a été trouvée dans le fichier.':'No usable spools were found in the file.'
+    'Aucune bobine exploitable n’a été trouvée dans le fichier.':'No usable spools were found in the file.',
+    'Le stock TigerSystem est en lecture seule depuis RADIS.':'TigerSystem stock is read-only in RADIS.','Cette fonction est disponible uniquement avec le stock local RADIS.':'This function is available only with RADIS local stock.',
+    'Cette fonction concerne uniquement les filaments locaux; les matériels restent gérés dans RADIS.':'This function applies only to local filaments; materials remain managed in RADIS.','TigerSystem gère les filaments en lecture seule; seules les opérations sur le stock matériel local sont disponibles.':'TigerSystem filaments are read-only; only operations on local materials are available.',
+    'TigerSystem est injoignable. Vérifiez l’accès Internet du container.':'TigerSystem is unreachable. Check the container’s internet access.','TigerSystem limite temporairement les requêtes. Réessayez dans quelques instants.':'TigerSystem is temporarily rate limiting requests. Try again shortly.','Un service TigerSystem est temporairement indisponible.':'A TigerSystem service is temporarily unavailable.',
+    'Connexion TigerSystem refusée. Vérifiez l’adresse e-mail et le mot de passe.':'TigerSystem sign-in was refused. Check the email address and password.','TigerSystem refuse l’accès à cet inventaire. Vérifiez le compte et ses droits de lecture.':'TigerSystem refused access to this inventory. Check the account and its read permissions.','La session TigerSystem a expiré; reconnectez le compte dans les paramètres.':'The TigerSystem session expired; reconnect the account in Settings.'
   };
   const rowLimit=message.match(/^Le fichier dépasse la limite de (\d+) lignes\.$/);
   if(rowLimit)return `The file exceeds the ${rowLimit[1]} row limit.`;
@@ -135,6 +139,8 @@ function renderStockPager(id,count,currentPage,onPage){
 }
 function renderFilamentSelection(pageItems){
   const count=selectedFilaments.size,panel=$('filament-bulk-actions'),selectPage=$('filament-select-page');
+  if(inventory.filaments_read_only){selectedFilaments.clear();panel.hidden=true;panel.classList.add('hidden');selectPage.hidden=true;return;}
+  selectPage.hidden=false;
   panel.classList.toggle('hidden',count===0);
   $('filament-selected-count').textContent=tr(`${count} bobine(s) sélectionnée(s).`,`${count} spool(s) selected.`);
   $('filament-clear-selection').textContent=tr('Effacer la sélection','Clear selection');
@@ -198,6 +204,24 @@ function stockTabs() {
     for (const panel of document.querySelectorAll('.stock-panel')) {const show=panel.id===`stock-panel-${button.dataset.stockTab}`;panel.hidden=!show;panel.classList.toggle('hidden',!show);}
   };
 }
+function configureStockSourceView(){
+  const remote=Boolean(inventory.filaments_read_only),banner=$('stock-source-banner');
+  banner.hidden=!remote;banner.classList.toggle('hidden',!remote);
+  const sourceNotice=tr('Source des filaments : TigerSystem · lecture seule. Les matériels, catégories et leur historique restent gérés localement dans RADIS et sont modifiables dans les onglets correspondants. Les inventaires ne sont pas fusionnés. Le prix affiché, s’il existe, est le prix HT du produit défini dans TigerSystem, pas l’historique d’achat de cette bobine. Les devis n’entraînent aucune déduction du stock TigerSystem.','Filament source: TigerSystem · read-only. Materials, categories and their history remain local to RADIS and editable in their tabs. The inventories are not merged. If present, the price is the product’s pre-tax price from TigerSystem, not this spool’s purchase history. Quotes do not deduct TigerSystem stock.');
+  const errorNotice=inventory.filament_error?tr(`Erreur de chargement des filaments : ${localizedStockError(inventory.filament_error)}`,`Could not load TigerSystem filaments: ${localizedStockError(inventory.filament_error)}`):'';
+  banner.textContent=remote?[sourceNotice,errorNotice].filter(Boolean).join(' '):'';
+  const purchaseHeader=document.querySelector('#stock-panel-filaments thead th:nth-child(3)');
+  if(purchaseHeader){purchaseHeader.textContent=remote?tr('Prix produit HT','Product price excl. VAT'):(inventory.language==='en'?'Purchase cost':'Coût d’achat');purchaseHeader.title=remote?tr('Prix facultatif associé au produit dans TigerSystem; il peut être absent et ne représente pas un achat enregistré par bobine.','Optional product price from TigerSystem; may be absent and is not a recorded per-spool purchase price.'):'';}
+  for(const id of ['stock-local-add-card','stock-import-export-card','stock-consume-card'])$(id).hidden=remote;
+  const activeTab=document.querySelector('[data-stock-tab][aria-selected="true"]')?.dataset.stockTab||'filaments';
+  for(const tab of document.querySelectorAll('[data-stock-tab]')){
+    tab.hidden=false;tab.setAttribute('aria-selected',String(tab.dataset.stockTab===activeTab));
+  }
+  for(const panel of document.querySelectorAll('.stock-panel')){
+    const active=panel.id===`stock-panel-${activeTab}`;
+    panel.hidden=!active;panel.classList.toggle('hidden',!active);
+  }
+}
 function fillSelect(select, values, selected, allLabel, label = value => value) {
   const first=document.createElement('option');first.value='';first.textContent=allLabel;select.replaceChildren(first);
   for (const value of values) {const option=document.createElement('option');option.value=value;option.textContent=label(value);select.append(option);}
@@ -248,6 +272,7 @@ function decodeScannedFilamentId(value) {
 }
 function openScannedFilament(event) {
   if(event.key!=='Enter')return;
+  if(inventory.filaments_read_only)return;
   const id=decodeScannedFilamentId($('filament-search').value);
   if(!id)return;
   event.preventDefault();
@@ -260,7 +285,7 @@ function openScannedFilament(event) {
 }
 function filamentMatches(item) {
   const query=$('filament-search').value.trim().toLocaleLowerCase(locale());
-  return (!query||`${item.id} ${item.brand} ${item.material} ${item.color} ${item.sku} ${item.location} ${item.lot_code} ${item.notes}`.toLocaleLowerCase(locale()).includes(query))
+  return (!query||`${item.id} ${item.brand} ${item.material} ${item.product_key} ${item.color} ${item.sku} ${item.location} ${item.lot_code} ${item.notes}`.toLocaleLowerCase(locale()).includes(query))
     &&(!$('filament-brand-filter').value||item.brand===$('filament-brand-filter').value)
     &&(!$('filament-material-filter').value||item.material===$('filament-material-filter').value)
     &&(!$('filament-location-filter').value||item.location===$('filament-location-filter').value);
@@ -275,15 +300,15 @@ function renderFilaments() {
   if(!filtered.length){emptyRow(host,6,tr('Aucune bobine ne correspond aux filtres.','No spools match these filters.'));renderFilamentSelection(pageItems);return;}
   for(const item of pageItems){
     const row=document.createElement('tr');
-    const nameCell=document.createElement('td');const nameWrap=document.createElement('span');nameWrap.className='stock-spool-label';
-    const checkbox=document.createElement('input');checkbox.type='checkbox';checkbox.className='stock-spool-select';checkbox.checked=selectedFilaments.has(item.id);checkbox.dataset.spoolId=item.id;checkbox.disabled=filamentPrintQueueRunning;
-    const spoolLabel=[item.brand,item.material,item.color,item.sku].filter(Boolean).join(' · ');
-    checkbox.setAttribute('aria-label',tr(`Sélectionner la bobine ${spoolLabel}`,`Select spool ${spoolLabel}`));
-    checkbox.onchange=()=>{if(checkbox.checked)selectedFilaments.add(item.id);else selectedFilaments.delete(item.id);renderFilaments();};
-    nameWrap.append(checkbox,document.createTextNode(spoolLabel));nameCell.append(nameWrap);row.append(nameCell);
-    cellText(row,`${Number(item.remaining_weight_g).toLocaleString(locale())} / ${Number(item.initial_weight_g).toLocaleString(locale())} g`);cellText(row,money(item.purchase_cost_eur));
+    const spoolLabel=[item.brand,item.material,...(inventory.filaments_read_only?[item.product_key]:[]),item.color,item.sku].filter(Boolean).join(' · ');
+    const nameCell=document.createElement('td');
+    if(inventory.filaments_read_only){nameCell.textContent=spoolLabel;}
+    else{const nameWrap=document.createElement('span');nameWrap.className='stock-spool-label';const checkbox=document.createElement('input');checkbox.type='checkbox';checkbox.className='stock-spool-select';checkbox.checked=selectedFilaments.has(item.id);checkbox.dataset.spoolId=item.id;checkbox.disabled=filamentPrintQueueRunning;checkbox.setAttribute('aria-label',tr(`Sélectionner la bobine ${spoolLabel}`,`Select spool ${spoolLabel}`));checkbox.onchange=()=>{if(checkbox.checked)selectedFilaments.add(item.id);else selectedFilaments.delete(item.id);renderFilaments();};nameWrap.append(checkbox,document.createTextNode(spoolLabel));nameCell.append(nameWrap);}
+    row.append(nameCell);
+    cellText(row,`${Number(item.remaining_weight_g).toLocaleString(locale())} / ${Number(item.initial_weight_g).toLocaleString(locale())} g`);const costCell=cellText(row,item.purchase_cost_eur==null?'—':money(item.purchase_cost_eur));if(item.purchase_cost_source)costCell.title=item.purchase_cost_source;
     cellText(row,item.location||'—');cellText(row,item.lot_code||item.id.slice(0,8));
     const actions=document.createElement('td');actions.className='stock-actions';
+    if(inventory.filaments_read_only){actions.textContent='—';row.append(actions);host.append(row);continue;}
     const edit=makeButton(tr('Détails','Details'));edit.onclick=()=>openStockEditor('filament',item);
     const consume=makeButton(tr('Sortie','Consume'));consume.onclick=async()=>{const amount=promptStockNumber(tr('Poids consommé en grammes :','Consumed weight in grams:'),'0');if(amount===null||amount===undefined)return;try{await api(`/api/stock/filament/${item.id}/movement`,'POST',{type:'consume',quantity:amount,details:tr('Sortie manuelle','Manual use')});setStatus(tr('Stock déduit.','Stock consumed.'));await loadStock();}catch(error){setStatus(error.message,true);}};
     const outputButtons=[];
@@ -524,10 +549,11 @@ function renderMovements() {
 }
 
 async function loadDocuments() {
+  if(inventory.filaments_read_only){$('stock-document-select').replaceChildren(new Option(tr('Non disponible avec le stock externe','Unavailable with external stock'),''));$('consume-document').disabled=true;return;}
   const select=$('stock-document-select');try{const docs=await api('/api/stock/documents');select.replaceChildren(new Option(tr('Sélectionner…','Select…'),''));for(const doc of docs){const option=new Option(`${doc.type==='invoice'?tr('Facture','Invoice'):tr('Devis','Quote')} ${doc.reference}${doc.consumed?` · ${tr('déjà déduit','already consumed')}`:''}`,JSON.stringify({type:doc.type,id:doc.id}));option.disabled=doc.consumed;select.add(option);}$('consume-document').disabled=!docs.some(doc=>!doc.consumed);}catch{$('consume-document').disabled=true;}
 }
 async function loadStock() {
-  try{inventory=await api('/api/stock?history_limit=5000');translateStock();const filamentId=new URLSearchParams(location.search).get('filament');if(filamentId&&!$('filament-search').value)$('filament-search').value=filamentId;catalogDatalist();refreshFilters();renderCategories();renderFilaments();renderMaterials();renderMovements();await loadDocuments();if(inventory.language==='en'){$('stock-heading').textContent='Stock';$('stock-subtitle').textContent='Spools, consumables, locations and inventory movements.';}}
+  try{inventory=await api('/api/stock?history_limit=5000');translateStock();configureStockSourceView();const filamentId=new URLSearchParams(location.search).get('filament');if(filamentId&&!$('filament-search').value&&!inventory.filaments_read_only)$('filament-search').value=filamentId;catalogDatalist();refreshFilters();renderCategories();renderFilaments();renderMaterials();renderMovements();await loadDocuments();if(inventory.language==='en'){$('stock-heading').textContent='Stock';$('stock-subtitle').textContent='Spools, consumables, locations and inventory movements.';}}
   catch(error){setStatus(error.message,true);}
 }
 

@@ -2,6 +2,17 @@
 
 Les images suivent le versionnage sémantique. Les notes de chaque version sont reprises dans une Release GitHub et restent consignées ici.
 
+## [0.6.13] - 2026-12-17
+
+### Ajouté
+
+- TigerSystem peut servir de source externe en lecture seule pour les filaments. Le connecteur récupère les bobines et les emplacements; le prix HT produit est utilisé s’il est disponible, sinon un prix au kg peut être indiqué dans le devis. Le mot de passe est chiffré dans le volume de données et les identifiants externes ne sont pas copiés dans les devis ou factures.
+
+### Amélioré
+
+- TigerSystem remplace uniquement l’inventaire des filaments. Le stock matériel, ses catégories et son historique restent locaux à RADIS et modifiables; les alertes de stock bas des matériels continuent de fonctionner.
+- Si l’inventaire TigerSystem ne peut pas être chargé, les matériels et leur historique restent accessibles et un message indique l’échec de chargement des filaments.
+
 ## [0.6.12] - 2026-12-08
 
 ### Ajouté

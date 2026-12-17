@@ -32,6 +32,9 @@ const localizedAppError = message => {
     'Impossible d’envoyer le devis.':'Could not send the quote.','Impossible de créer la facture.':'Could not create the invoice.',
     'Choisissez le pays de résidence de l’entreprise dans Paramètres avant d’émettre une facture.':'Choose the company country of residence in Settings before issuing an invoice.','Ce devis applique déjà de la TVA. Vérifiez ou recréez-le avant d’émettre une facture sous le régime de franchise.':'This quote already applies VAT. Review or recreate it before issuing an invoice under an exemption scheme.','Le pays et le régime de TVA de l’émetteur ne correspondent pas.':'The seller country and VAT regime do not match.','Choisissez le motif légal qui justifie la TVA à 0 % sur cette facture.':'Choose the legal reason that justifies 0% VAT on this invoice.','Le numéro de TVA du client est requis pour ce traitement.':'The customer VAT number is required for this treatment.','Le numéro de TVA de l’émetteur doit être renseigné dans Paramètres pour ce traitement.':'Enter the issuer VAT number in Settings for this treatment.','Saisissez la mention légale correspondant à l’autre motif (1 à 500 caractères).':'Enter the legal wording for the other reason (1 to 500 characters).','Cette mention n’est pas disponible pour le pays de l’émetteur configuré.':'This wording is unavailable for the configured seller country.',
     'Impossible de mettre à jour la facture.':'Could not update the invoice.','Quotes unavailable.':'Quote list unavailable.',
+    'Impossible de charger les bobines du stock.':'Could not load stock spools.','Aucun prix TigerSystem n’est associé à ce produit. Saisissez un prix forcé au kg.':'No TigerSystem product price is available. Enter an override price per kg.',
+    'Saisissez un prix forcé au kg pour la bobine TigerSystem sélectionnée.':'Enter an override price per kg for the selected TigerSystem spool.',
+    'TigerSystem est injoignable. Vérifiez l’accès Internet du container.':'TigerSystem is unreachable. Check the container’s internet access.','TigerSystem limite temporairement les requêtes. Réessayez dans quelques instants.':'TigerSystem is temporarily rate limiting requests. Try again shortly.','Un service TigerSystem est temporairement indisponible.':'A TigerSystem service is temporarily unavailable.','Connexion TigerSystem refusée. Vérifiez l’adresse e-mail et le mot de passe.':'TigerSystem sign-in was refused. Check the email address and password.','TigerSystem refuse l’accès à cet inventaire. Vérifiez le compte et ses droits de lecture.':'TigerSystem refused access to this inventory. Check the account and its read permissions.','La session TigerSystem a expiré; reconnectez le compte dans les paramètres.':'The TigerSystem session expired; reconnect the account in Settings.','La bobine TigerSystem sélectionnée n’est plus disponible.':'The selected TigerSystem spool is no longer available.','Reconnectez le stock TigerSystem pour modifier ce devis.':'Reconnect TigerSystem stock to edit this quote.',
     'Erreur inconnue':'Unknown error','Erreur de calcul':'Calculation error',
     'Données de calcul invalides.':'Invalid calculation data.','Sélectionnez une machine configurée dans les paramètres.':'Select a printer configured in Settings.',
     'Le taux de change de la devise sélectionnée est invalide.':'The selected currency exchange rate is invalid.',
@@ -81,7 +84,7 @@ function applyLocale(language) {
     'Envoyer la facture et le lien invité par e-mail après émission':'Email the invoice and guest link after issuing it',
     'E-mail':'Email','facultatif':'optional',
     'Chargement des devis…':'Loading quotes…','Chargement des devis disponibles…':'Loading available quotes…','Chargement des factures…':'Loading invoices…',
-    'Laissez vide pour utiliser le prix catalogue ou le coût réel de la bobine sélectionnée.':'Leave blank to use the catalogue price or the selected spool’s actual cost.',
+    'Laissez vide pour utiliser le prix catalogue ou le prix associé à la bobine dans le stock.':'Leave blank to use the catalogue price or the price associated with the selected stock spool.',
     'Part des impressions qui échouent. Cette provision couvre la matière, l’électricité, l’amortissement et l’entretien consommés par les essais ratés.':'Share of prints that fail. This allowance covers material, electricity, depreciation and maintenance used by failed attempts.',
     'Marge appliquée au coût de production pour calculer le prix de vente hors TVA.':'Margin applied to production cost to calculate the sale price before VAT.',
     'Description qui figurera sur le devis':'Description shown on the quote','Référence du devis ou nom du client':'Quote reference or customer name',
@@ -239,6 +242,13 @@ function stockSpoolLabel(spool) {
   return [spool.brand || (en ? 'Stock' : 'Stock'), spool.material, spool.color, `${weight} g ${en ? 'remaining' : 'restants'}`, lot ? `${en ? 'Lot' : 'Lot'} ${lot}` : '', spool.location]
     .filter(Boolean).join(' · ');
 }
+function updateTigerPriceRequirement(row,spool){
+  const input=row?.querySelector('.material-override_price');if(!input)return;
+  const required=spool?.external_source==='tigersystem'&&spool.purchase_cost_eur==null;
+  input.required=required;
+  if(required){input.placeholder=data.app_settings.language==='en'?'Required: price/kg':'Obligatoire : prix/kg';input.title=data.app_settings.language==='en'?'TigerSystem has no product price for this spool. Enter a price per kg; the external stock remains read-only.':'Aucun prix produit TigerSystem pour cette bobine. Saisissez un prix au kg; le stock externe reste en lecture seule.';}
+  else{input.placeholder='';input.title=data.app_settings.language==='en'?'Override price per kg; leave blank to use the catalogue or stock price.':'Prix personnalisé par kg; vide = prix catalogue ou prix du stock.';}
+}
 
 function currentMaterials() {
   return [...document.querySelectorAll('#materials-body tr')].map(row => ({
@@ -297,7 +307,7 @@ function fillMaterials(rows = null, appendOnly = false) {
     const brandCell = document.createElement('td');
     const brandSelect = document.createElement('select'); brandSelect.className = 'brand-select'; brandSelect.dataset.row = i;
     const all = document.createElement('option'); all.value = ''; all.textContent = data.app_settings.language === 'en' ? 'All' : 'Tous'; brandSelect.append(all);
-    const stockBrand = document.createElement('option'); stockBrand.value = STOCK_CATALOG_VALUE; stockBrand.textContent = data.app_settings.language === 'en' ? 'Saved stock' : 'Stock enregistré'; brandSelect.append(stockBrand);
+    const stockBrand = document.createElement('option'); stockBrand.value = STOCK_CATALOG_VALUE; stockBrand.textContent = stockOptions.some(item=>item.external_source==='tigersystem') ? (data.app_settings.language==='en'?'TigerSystem stock (read-only)':'Stock TigerSystem (lecture seule)') : (data.app_settings.language === 'en' ? 'Saved stock' : 'Stock enregistré'); brandSelect.append(stockBrand);
     for (const brand of brands) { const option = document.createElement('option'); option.value = brand; option.textContent = brand; brandSelect.append(option); }
     const previousSpool = stockOptions.find(item => item.id === previous[i].stock_id);
     const previousProduct = catalog.find(item => item.key === previous[i].product)
@@ -313,7 +323,8 @@ function fillMaterials(rows = null, appendOnly = false) {
     if (brandSelect.value === STOCK_CATALOG_VALUE) {
       for (const spool of stockOptions) {
         const option = document.createElement('option'); option.value = stockSpoolLabel(spool);
-        option.label = `${money(Number(spool.purchase_cost_eur || 0) * fxRate() * 1000 / Math.max(1, Number(spool.initial_weight_g || 1000)))}/kg · ${Number(spool.remaining_weight_g || 0).toFixed(0)} g`;
+        const priceLabel=spool.purchase_cost_eur==null?(data.app_settings.language==='en'?'Enter price/kg':'Saisir prix/kg'):`${money(Number(spool.purchase_cost_eur) * fxRate() * 1000 / Math.max(1, Number(spool.initial_weight_g || 1000)))}/kg`;
+        option.label = `${priceLabel} · ${Number(spool.remaining_weight_g || 0).toFixed(0)} g`;
         datalist.append(option);
       }
     } else {
@@ -363,6 +374,7 @@ function fillMaterials(rows = null, appendOnly = false) {
         const selected = stockOptions.find(spool => stockSpoolLabel(spool) === select.value);
         stockSelect.value = selected?.id || '';
         if (selected) select.value = stockSpoolLabel(selected);
+        updateTigerPriceRequirement(tr,selected);
       }
       scheduleCalculation();
     });
@@ -375,6 +387,7 @@ function fillMaterials(rows = null, appendOnly = false) {
         fillMaterials(updated);
       } else if (brandSelect.value === STOCK_CATALOG_VALUE) {
         select.value = '';
+        updateTigerPriceRequirement(tr,null);
       }
       scheduleCalculation();
     });
@@ -385,9 +398,9 @@ function fillMaterials(rows = null, appendOnly = false) {
     for (const [name,type,placeholder,step] of inputs) {
       const td = document.createElement('td'); const input = document.createElement('input');
       input.type = type; input.min = '0'; input.step = step; input.placeholder = placeholder; input.className = `material-${name}`; input.dataset.row = i;
-      if (name === 'override_price') input.title = data.app_settings.language==='en'?'Override price per kg; leave blank to use the catalogue price.':'Prix personnalisé par kg; vide = prix du catalogue.';
+      if (name === 'override_price') input.title = data.app_settings.language==='en'?'Override price per kg; leave blank to use the catalogue or stock price.':'Prix personnalisé par kg; vide = prix catalogue ou prix du stock.';
       input.value = name === 'model_g' ? previous[i].model : name === 'support_g' ? previous[i].support : previous[i].override;
-      td.append(input); tr.append(td);
+      td.append(input); tr.append(td);if(name==='override_price')updateTigerPriceRequirement(tr,previousSpool);
     }
     for (const cls of ['catalog-price','row-cost']) { const td=document.createElement('td'); td.className=cls; td.dataset.row=i; td.textContent='—'; tr.append(td); }
     const action = document.createElement('td'); const remove = document.createElement('button'); remove.type='button'; remove.className='row-remove'; remove.textContent='×'; remove.title=data.app_settings.language==='en'?`Remove material row ${i+1}`:`Supprimer la ligne ${i+1}`;
@@ -436,13 +449,14 @@ function payload() {
     const supports = Number(row.querySelector('.material-support_g').value || 0);
     const override = row.querySelector('.material-override_price').value;
     const stockId=row.querySelector('.stock-filament-select')?.value||'';const spool=stockOptions.find(item=>item.id===stockId);
-    const price = override !== '' ? Number(override) : (spool ? Number(spool.purchase_cost_eur)*fxRate()*1000/Math.max(1,Number(spool.initial_weight_g||1000)) : product ? Number(product.price_eur || 0) * fxRate() * 1000 / Math.max(1, Number(product.weight_g || 1000)) : 0);
+    const missingTigerPrice=Boolean(spool?.external_source==='tigersystem'&&spool.purchase_cost_eur==null&&override==='');
+    const price = override !== '' ? Number(override) : (spool && spool.purchase_cost_eur!=null ? Number(spool.purchase_cost_eur)*fxRate()*1000/Math.max(1,Number(spool.initial_weight_g||1000)) : product ? Number(product.price_eur || 0) * fxRate() * 1000 / Math.max(1, Number(product.weight_g || 1000)) : 0);
     const stockLabel=spool?`${spool.brand?spool.brand+' · ':''}${spool.material}${spool.color?' · '+spool.color:''}${spool.sku?' · '+spool.sku:''}`:'';
-    if (label || grams || supports || stockId) materials.push({product: product?.product || (stockCatalogSelected && spool ? spool.material : '') || label || spool?.material || 'Filament', product_key: product?.key || '', brand: product ? brandFor(product) : spool?.brand||(stockCatalogSelected?'Stock':selectedBrand), sku: product?.sku || spool?.sku||'', color: product?.color || spool?.color||'', format: product?.format || '', catalog_source:stockCatalogSelected?'stock':(product?'catalog':'custom'), model_g: grams, support_g: supports, price_eur_kg: price, stock_filament_id:stockId, stock_label:stockLabel});
+    if (label || grams || supports || stockId) materials.push({product: product?.product || (stockCatalogSelected && spool ? spool.material : '') || label || spool?.material || 'Filament', product_key: product?.key || '', brand: product ? brandFor(product) : spool?.brand||(stockCatalogSelected?'Stock':selectedBrand), sku: product?.sku || spool?.sku||'', color: product?.color || spool?.color||'', format: product?.format || '', catalog_source:stockCatalogSelected?'stock':(product?'catalog':'custom'), model_g: grams, support_g: supports, price_eur_kg: price, price_is_manual:Boolean(spool?.external_source==='tigersystem'&&override!==''), stock_filament_id:stockId, stock_label:stockLabel});
     const priceCell = row.querySelector('.catalog-price');
     const costCell = row.querySelector('.row-cost');
-    if (priceCell) priceCell.textContent = label ? `${money(price)}/kg` : '—';
-    if (costCell) costCell.textContent = label || grams || supports ? money((grams + supports) * price / 1000) : '—';
+    if (priceCell) priceCell.textContent = missingTigerPrice?(data.app_settings.language==='en'?'Enter price':'Prix à saisir'):label ? `${money(price)}/kg` : '—';
+    if (costCell) costCell.textContent = missingTigerPrice?'—':label || grams || supports ? money((grams + supports) * price / 1000) : '—';
   }
   const other_fees = currentFees().filter(fee => fee.name.trim() || Number(fee.price)>0).map(fee=>({name:fee.name.trim(),description:fee.description,price_eur:Number(fee.price||0),quantity:Number(fee.quantity||1)}));
   const inputMachine = {...machine, purchase_eur:Number(machine.purchase_eur||0)*fxRate(), maintenance_eur_h:Number(machine.maintenance_eur_h||0)*fxRate()};
@@ -924,8 +938,11 @@ async function loadBootstrap() {
 async function initCalculator() {
   try {
     await loadBootstrap();
-    try{const response=await fetch('/api/stock/filament-options');if(response.ok)stockOptions=await response.json();}catch{stockOptions=[];}
+    let stockOptionsError='';
+    try{const response=await fetch('/api/stock/filament-options');if(response.ok)stockOptions=await response.json();else{const failure=await response.json().catch(()=>({}));stockOptionsError=failure.detail||'Impossible de charger les bobines du stock.';}}catch(error){stockOptionsError=error.message||'Impossible de charger les bobines du stock.';stockOptions=[];}
+    const stockNote=$('stock-quote-note');if(stockNote&&data.app_settings.stock_source==='tigersystem')stockNote.textContent=data.app_settings.language==='en'?'TigerSystem stock is read-only. Product price is used when available; otherwise enter a per-kg override. Quotes do not deduct external stock.':'Le stock TigerSystem est en lecture seule. Le prix produit est repris s’il existe; sinon saisissez un prix forcé au kg. Les devis ne déduisent pas le stock externe.';
     fillMachines(); fillRegions(); fillMaterials([{}]); renderFees([{name:'',price:'',quantity:'1'}]); applyQuoteDefaults(); paintFreshness(); renderCatalogStatuses();
+    if(stockOptionsError)setQuoteStatus(stockOptionsError,true);
     $('quote-validity').value=data.app_settings.language==='en'&&data.app_settings.default_validity==='30 jours'?'30 days':(data.app_settings.default_validity||'30 jours');
     $('region').addEventListener('change',()=>{if($('region').value==='Personnel')$('manual-rate').value=personalElectricityRate()??'';});
     const pricingControls = new Set(['machine','quantity','hours','minutes','region','labor-minutes','failure','markup','vat']);
@@ -1050,6 +1067,11 @@ async function createQuote(sendByEmail = false) {
       && Number(row.querySelector('.material-model_g')?.value || 0) + Number(row.querySelector('.material-support_g')?.value || 0) > 0
       && !row.querySelector('.stock-filament-select')?.value);
     if (incompleteStockRow) throw new Error(english?'Select a saved stock spool for every non-empty stock line.':'Sélectionnez une bobine enregistrée pour chaque ligne de stock utilisée.');
+    const missingTigerPrice=[...document.querySelectorAll('#materials-body tr')].some(row=>{
+      const spool=stockOptions.find(item=>item.id===row.querySelector('.stock-filament-select')?.value);
+      return spool?.external_source==='tigersystem'&&spool.purchase_cost_eur==null&&!row.querySelector('.material-override_price')?.value.trim();
+    });
+    if(missingTigerPrice)throw new Error(english?'Enter an override price per kg for the selected TigerSystem spool.':'Saisissez un prix forcé au kg pour la bobine TigerSystem sélectionnée.');
     if (currencyCode()!=='EUR'&&!data.currency_rates?.rates?.[currencyCode()]) throw new Error(english?'ECB exchange rates are unavailable. Refresh the sources first.':'Les taux BCE sont indisponibles. Actualisez les sources avant ce devis.');
     if (inputs.region === 'Personnel' && inputs.electricity_rate === null) throw new Error(english?'Configure the personal electricity rate in Settings.':'Configurez le tarif électrique personnel dans les paramètres.');
     if (recipient && !$('client-email').checkValidity()) throw new Error(english?'Enter a valid customer email address.':'Saisissez une adresse e-mail client valide.');

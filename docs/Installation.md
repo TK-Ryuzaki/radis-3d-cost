@@ -120,3 +120,28 @@ Avant chaque mise à jour, sauvegardez PostgreSQL, `data`, `devis` et `redis-dat
 Après sauvegarde, sélectionnez **Pull and redeploy** dans Portainer ou exécutez `docker compose pull && docker compose up -d`. Les mises à jour peuvent modifier le schéma de base. Pour revenir en arrière, restaurez une sauvegarde complète de la base et des fichiers prise ensemble et redéployez l’image correspondante; ne démarrez pas une ancienne image sur une base migrée sans restauration.
 
 Après le redémarrage, connectez-vous comme Admin et lancez **Paramètres → Système → Lancer le contrôle**. Confirmez que PostgreSQL, les réglages, les documents et Redis sont accessibles; un worker absent apparaît comme avertissement. Consultez aussi les erreurs ou tâches partielles dans l’historique de la même page avant de remettre l’application en service.
+
+## Environnement de développement isolé
+
+Après validation du workflow GitHub Actions, la branche `Dev` publie des images de test sous les tags `ghcr.io/tk-ryuzaki/3dcost:dev` et `ghcr.io/tk-ryuzaki/3dcost:brother-print-dev`. Ces tags sont distincts des images de production (`latest` et tags de version). Le fichier [`compose.dev.yaml`](../compose.dev.yaml) les tire directement; Portainer n’a pas à construire le code sur le NAS. Le fichier [`.env.dev.example`](../.env.dev.example) est un modèle sans secrets.
+
+Sur Vaerminia, crée ces dossiers. Pour exécuter Compose en ligne de commande, clone la branche `Dev` afin d’obtenir les fichiers de stack; avec le Web editor de Portainer, colle `compose.dev.yaml` et reporte les valeurs du modèle dans **Environment variables** :
+
+```sh
+mkdir -p /volume1/docker/3dcost_dev/{data,devis,postgres-data,redis-data}
+git clone --branch Dev https://github.com/TK-Ryuzaki/radis-3d-cost.git
+cd radis-3d-cost
+cp .env.dev.example .env.dev
+```
+
+Remplace `POSTGRES_PASSWORD` et `INITIAL_ADMIN_PASSWORD` dans `.env.dev` par deux secrets différents (par exemple `openssl rand -hex 32`). Vérifie que `DATA_ROOT` pointe vers `/volume1/docker/3dcost_dev`; ne le règle jamais sur le dossier de production. `APP_BIND_IP=172.16.0.16` et `APP_HOST_PORT=8085` permettent à Caddy sur OPNsense (`172.16.0.10`) de joindre cette instance sans réutiliser le port de production. Configure son domaine de test vers `172.16.0.16:8085` et limite l’accès au port 8085 au serveur Caddy dans le pare-feu. `COOKIE_SECURE=true` est prévu pour le domaine HTTPS.
+
+Lance l’instance avec :
+
+```sh
+docker compose -f compose.dev.yaml --env-file .env.dev pull
+docker compose -f compose.dev.yaml --env-file .env.dev up -d
+docker compose -f compose.dev.yaml --env-file .env.dev ps
+```
+
+Dans Portainer, crée une stack avec `compose.dev.yaml` et définis les variables de `.env.dev.example` dans **Environment variables**. Tu peux utiliser le Web editor ou la source Git; Portainer tire les images publiées depuis GHCR et n’a pas à construire le code. Après un push validé sur `Dev`, choisis **Pull and redeploy** pour récupérer les images récentes. Les containers et dossiers de données restent distincts de la production; ne monte pas les dossiers de production et n’importe pas de données de production dans cette base de test.
