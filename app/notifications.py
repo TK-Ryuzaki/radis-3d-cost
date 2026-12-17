@@ -36,7 +36,7 @@ def refresh_alerts() -> int:
         state = read_state(include_documents=False)
         settings = state.get("app_settings", {})
         with connect_database() as connection:
-            if settings.get("notifications_stock_enabled", True):
+            if settings.get("notifications_stock_enabled", True) and settings.get("stock_source", "local") == "local":
                 filaments = connection.execute(
                     """SELECT id,brand,material,color,remaining_weight_g,low_stock_alert_enabled,
                               low_stock_alert_mode,low_stock_alert_threshold_g
