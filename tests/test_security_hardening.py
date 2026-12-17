@@ -605,7 +605,7 @@ class WebSecurityTests(unittest.TestCase):
 
         read_state.assert_called_once_with(include_documents=False)
         render_label.assert_called_once_with("description", settings)
-        send_label.assert_called_once_with(image, "17x54", "192.168.1.25", "QL-820NWB")
+        send_label.assert_called_once_with(image, "17x54", "192.168.1.25", "QL-820NWB", ["192.168.1.25"])
         self.assertEqual(result["status"], "sent")
 
     def test_stock_spool_cost_and_description_are_loaded_from_database(self) -> None:
