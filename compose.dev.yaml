@@ -1,0 +1,113 @@
+name: radis-3d-cost-dev
+
+x-radis-build: &radis-build
+  context: .
+  dockerfile: Dockerfile
+  args:
+    APP_VERSION: ${APP_VERSION:-dev}
+
+x-radis-runtime: &radis-runtime
+  image: radis-3d-cost:dev
+  pull_policy: build
+  build: *radis-build
+  environment: &radis-environment
+    DATA_DIR: /data
+    QUOTE_DIR: /devis
+    SMTP_ENCRYPTION_KEY_FILE: ${SMTP_ENCRYPTION_KEY_FILE:-/data/.smtp-encryption.key}
+    PGHOST: postgres
+    PGPORT: "5432"
+    PGDATABASE: ${POSTGRES_DB:-radis_dev}
+    PGUSER: ${POSTGRES_USER:-radis_dev}
+    PGPASSWORD: ${POSTGRES_PASSWORD:?Configure POSTGRES_PASSWORD dans .env.dev}
+    REDIS_URL: redis://redis:6379/0
+    RQ_QUEUE: radis-background
+    COOKIE_SECURE: ${COOKIE_SECURE:-true}
+    INITIAL_ADMIN_PASSWORD: ${INITIAL_ADMIN_PASSWORD:-}
+    PUID: ${PUID:-1001}
+    PGID: ${PGID:-1001}
+  volumes: &radis-volumes
+    - ${DATA_ROOT:?Configure DATA_ROOT dans .env.dev}/data:/data
+    - ${DATA_ROOT:?Configure DATA_ROOT dans .env.dev}/devis:/devis
+  depends_on: &radis-dependencies
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+
+services:
+  radis-3d-cost:
+    <<: *radis-runtime
+    container_name: radis-3d-cost-dev
+    ports:
+      - "${APP_BIND_IP:-127.0.0.1}:${APP_HOST_PORT:-8085}:8080"
+
+  radis-3d-worker:
+    <<: *radis-runtime
+    container_name: radis-3d-worker-dev
+    command: ["python", "-m", "app.worker"]
+
+  radis-brother-print:
+    image: ghcr.io/tk-ryuzaki/3dcost:brother-print-latest
+    pull_policy: always
+    container_name: radis-brother-print-dev
+    restart: unless-stopped
+    user: "${PUID:-1001}:${PGID:-1001}"
+    environment:
+      BROTHER_PRINT_TOKEN_FILE: /data/.brother-print-token
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+    volumes:
+      - ${DATA_ROOT:?Configure DATA_ROOT dans .env.dev}/data:/data:ro
+    expose:
+      - "8090"
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid
+    cap_drop: ["ALL"]
+    security_opt:
+      - no-new-privileges:true
+
+  postgres:
+    image: postgres:17-alpine
+    container_name: radis-3d-postgres-dev
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-radis_dev}
+      POSTGRES_USER: ${POSTGRES_USER:-radis_dev}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Configure POSTGRES_PASSWORD dans .env.dev}
+    volumes:
+      - ${DATA_ROOT:?Configure DATA_ROOT dans .env.dev}/postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  redis-data-init:
+    image: alpine:3.22
+    container_name: radis-3d-redis-permissions-dev
+    restart: "no"
+    user: "0:0"
+    environment:
+      PUID: ${PUID:-1001}
+      PGID: ${PGID:-1001}
+    command: ["sh", "-c", "mkdir -p /data && chown -R \"$${PUID}:$${PGID}\" /data"]
+    volumes:
+      - ${DATA_ROOT:?Configure DATA_ROOT dans .env.dev}/redis-data:/data
+
+  redis:
+    image: redis:7-alpine
+    container_name: radis-3d-redis-dev
+    restart: unless-stopped
+    user: "${PUID:-1001}:${PGID:-1001}"
+    command: ["redis-server", "--appendonly", "yes", "--save", "60", "1000"]
+    volumes:
+      - ${DATA_ROOT:?Configure DATA_ROOT dans .env.dev}/redis-data:/data
+    depends_on:
+      redis-data-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
