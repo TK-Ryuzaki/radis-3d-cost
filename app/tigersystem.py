@@ -241,12 +241,21 @@ def _number(value: Any, default: float = 0.0) -> float:
     return result if result >= 0 and result < 1_000_000_000 else default
 
 
+def _normalized(value: Any) -> str:
+    return " ".join(str(value or "").strip().casefold().split())
+
+
 def _location(data: dict[str, Any], racks: dict[str, str]) -> str:
-    rack = data.get("rack") if isinstance(data.get("rack"), dict) else {}
-    rack_id = str(rack.get("id") or data.get("rack_id") or "")
-    rack_name = racks.get(rack_id, rack_id)
-    level = rack.get("level", data.get("level"))
-    position = rack.get("position", data.get("position"))
+    direct = str(data.get("location") or data.get("storage_location") or "").strip()
+    if direct:
+        return direct[:120]
+    rack_value = data.get("rack")
+    rack = rack_value if isinstance(rack_value, dict) else {}
+    rack_id = str(rack.get("id") or rack.get("rack_id") or data.get("rack_id") or data.get("rackId") or "")
+    rack_id = rack_id.rsplit("/", 1)[-1]
+    rack_name = str(rack.get("name") or rack.get("label") or data.get("rack_name") or racks.get(rack_id) or rack_id)
+    level = rack.get("level", data.get("level", data.get("rack_level")))
+    position = rack.get("position", data.get("position", data.get("rack_position")))
     slot = ""
     try:
         if level is not None:
@@ -255,10 +264,69 @@ def _location(data: dict[str, Any], racks: dict[str, str]) -> str:
             slot += str(int(position) + 1)
     except (TypeError, ValueError, OverflowError):
         slot = ""
-    return " · ".join(part for part in (rack_name, slot) if part)
+    mapped = " · ".join(part for part in (rack_name, slot) if part)
+    if mapped:
+        return mapped
+    # A few older/alternate clients store a printable location directly.
+    if isinstance(rack_value, str) and rack_value.strip():
+        return rack_value.rsplit("/", 1)[-1][:120]
+    return ""
 
 
-def _inventory_rows(spools: list[dict[str, Any]], racks: dict[str, str]) -> list[dict[str, Any]]:
+def _product_price(spool: dict[str, Any], products: list[dict[str, Any]], brand: str, material: str) -> float | None:
+    """Return an optional TigerSystem product price only for an unambiguous exact match.
+
+    TigerSystem stores buyPriceHt on product records, not on each physical spool.
+    This is therefore a product-level estimate, not the spool's purchase history.
+    """
+    candidates: list[dict[str, Any]] = []
+    product_id = str(spool.get("id_product") or "").strip()
+    sku = _normalized(spool.get("sku") or spool.get("barcode"))
+    color = _normalized(spool.get("name") or spool.get("color_name"))
+    series = _normalized(spool.get("series"))
+    target_brand, target_material = _normalized(brand), _normalized(material)
+
+    for product in products:
+        price = product.get("buyPriceHt")
+        if price is None:
+            continue
+        try:
+            price_value = float(str(price).replace(",", "."))
+        except (TypeError, ValueError):
+            continue
+        if not 0 <= price_value < 1_000_000_000:
+            continue
+
+        product_key = str(product.get("key") or "").strip()
+        label = product.get("label") if isinstance(product.get("label"), dict) else {}
+        seed = product.get("cloudSeed") if isinstance(product.get("cloudSeed"), dict) else {}
+        if product_id and (product_key == f"tt:{product_id}" or str(product.get("id_product") or "") == product_id):
+            candidates.append({"price": price_value, "id": product.get("_id")})
+            continue
+
+        product_sku = _normalized(product.get("sku") or product.get("ean") or label.get("sku") or seed.get("sku"))
+        if sku and product_sku and sku == product_sku:
+            candidates.append({"price": price_value, "id": product.get("_id")})
+            continue
+
+        product_brand = _normalized(label.get("brand") or seed.get("brand"))
+        product_material = _normalized(label.get("material") or seed.get("material"))
+        product_color = _normalized(label.get("colorName") or label.get("color_name") or seed.get("colorName") or seed.get("color_name"))
+        product_series = _normalized(label.get("series") or seed.get("series"))
+        if not (target_brand and target_material and color and product_brand == target_brand
+                and product_material == target_material and product_color == color):
+            continue
+        if series and product_series and series != product_series:
+            continue
+        candidates.append({"price": price_value, "id": product.get("_id")})
+
+    if not candidates:
+        return None
+    prices = {candidate["price"] for candidate in candidates}
+    return next(iter(prices)) if len(prices) == 1 else None
+
+
+def _inventory_rows(spools: list[dict[str, Any]], racks: dict[str, str], products: list[dict[str, Any]]) -> list[dict[str, Any]]:
     brands, materials = _lookup_tables()
     rows: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -277,6 +345,9 @@ def _inventory_rows(spools: list[dict[str, Any]], racks: dict[str, str]) -> list
         initial = _number(data.get("measure_gr", data.get("measure", data.get("capacity"))), remaining)
         brand_id = str(data.get("id_brand", ""))
         material_id = str(data.get("id_material", ""))
+        brand = brands.get(brand_id, str(data.get("brand") or (f"TigerTag #{brand_id}" if brand_id else "TigerTag")))
+        material = materials.get(material_id, str(data.get("material") or (f"Matière #{material_id}" if material_id else "Filament")))
+        product_price = _product_price(data, products, brand, material)
         updated = data.get("updated_at")
         if isinstance(updated, dict) and updated.get("seconds") is not None:
             try:
@@ -287,14 +358,15 @@ def _inventory_rows(spools: list[dict[str, Any]], racks: dict[str, str]) -> list
             received_at = ""
         rows.append({
             "id": spool_id,
-            "brand": brands.get(brand_id, str(data.get("brand") or (f"TigerTag #{brand_id}" if brand_id else "TigerTag"))),
-            "material": materials.get(material_id, str(data.get("material") or (f"Matière #{material_id}" if material_id else "Filament"))),
+            "brand": brand,
+            "material": material,
             "color": str(data.get("name") or data.get("color_name") or ""),
             "product_key": str(data.get("series") or ""),
             "sku": str(data.get("sku") or data.get("barcode") or ""),
             "initial_weight_g": initial,
             "remaining_weight_g": remaining,
-            "purchase_cost_eur": None,
+            "purchase_cost_eur": product_price,
+            "purchase_cost_source": "TigerSystem · prix produit HT" if product_price is not None else "",
             "location": _location(data, racks),
             "lot_code": spool_id,
             "notes": str(data.get("message") or ""),
@@ -334,8 +406,12 @@ def read_inventory(email: str, password: str) -> dict[str, Any]:
         rack_docs = _firestore_collection(token, project_id, "racks")
     except TigerSystemError:
         rack_docs = []
-    racks = {str(item.get("_id")): str(item.get("name") or item.get("_id")) for item in rack_docs}
-    rows = _inventory_rows(spools, racks)
+    try:
+        product_docs = _firestore_collection(token, project_id, "products")
+    except TigerSystemError:
+        product_docs = []
+    racks = {str(item.get("_id")): str(item.get("name") or item.get("label") or item.get("_id")) for item in rack_docs}
+    rows = _inventory_rows(spools, racks, product_docs)
     with _LOCK:
         _INVENTORIES[key] = {"filaments": rows, "count": len(rows), "expires_at": now + INVENTORY_CACHE_SECONDS}
     return {"filaments": [dict(row) for row in rows], "count": len(rows)}

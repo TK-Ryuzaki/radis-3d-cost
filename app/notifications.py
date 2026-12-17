@@ -36,41 +36,42 @@ def refresh_alerts() -> int:
         state = read_state(include_documents=False)
         settings = state.get("app_settings", {})
         with connect_database() as connection:
-            if settings.get("notifications_stock_enabled", True) and settings.get("stock_source", "local") == "local":
-                filaments = connection.execute(
-                    """SELECT id,brand,material,color,remaining_weight_g,low_stock_alert_enabled,
-                              low_stock_alert_mode,low_stock_alert_threshold_g
-                       FROM radis_stock_filaments WHERE archived_at IS NULL"""
-                ).fetchall()
-                grouped: dict[str, list[tuple[Any, ...]]] = {}
-                for row in filaments:
-                    if not row[5]:
-                        continue
-                    if row[6] == "material":
-                        material = str(row[2] or "").strip()
-                        if material:
-                            grouped.setdefault(material.casefold(), []).append(row)
-                        continue
-                    remaining, threshold = float(row[4]), float(row[7])
-                    if remaining <= threshold:
-                        identity = _key("spool", row[0])
-                        label = " · ".join(str(value).strip() for value in (row[1], row[2], row[3], row[0][:8]) if value)
-                        active[f"filament:{identity}"] = (
-                            "stock", "filament_low", f"Bobine sous le seuil : {label}",
-                            f"Poids restant {remaining:g} g (seuil {threshold:g} g).", "/stock",
-                        )
-                # A material-level alert is unique for each normalized material even when
-                # several spool rows opted into that mode.
-                for normalized, rows in grouped.items():
-                    material = str(rows[0][2]).strip()
-                    total = sum(float(row[4]) for row in filaments if str(row[2] or "").strip().casefold() == normalized)
-                    threshold = max(float(row[7]) for row in rows)
-                    if total <= threshold:
-                        identity = _key("material", normalized)
-                        active[f"filament:{identity}"] = (
-                            "stock", "filament_low", f"Stock bas : {material}",
-                            f"Stock total {total:g} g (seuil {threshold:g} g).", "/stock",
-                        )
+            if settings.get("notifications_stock_enabled", True):
+                if settings.get("stock_source", "local") == "local":
+                    filaments = connection.execute(
+                        """SELECT id,brand,material,color,remaining_weight_g,low_stock_alert_enabled,
+                                  low_stock_alert_mode,low_stock_alert_threshold_g
+                           FROM radis_stock_filaments WHERE archived_at IS NULL"""
+                    ).fetchall()
+                    grouped: dict[str, list[tuple[Any, ...]]] = {}
+                    for row in filaments:
+                        if not row[5]:
+                            continue
+                        if row[6] == "material":
+                            material = str(row[2] or "").strip()
+                            if material:
+                                grouped.setdefault(material.casefold(), []).append(row)
+                            continue
+                        remaining, threshold = float(row[4]), float(row[7])
+                        if remaining <= threshold:
+                            identity = _key("spool", row[0])
+                            label = " · ".join(str(value).strip() for value in (row[1], row[2], row[3], row[0][:8]) if value)
+                            active[f"filament:{identity}"] = (
+                                "stock", "filament_low", f"Bobine sous le seuil : {label}",
+                                f"Poids restant {remaining:g} g (seuil {threshold:g} g).", "/stock",
+                            )
+                    # A material-level alert is unique for each normalized material even when
+                    # several spool rows opted into that mode.
+                    for normalized, rows in grouped.items():
+                        material = str(rows[0][2]).strip()
+                        total = sum(float(row[4]) for row in filaments if str(row[2] or "").strip().casefold() == normalized)
+                        threshold = max(float(row[7]) for row in rows)
+                        if total <= threshold:
+                            identity = _key("material", normalized)
+                            active[f"filament:{identity}"] = (
+                                "stock", "filament_low", f"Stock bas : {material}",
+                                f"Stock total {total:g} g (seuil {threshold:g} g).", "/stock",
+                            )
                 materials = connection.execute(
                     """SELECT id,name,quantity,unit,minimum_quantity
                        FROM radis_stock_materials WHERE archived_at IS NULL AND low_stock_alert_enabled=TRUE"""

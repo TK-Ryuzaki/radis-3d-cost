@@ -1093,13 +1093,28 @@ async def security_headers(request: Request, call_next: Any) -> Response:
             if path.startswith("/api/stock"):
                 stock_settings = read_state(include_documents=False).get("app_settings", {})
                 if stock_settings.get("stock_source") == "tigersystem":
-                    if request.method not in {"GET", "HEAD", "OPTIONS"}:
+                    safe_methods = {"GET", "HEAD", "OPTIONS"}
+                    readable_paths = {"/api/stock", "/api/stock/filament-options"}
+                    local_material_writes = (
+                        (request.method == "POST" and path in {"/api/stock/materials", "/api/stock/categories"})
+                        or (request.method in {"PUT", "DELETE"} and bool(
+                            re.fullmatch(r"/api/stock/(?:materials|categories)/[a-f0-9]{32}", path)
+                        ))
+                        or (request.method == "POST" and bool(
+                            re.fullmatch(r"/api/stock/material/[a-f0-9]{32}/movement", path)
+                        ))
+                    )
+                    if request.method in safe_methods and path in readable_paths:
+                        pass
+                    elif local_material_writes:
+                        pass
+                    elif request.method in safe_methods:
                         return secure_response(JSONResponse(status_code=409, content={
-                            "detail": "Le stock TigerSystem est en lecture seule depuis RADIS."
+                            "detail": "Cette fonction concerne uniquement les filaments locaux; les matériels restent gérés dans RADIS."
                         }))
-                    if path not in {"/api/stock", "/api/stock/filament-options"}:
+                    else:
                         return secure_response(JSONResponse(status_code=409, content={
-                            "detail": "Cette fonction est disponible uniquement avec le stock local RADIS."
+                            "detail": "TigerSystem gère les filaments en lecture seule; seules les opérations sur le stock matériel local sont disponibles."
                         }))
 
             if request.method not in {"GET", "HEAD", "OPTIONS"}:
@@ -2825,6 +2840,46 @@ def canonicalize_stock_materials(inputs: dict[str, Any], exchange_rate: float) -
         if not item_id:
             line.pop("stock_label", None)
             continue
+        if item_id.startswith("tigersystem:"):
+            settings = read_state(include_documents=False).get("app_settings", {})
+            if settings.get("stock_source") != "tigersystem":
+                raise HTTPException(status_code=409, detail="Reconnectez le stock TigerSystem pour modifier ce devis.")
+            try:
+                inventory = read_tigersystem_inventory(
+                    str(settings.get("tigersystem_email") or ""), decrypt_tigersystem_password(settings))
+            except TigerSystemError as exc:
+                raise HTTPException(status_code=502, detail=str(exc)) from exc
+            external_id = item_id.removeprefix("tigersystem:")
+            spool = next((row for row in inventory["filaments"]
+                          if row.get("external_source") == "tigersystem" and row.get("external_id") == external_id), None)
+            if not spool or float(spool.get("remaining_weight_g") or 0) <= 0:
+                raise HTTPException(status_code=409, detail="La bobine TigerSystem sélectionnée n’est plus disponible.")
+            try:
+                supplied_price = float(line.get("price_eur_kg") or 0)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise HTTPException(status_code=422, detail="Le prix du filament TigerSystem est invalide.") from exc
+            if not math.isfinite(supplied_price) or supplied_price < 0 or supplied_price > 1_000_000:
+                raise HTTPException(status_code=422, detail="Le prix du filament TigerSystem est hors limites.")
+            if line.get("price_is_manual"):
+                price_eur_kg = supplied_price
+            elif spool.get("purchase_cost_eur") is not None:
+                price_eur_kg = float(spool["purchase_cost_eur"]) * exchange_rate * 1000 / max(1.0, float(spool.get("initial_weight_g") or 1000))
+            else:
+                raise HTTPException(status_code=422, detail="Aucun prix TigerSystem n’est associé à ce produit. Saisissez un prix forcé au kg.")
+            parts = [str(value).strip() for value in (spool.get("brand"), spool.get("material"), spool.get("product_key"), spool.get("color"), spool.get("sku")) if value]
+            line.update({
+                "brand": str(spool.get("brand") or ""),
+                "product": str(spool.get("material") or "Filament"),
+                "color": str(spool.get("color") or ""),
+                "sku": str(spool.get("sku") or ""),
+                "format": "TigerSystem",
+                "catalog_source": "stock",
+                "price_eur_kg": price_eur_kg,
+            })
+            line.pop("price_is_manual", None)
+            line.pop("stock_filament_id", None)
+            line["stock_label"] = " · ".join(parts)[:300]
+            continue
         if not re.fullmatch(r"[a-f0-9]{32}", item_id):
             raise HTTPException(status_code=422, detail="La bobine sélectionnée est invalide.")
         query = """SELECT brand,material,color,sku,lot_code,purchase_cost_eur,initial_weight_g
@@ -4281,18 +4336,38 @@ def get_stock(history_limit: int = 1000) -> dict[str, Any]:
     state = read_state(include_documents=False)
     app_settings = state.get("app_settings", {})
     if app_settings.get("stock_source") == "tigersystem":
+        filament_error = ""
         try:
             inventory = read_tigersystem_inventory(
                 str(app_settings.get("tigersystem_email") or ""),
                 decrypt_tigersystem_password(app_settings),
             )
+            filaments = inventory["filaments"]
         except TigerSystemError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
-        except HTTPException:
-            raise
-        return {"filaments": inventory["filaments"], "materials": [], "categories": [], "movements": [],
+            filament_error = str(exc)
+            filaments = []
+        except HTTPException as exc:
+            filament_error = str(exc.detail)
+            filaments = []
+        with connect_database() as connection:
+            materials = connection.execute(
+                """SELECT id,name,category,quantity,unit,minimum_quantity,unit_cost_eur,location,sku,notes,created_by,updated_at,low_stock_alert_enabled
+                   FROM radis_stock_materials WHERE archived_at IS NULL ORDER BY lower(category),lower(name)"""
+            ).fetchall()
+            movements = connection.execute(
+                """SELECT id,item_type,item_id,movement_type,quantity,unit,total_cost_eur,reference,details,actor,occurred_at,item_label
+                   FROM radis_stock_movements WHERE item_type='material'
+                   ORDER BY occurred_at DESC,id DESC LIMIT %s""", (history_limit,)
+            ).fetchall()
+            categories = connection.execute("SELECT id,name FROM radis_stock_categories ORDER BY lower(name)").fetchall()
+        return {"filaments": filaments, "filament_error": filament_error,
+                "materials": [material_stock_row(row) for row in materials],
+                "categories": [{"id": row[0], "name": row[1]} for row in categories],
+                "movements": [{"id": row[0], "item_type": row[1], "item_id": row[2], "type": row[3], "quantity": float(row[4]),
+                               "unit": row[5], "total_cost_eur": float(row[6]), "reference": row[7], "details": row[8],
+                               "actor": row[9], "occurred_at": row[10].isoformat(), "item_label": row[11]} for row in movements],
                 "catalog": [], "currency": app_settings.get("currency", "EUR"), "source": "tigersystem",
-                "source_name": "TigerSystem", "read_only": True,
+                "source_name": "TigerSystem", "read_only": False, "filaments_read_only": True,
                 "label_printer": {"qr_enabled": False, "description_enabled": False},
                 "language": app_settings.get("language", "fr")}
     with connect_database() as connection:
@@ -4318,6 +4393,7 @@ def get_stock(history_limit: int = 1000) -> dict[str, Any]:
                            "actor": row[9], "occurred_at": row[10].isoformat(), "item_label": row[11]} for row in movements],
             "catalog": state.get("catalog", []), "currency": state.get("app_settings", {}).get("currency", "EUR"),
             "source": "local", "source_name": "RADIS", "read_only": False,
+            "filaments_read_only": False,
             "label_printer": {
                 "qr_enabled": bool(state.get("app_settings", {}).get("stock_round_printer_enabled") and state.get("app_settings", {}).get("stock_round_printer_ip")),
                 "description_enabled": bool(state.get("app_settings", {}).get("stock_description_printer_enabled") and state.get("app_settings", {}).get("stock_description_printer_ip")),
@@ -4746,10 +4822,21 @@ def download_stock_export(export_id: str) -> Response:
 
 @app.get("/api/stock/filament-options")
 def stock_filament_options() -> list[dict[str, Any]]:
-    # TigerSystem does not expose purchase cost and RADIS must not let quote
-    # edits or stock consumption write back to its external inventory.
-    if read_state(include_documents=False).get("app_settings", {}).get("stock_source") == "tigersystem":
-        return []
+    settings = read_state(include_documents=False).get("app_settings", {})
+    if settings.get("stock_source") == "tigersystem":
+        try:
+            inventory = read_tigersystem_inventory(
+                str(settings.get("tigersystem_email") or ""), decrypt_tigersystem_password(settings))
+        except TigerSystemError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        return [{"id": f"tigersystem:{row['external_id']}", "external_source": "tigersystem",
+                 "external_id": row["external_id"], "brand": row["brand"], "material": row["material"],
+                 "product_key": row.get("product_key", ""), "color": row["color"], "sku": row["sku"],
+                 "lot_code": row.get("lot_code", ""), "initial_weight_g": float(row["initial_weight_g"]),
+                 "remaining_weight_g": float(row["remaining_weight_g"]),
+                 "purchase_cost_eur": row.get("purchase_cost_eur"),
+                 "purchase_cost_source": row.get("purchase_cost_source", ""), "location": row.get("location", "")}
+                for row in inventory["filaments"] if float(row.get("remaining_weight_g") or 0) > 0]
     with connect_database() as connection:
         rows = connection.execute(
             """SELECT id,brand,material,color,sku,initial_weight_g,remaining_weight_g,purchase_cost_eur,location
