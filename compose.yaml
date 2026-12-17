@@ -1,6 +1,6 @@
 services:
   radis-3d-cost:
-    image: ghcr.io/tk-ryuzaki/3dcost:latest
+    image: ghcr.io/tk-ryuzaki/3dcost:v0.6.14
     pull_policy: always
     container_name: radis-3d-cost
     restart: unless-stopped
@@ -21,27 +21,43 @@ services:
       INITIAL_ADMIN_PASSWORD: ${INITIAL_ADMIN_PASSWORD:-}
       PUID: ${PUID:-1001}
       PGID: ${PGID:-1001}
+      BROTHER_PRINT_TOKEN_FILE: /printer-auth/.brother-print-token
+      BROTHER_PRINT_ALLOWED_IPS_FILE: /printer-policy/allowed-ips.json
     volumes:
       - ${DATA_ROOT:-/volume1/docker/radis-3d-cost}/data:/data
       - ${DATA_ROOT:-/volume1/docker/radis-3d-cost}/devis:/devis
+      - brother-print-auth:/printer-auth
+      - brother-print-policy:/printer-policy
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
+      brother-print-auth-init:
+        condition: service_completed_successfully
+    networks:
+      - backend
+      - printer-bridge
 
   radis-brother-print:
-    image: ghcr.io/tk-ryuzaki/3dcost:brother-print-latest
+    image: ghcr.io/tk-ryuzaki/3dcost:brother-print-v0.6.14
     pull_policy: always
     container_name: radis-brother-print
     restart: unless-stopped
     user: "${PUID:-1001}:${PGID:-1001}"
     environment:
-      BROTHER_PRINT_TOKEN_FILE: /data/.brother-print-token
+      BROTHER_PRINT_TOKEN_FILE: /printer-auth/.brother-print-token
+      BROTHER_PRINT_ALLOWED_IPS_FILE: /printer-policy/allowed-ips.json
       PYTHONDONTWRITEBYTECODE: "1"
       PYTHONUNBUFFERED: "1"
     volumes:
-      - ${DATA_ROOT:-/volume1/docker/radis-3d-cost}/data:/data:ro
+      - brother-print-auth:/printer-auth:ro
+      - brother-print-policy:/printer-policy:ro
+    depends_on:
+      brother-print-auth-init:
+        condition: service_completed_successfully
+    networks:
+      - printer-bridge
     expose:
       - "8090"
     read_only: true
@@ -52,7 +68,7 @@ services:
       - no-new-privileges:true
 
   radis-3d-worker:
-    image: ghcr.io/tk-ryuzaki/3dcost:latest
+    image: ghcr.io/tk-ryuzaki/3dcost:v0.6.14
     pull_policy: always
     container_name: radis-3d-worker
     restart: unless-stopped
@@ -72,17 +88,26 @@ services:
       INITIAL_ADMIN_PASSWORD: ${INITIAL_ADMIN_PASSWORD:-}
       PUID: ${PUID:-1001}
       PGID: ${PGID:-1001}
+      BROTHER_PRINT_TOKEN_FILE: /printer-auth/.brother-print-token
+      BROTHER_PRINT_ALLOWED_IPS_FILE: /printer-policy/allowed-ips.json
     volumes:
       - ${DATA_ROOT:-/volume1/docker/radis-3d-cost}/data:/data
       - ${DATA_ROOT:-/volume1/docker/radis-3d-cost}/devis:/devis
+      - brother-print-auth:/printer-auth
+      - brother-print-policy:/printer-policy
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
+      brother-print-auth-init:
+        condition: service_completed_successfully
+    networks:
+      - backend
+      - printer-bridge
 
   postgres:
-    image: postgres:17-alpine
+    image: postgres:17-alpine@sha256:af0fdbc877fc571fd90e131fc083cd84b6ab35e2123a34192592c016cffb8428
     container_name: radis-3d-postgres
     restart: unless-stopped
     environment:
@@ -91,6 +116,8 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Configure POSTGRES_PASSWORD dans l'environnement de la stack}
     volumes:
       - ${DATA_ROOT:-/volume1/docker/radis-3d-cost}/postgres-data:/var/lib/postgresql/data
+    networks:
+      - backend
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
       interval: 10s
@@ -98,7 +125,7 @@ services:
       retries: 10
 
   redis-data-init:
-    image: alpine:3.22
+    image: alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
     container_name: radis-3d-redis-permissions
     restart: "no"
     user: "0:0"
@@ -110,13 +137,15 @@ services:
       - ${DATA_ROOT:-/volume1/docker/radis-3d-cost}/redis-data:/data
 
   redis:
-    image: redis:7-alpine
+    image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     container_name: radis-3d-redis
     restart: unless-stopped
     user: "${PUID:-1001}:${PGID:-1001}"
     command: ["redis-server", "--appendonly", "yes", "--save", "60", "1000"]
     volumes:
       - ${DATA_ROOT:-/volume1/docker/radis-3d-cost}/redis-data:/data
+    networks:
+      - backend
     depends_on:
       redis-data-init:
         condition: service_completed_successfully
@@ -125,3 +154,26 @@ services:
       interval: 10s
       timeout: 5s
       retries: 10
+
+  brother-print-auth-init:
+    image: alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
+    container_name: radis-brother-print-auth-init
+    restart: "no"
+    user: "0:0"
+    environment:
+      PUID: ${PUID:-1001}
+      PGID: ${PGID:-1001}
+    command: ["sh", "-c", "mkdir -p /auth /policy && chown -R \"$${PUID}:$${PGID}\" /auth /policy && chmod 0700 /auth /policy"]
+    volumes:
+      - brother-print-auth:/auth
+      - brother-print-policy:/policy
+
+volumes:
+  brother-print-auth:
+  brother-print-policy:
+
+networks:
+  backend:
+    driver: bridge
+  printer-bridge:
+    driver: bridge

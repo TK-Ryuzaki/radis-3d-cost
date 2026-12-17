@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import csv
 import hashlib
 import io
@@ -16,7 +17,46 @@ from typing import Any
 MAX_IMPORT_ROWS = 5_000
 MAX_IMPORT_COLUMNS = 100
 MAX_XLSX_EXPANDED_BYTES = 50 * 1024 * 1024
-RADIS_CSV_FORMAT_VERSION = "1"
+RADIS_CSV_FORMAT_VERSION = "2"
+RADIS_CSV_SUPPORTED_VERSIONS = {"1", RADIS_CSV_FORMAT_VERSION}
+RADIS_CSV_ESCAPE_PREFIX = "~RADIS2~"
+RADIS_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def encode_radis_csv_text(value: Any) -> str:
+    """Protect spreadsheet formula prefixes with a reversible v2 encoding."""
+    text = "" if value is None else str(value)
+    if text.startswith(RADIS_CSV_ESCAPE_PREFIX) or text.lstrip().startswith(RADIS_CSV_FORMULA_PREFIXES):
+        encoded = base64.urlsafe_b64encode(text.encode("utf-8")).decode("ascii").rstrip("=")
+        return RADIS_CSV_ESCAPE_PREFIX + encoded
+    return text
+
+
+def _decode_radis_csv_text(value: Any, version: str, column: str, line: int) -> str:
+    text = "" if value is None else str(value)
+    if version == RADIS_CSV_FORMAT_VERSION:
+        if text.startswith(RADIS_CSV_ESCAPE_PREFIX):
+            encoded = text[len(RADIS_CSV_ESCAPE_PREFIX):]
+            try:
+                raw = base64.b64decode(encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True)
+                decoded = raw.decode("utf-8")
+            except (ValueError, UnicodeDecodeError) as exc:
+                raise ValueError(f"Ligne {line}, colonne « {column} » : échappement RADIS invalide.") from exc
+            if encode_radis_csv_text(decoded) != text:
+                raise ValueError(f"Ligne {line}, colonne « {column} » : échappement RADIS non canonique.")
+            return decoded
+        if text.lstrip().startswith(RADIS_CSV_FORMULA_PREFIXES):
+            raise ValueError(f"Ligne {line}, colonne « {column} » : valeur de texte non protégée dans le CSV RADIS version 2.")
+        return text
+
+    # Version 1 prefixed dangerous text with an apostrophe. Remove that one
+    # prefix when present so existing v1 backups can still be restored.
+    if version == "1":
+        leading = len(text) - len(text.lstrip())
+        if text[leading:leading + 1] == "'" and text[leading + 1:leading + 2] in RADIS_CSV_FORMULA_PREFIXES:
+            return text[:leading] + text[leading + 1:]
+        return text
+    raise ValueError(f"Ligne {line}, colonne « radis_format_version » : version non prise en charge ({version or 'vide'}). Réexportez le fichier depuis la version corrigée.")
 
 
 def _key(value: Any) -> str:
@@ -94,8 +134,8 @@ def _read_rows(filename: str, raw: bytes) -> tuple[list[dict[str, Any]], str]:
             missing = sorted(required_headers - normalized_header_set)
             if missing:
                 raise ValueError("CSV RADIS incomplet : colonnes manquantes : " + ", ".join(missing) + ".")
-            if any(None in row for row in rows):
-                raise ValueError("CSV RADIS invalide : une ligne contient plus de valeurs que d’en-têtes.")
+            if any(None in row or any(value is None for value in row.values()) for row in rows):
+                raise ValueError("CSV RADIS invalide : une ligne ne contient pas exactement les valeurs attendues pour ses en-têtes.")
             source = "radis"
         elif normalized_header_set & {"filament_name", "remaining_weight", "vendor_name", "filament_id"}:
             source = "spoolman"
@@ -221,6 +261,30 @@ def normalize_import_rows(rows: list[dict[str, Any]], source: str, default_weigh
     warnings: set[str] = set()
     for index, row in enumerate(rows, start=1):
         line = index + 1
+        radis_fields: dict[str, str] | None = None
+        radis_version = ""
+        if source == "radis":
+            radis_version = _text(_get(row, "radis_format_version"), 10)
+            if radis_version not in RADIS_CSV_SUPPORTED_VERSIONS:
+                raise ValueError(f"Ligne {line}, colonne « radis_format_version » : version non prise en charge ({radis_version or 'vide'}). Réexportez le fichier depuis la version corrigée.")
+            radis_columns = {
+                "id": "source_row_id", "external_source": "external_source", "external_id": "external_id",
+                "brand": "brand", "material": "material", "color": "color", "sku": "sku",
+                "location": "location", "lot_code": "lot", "notes": "description",
+            }
+            radis_fields = {
+                output_name: _decode_radis_csv_text(_get(row, input_name), radis_version, input_name, line)
+                for output_name, input_name in radis_columns.items()
+            }
+            if radis_version == RADIS_CSV_FORMAT_VERSION:
+                limits = {"id": 240, "external_source": 120, "external_id": 240, "brand": 120,
+                          "material": 160, "color": 120, "sku": 120, "location": 120,
+                          "lot_code": 120, "notes": 2000}
+                for field, limit in limits.items():
+                    if len(radis_fields[field]) > limit:
+                        raise ValueError(f"Ligne {line}, colonne « {field} » : la valeur dépasse {limit} caractères.")
+            row = {**row, **{input_name: radis_fields[output_name]
+                             for output_name, input_name in radis_columns.items()}}
         available = _get(row, "available")
         if available is not None and (_key(available) in {"false", "0", "no", "non", "archived", "inactive"}):
             skipped_unavailable += 1
@@ -246,9 +310,6 @@ def normalize_import_rows(rows: list[dict[str, Any]], source: str, default_weigh
         row_external_source = _text(_get(row, "external_source"), 120) if source == "radis" else ""
         row_external_id = _text(_get(row, "external_id"), 240) if source == "radis" else ""
         if source == "radis":
-            format_version = _text(_get(row, "radis_format_version"), 10)
-            if format_version != RADIS_CSV_FORMAT_VERSION:
-                raise ValueError(f"Ligne {line}, colonne « radis_format_version » : version non prise en charge ({format_version or 'vide'}). Réexportez le fichier depuis la version corrigée.")
             if not source_row_id:
                 raise ValueError(f"Ligne {line}, colonne « id » : identifiant RADIS manquant.")
             if bool(row_external_source) != bool(row_external_id):
@@ -313,6 +374,13 @@ def normalize_import_rows(rows: list[dict[str, Any]], source: str, default_weigh
         location = _text(_get(row, "location"), 120)
         lot = _text(_get(row, "lot"), 120)
         sku = _text(_get(row, "sku"), 120)
+        if radis_fields is not None and radis_version == RADIS_CSV_FORMAT_VERSION:
+            brand = radis_fields["brand"]
+            material = radis_fields["material"]
+            color = radis_fields["color"]
+            sku = radis_fields["sku"]
+            location = radis_fields["location"]
+            lot = radis_fields["lot_code"]
         for unit_index in range(quantity):
             unit_source_id = source_row_id if source == "radis" else ""
             unit_external_source = row_external_source if source == "radis" and row_external_source else ("radis" if source == "radis" else source)
@@ -327,11 +395,14 @@ def normalize_import_rows(rows: list[dict[str, Any]], source: str, default_weigh
                 "external_id": unit_external_id,
                 "source_row_id": unit_source_id,
                 "source_line": line,
-                "brand": brand[:120], "material": material[:160] or "Inconnu", "color": color[:120],
+                "brand": brand if radis_fields is not None and radis_version == RADIS_CSV_FORMAT_VERSION else brand[:120],
+                "material": material if radis_fields is not None and radis_version == RADIS_CSV_FORMAT_VERSION else material[:160],
+                "color": color if radis_fields is not None and radis_version == RADIS_CSV_FORMAT_VERSION else color[:120],
                 "product_key": sku[:120], "sku": sku[:120], "initial_weight_g": round(initial, 2),
                 "remaining_weight_g": round(remaining, 2), "purchase_cost_eur": round(price, 2),
-                "location": location[:120], "lot_code": (lot or (unit_external_id if source == "inventree" else ""))[:120],
-                "notes": " · ".join(part for part in (description, price_note) if part)[:500],
+                "location": location if radis_fields is not None and radis_version == RADIS_CSV_FORMAT_VERSION else location[:120],
+                "lot_code": lot if radis_fields is not None and radis_version == RADIS_CSV_FORMAT_VERSION else (lot or (unit_external_id if source == "inventree" else ""))[:120],
+                "notes": radis_fields["notes"] if radis_fields is not None and radis_version == RADIS_CSV_FORMAT_VERSION else " · ".join(part for part in (description, price_note) if part)[:2000],
             })
         if quantity > 1:
             warnings.add("Les quantités supérieures à 1 ont été décomposées en bobines individuelles; chaque unité garde un identifiant séparé.")

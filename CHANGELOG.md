@@ -25,6 +25,8 @@ Les images suivent le versionnage sémantique. Les notes de chaque version sont 
 
 ### Corrigé
 
+- Lors d’un renvoi d’e-mail, un lien invité précédent reste valide après un refus SMTP; il est révoqué uniquement après confirmation du nouvel envoi. Un résultat SMTP incertain conserve les deux liens utilisables.
+- Le CSV complet RADIS passe au format version 2 : les textes risqués pour les tableurs sont encodés de manière réversible, les SKU et notes longues sont restaurés sans apostrophe ajoutée ni troncature. Le format version 1 reste importable.
 - Les factures annulées ne sont plus proposées pour déduire le stock; l’API refuse aussi une consommation même si un ancien écran envoie encore leur identifiant.
 - La modification descriptive d’un devis conserve désormais les matières TigerSystem historiques sans exiger une nouvelle connexion; une modification de prix requiert une nouvelle bobine ou un prix manuel explicite, sans enregistrer l’identifiant externe dans le devis.
 - Le prix TigerSystem privilégie l’identifiant produit, puis le SKU, puis les attributs descriptifs; une ambiguïté au niveau prioritaire n’est pas masquée par un résultat plus faible.
@@ -35,6 +37,8 @@ Les images suivent le versionnage sémantique. Les notes de chaque version sont 
 
 ### Sécurité
 
+- Le pont Brother n’accède plus à `/data`; il partage seulement un jeton et une liste d’adresses d’imprimantes via des volumes dédiés en lecture seule. Compose isole le pont de PostgreSQL et Redis et l’application limite les destinations d’impression aux IP configurées. Le pare-feu NAS peut restreindre le trafic aux IP des imprimantes sur TCP 9100.
+- Les Compose Release utilisent des images applicatives versionnées et des empreintes pour les images de base Python, PostgreSQL, Redis et Alpine; Dev conserve les tags mobiles pour les essais et produit aussi des tags SHA immuables.
 - Les instantanés de devis et factures n’enregistrent qu’une liste explicite de réglages nécessaires aux documents; le secret OIDC et les réglages de connexion ne sont plus repris.
 - Les jetons et inventaires TigerSystem expirés sont purgés et leurs caches ont une taille maximale; les changements de compte invalident le cache, les tests de connexion ne gardent pas leur session, et les appels refusent les redirections HTTP.
 - Les lectures TigerSystem nécessaires à un devis ont lieu avant le verrou transactionnel PostgreSQL.

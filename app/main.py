@@ -70,7 +70,7 @@ from .auth import (authenticate_and_create_session, audit_event, authentik_user,
                    record_external_login, revoke_session)
 from .passwords import hash_password, verify_password
 from .sso import normalize_oidc_fqdn, oidc_client, oidc_identity
-from .stock_import import RADIS_CSV_FORMAT_VERSION, parse_upload
+from .stock_import import RADIS_CSV_FORMAT_VERSION, encode_radis_csv_text, parse_upload
 from .tigersystem import (
     TigerSystemError,
     clear_cached_credentials as clear_tigersystem_credentials,
@@ -2382,6 +2382,12 @@ def save_settings(payload: dict[str, Any]) -> dict[str, str]:
         if previous_provider != provider:
             current_connection().execute("DELETE FROM radis_sessions")
         write_state(state)
+        try:
+            write_printer_allowlist(configured_printer_ips(state.get("app_settings", {})))
+        except (OSError, RuntimeError):
+            # A stale/empty policy only causes the bridge to reject printing;
+            # never roll back otherwise valid application settings for it.
+            LOGGER.exception("Impossible d’actualiser la liste des IP d’imprimantes autorisées")
         if smtp_config:
             save_smtp_settings(smtp_config)
     if tiger_cache_changed:
@@ -4004,7 +4010,6 @@ def create_guest_link(document_type: str, document_id: str, reference: str) -> t
     alphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
     with LOCK:
         connection = current_connection()
-        connection.execute("UPDATE radis_guest_links SET revoked_at=now() WHERE document_type=%s AND document_id=%s AND revoked_at IS NULL", (document_type, document_id))
         access_code = ""
         expires_at = None
         for _ in range(5):
@@ -4051,6 +4056,17 @@ def revoke_guest_link(token: str) -> None:
         current_connection().execute("UPDATE radis_guest_links SET revoked_at=now() WHERE token_hash=%s AND revoked_at IS NULL", (digest,))
 
 
+def activate_guest_link(document_type: str, document_id: str, token: str) -> None:
+    """Retire older links only after SMTP confirms delivery of the new one."""
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    with LOCK:
+        current_connection().execute(
+            """UPDATE radis_guest_links SET revoked_at=now()
+               WHERE document_type=%s AND document_id=%s AND token_hash<>%s AND revoked_at IS NULL""",
+            (document_type, document_id, digest),
+        )
+
+
 def send_invoice_email_now(invoice_id: str, payload: dict[str, Any]) -> dict[str, str]:
     if not invoice_id.isalnum():
         raise HTTPException(status_code=404, detail="Facture introuvable.")
@@ -4088,6 +4104,12 @@ def send_invoice_email_now(invoice_id: str, payload: dict[str, Any]) -> dict[str
     except (OSError, smtplib.SMTPException, ValueError) as exc:
         revoke_guest_link(token)
         raise HTTPException(status_code=502, detail=f"Échec de l’envoi de la facture : {exc}") from exc
+    try:
+        activate_guest_link("invoice", invoice_id, token)
+    except Exception:
+        # SMTP accepted the message. Keep the successful result even if the
+        # best-effort cleanup of older links cannot be recorded immediately.
+        LOGGER.exception("Could not retire previous invoice guest links after email %s", invoice_id)
     try:
         path.write_bytes(pdf_content)
     except OSError:
@@ -4157,6 +4179,10 @@ def send_quote_email_now(quote_id: str, payload: dict[str, Any]) -> dict[str, st
     except (OSError, smtplib.SMTPException, ValueError) as exc:
         revoke_guest_link(token)
         raise HTTPException(status_code=502, detail=f"Échec de l’envoi du devis : {exc}") from exc
+    try:
+        activate_guest_link("quote", quote_id, token)
+    except Exception:
+        LOGGER.exception("Could not retire previous quote guest links after email %s", quote_id)
     try:
         path.write_bytes(pdf_content)
     except OSError:
@@ -4864,13 +4890,16 @@ def serialize_stock_filaments(export_format: str, job_id: str = "") -> tuple[byt
         headers = ["radis_format_version", "id", "external_source", "external_id", "brand", "material", "color", "sku", "initial_weight_g", "remaining_weight_g", "purchase_cost_eur", "location", "lot_code", "notes"]
         writer = csv.DictWriter(output, fieldnames=headers); writer.writeheader()
         for index,row in enumerate(rows,1):
-            writer.writerow(safe_csv_row({
+            values = {
                 "radis_format_version": RADIS_CSV_FORMAT_VERSION, "id": row[0],
                 "external_source": row[11] or "", "external_id": row[12] or "",
                 "brand": row[1], "material": row[2], "color": row[3], "sku": row[4],
                 "initial_weight_g": row[5], "remaining_weight_g": row[6], "purchase_cost_eur": row[7],
                 "location": row[8], "lot_code": row[9], "notes": row[10],
-            }))
+            }
+            for field in ("id", "external_source", "external_id", "brand", "material", "color", "sku", "location", "lot_code", "notes"):
+                values[field] = encode_radis_csv_text(values[field])
+            writer.writerow(values)
             if job_id and (index % 500 == 0 or index == len(rows)): update_job_progress(job_id,"exporting",index,len(rows))
         filename = "radis-filaments-stock.csv"
     elif export_format == "spoolman":
@@ -5486,8 +5515,8 @@ def direct_filament_label_image(row: tuple[Any, ...], settings: dict[str, Any], 
 
 
 def printer_bridge_token() -> str:
-    token_file = DATA_DIR / ".brother-print-token"
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    token_file = Path(os.environ.get("BROTHER_PRINT_TOKEN_FILE", str(DATA_DIR / ".brother-print-token")))
+    token_file.parent.mkdir(parents=True, exist_ok=True)
     if token_file.is_symlink():
         raise RuntimeError("Le fichier d’accès au service d’impression n’est pas sûr.")
     try:
@@ -5507,6 +5536,55 @@ def printer_bridge_token() -> str:
     return token
 
 
+def configured_printer_ips(settings: dict[str, Any]) -> list[str]:
+    addresses = []
+    for kind in ("round", "description"):
+        value = str(settings.get(f"stock_{kind}_printer_ip") or "").strip()
+        if not settings.get(f"stock_{kind}_printer_enabled") or not value:
+            continue
+        try:
+            address = ipaddress.ip_address(value)
+        except ValueError as exc:
+            raise RuntimeError("Une adresse d’imprimante configurée est invalide.") from exc
+        private_networks = (ipaddress.ip_network("10.0.0.0/8"), ipaddress.ip_network("172.16.0.0/12"), ipaddress.ip_network("192.168.0.0/16"))
+        if address.version != 4 or not any(address in network for network in private_networks):
+            raise RuntimeError("Une imprimante configurée doit utiliser une adresse IPv4 privée.")
+        addresses.append(str(address))
+    return sorted(set(addresses))
+
+
+def write_printer_allowlist(printer_ips: list[str]) -> None:
+    """Publish the current print targets to the read-only bridge policy volume."""
+    private_networks = (ipaddress.ip_network("10.0.0.0/8"), ipaddress.ip_network("172.16.0.0/12"), ipaddress.ip_network("192.168.0.0/16"))
+    allowed = set()
+    for value in printer_ips:
+        try:
+            address = ipaddress.ip_address(str(value).strip())
+        except ValueError as exc:
+            raise RuntimeError("L’adresse d’une imprimante Brother est invalide.") from exc
+        if address.version != 4 or not any(address in network for network in private_networks):
+            raise RuntimeError("Les imprimantes Brother doivent utiliser des adresses IPv4 privées.")
+        allowed.add(str(address))
+    if len(allowed) > 4:
+        raise RuntimeError("La liste des imprimantes Brother autorisées est invalide.")
+
+    allowlist_file = Path(os.environ.get("BROTHER_PRINT_ALLOWED_IPS_FILE", str(DATA_DIR / ".brother-print-allowed-ips.json")))
+    allowlist_file.parent.mkdir(parents=True, exist_ok=True)
+    if allowlist_file.is_symlink():
+        raise RuntimeError("Le fichier de politique du service d’impression n’est pas sûr.")
+    temporary = allowlist_file.with_name(f".{allowlist_file.name}.{uuid4().hex}.tmp")
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            json.dump(sorted(allowed), handle)
+        os.replace(temporary, allowlist_file)
+    finally:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            LOGGER.warning("Fichier temporaire de politique d’impression non supprimé")
+
+
 def direct_test_label_image(label_format: str, settings: dict[str, Any] | None = None) -> tuple[Image.Image, str]:
     """Build a clearly marked, fictitious test label for the selected media."""
     if label_format == "qr":
@@ -5522,7 +5600,8 @@ def direct_test_label_image(label_format: str, settings: dict[str, Any] | None =
     raise HTTPException(status_code=422, detail="Choisissez une imprimante QR ronde ou descriptive.")
 
 
-def send_direct_label_to_printer(image: Image.Image, media: str, printer_ip: str, model: str) -> None:
+def send_direct_label_to_printer(image: Image.Image, media: str, printer_ip: str, model: str,
+                                 allowed_printer_ips: list[str]) -> None:
     image_buffer = BytesIO()
     image.save(image_buffer, format="PNG", optimize=True)
     request_payload = json.dumps({
@@ -5532,6 +5611,13 @@ def send_direct_label_to_printer(image: Image.Image, media: str, printer_ip: str
         "image_base64": base64.b64encode(image_buffer.getvalue()).decode("ascii"),
     }).encode("utf-8")
     try:
+        write_printer_allowlist(allowed_printer_ips)
+        try:
+            normalized_printer_ip = str(ipaddress.ip_address(printer_ip))
+        except ValueError as exc:
+            raise RuntimeError("L’adresse de l’imprimante demandée est invalide.") from exc
+        if normalized_printer_ip not in set(allowed_printer_ips):
+            raise RuntimeError("L’imprimante demandée n’est pas dans la liste autorisée.")
         token = printer_bridge_token()
         bridge_request = urllib.request.Request(
             "http://radis-brother-print:8090/print",
@@ -5588,7 +5674,8 @@ def process_stock_label_print(item_ids: list[str], label_format: str, job_id: st
     for item_id in item_ids:
         try:
             image, media = direct_filament_label_image(rows_by_id[item_id], settings, label_format)
-            send_direct_label_to_printer(image, media, settings[ip_key], settings.get(model_key, "QL-820NWB"))
+            send_direct_label_to_printer(image, media, settings[ip_key], settings.get(model_key, "QL-820NWB"),
+                                         configured_printer_ips(settings))
         except HTTPException as exc:
             uncertain = exc.status_code == 503
             status = "uncertain" if uncertain else ("partial" if accepted else "failed")
@@ -5625,7 +5712,8 @@ def print_filament_label(item_id: str, payload: dict[str, Any]) -> dict[str, Any
     if not row:
         raise HTTPException(status_code=404, detail="Bobine introuvable.")
     image, media = direct_filament_label_image(row, settings, label_format)
-    send_direct_label_to_printer(image, media, settings[ip_key], settings.get(model_key, "QL-820NWB"))
+    send_direct_label_to_printer(image, media, settings[ip_key], settings.get(model_key, "QL-820NWB"),
+                                 configured_printer_ips(settings))
     return {"ok": True, "status": "sent", "message": "Instructions envoyées. L’imprimante ne fournit pas de confirmation d’impression.", "format": label_format}
 
 
@@ -5740,7 +5828,17 @@ def test_label_printer(payload: dict[str, Any]) -> dict[str, Any]:
     if model not in {"QL-810W", "QL-820NWB"}:
         raise HTTPException(status_code=422, detail="Choisissez un modèle Brother QL-810W ou QL-820NWB.")
     image, media = direct_test_label_image(label_format, settings)
-    send_direct_label_to_printer(image, media, str(parsed_printer_ip), model)
+    configured_ips = configured_printer_ips(settings)
+    try:
+        send_direct_label_to_printer(
+            image, media, str(parsed_printer_ip), model,
+            sorted(set(configured_ips + [str(parsed_printer_ip)])),
+        )
+    finally:
+        try:
+            write_printer_allowlist(configured_ips)
+        except (OSError, RuntimeError):
+            LOGGER.exception("Impossible de rétablir les IP Brother enregistrées après l’étiquette test")
     return {"ok": True, "status": "sent", "format": label_format,
             "message": "Étiquette test envoyée. Vérifiez sa sortie sur l’imprimante."}
 
