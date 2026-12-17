@@ -128,13 +128,13 @@ La branche `Dev` n’est pas publiée sous forme d’image GHCR. Le fichier [`co
 Sur Vaerminia, crée ces dossiers, clone ou mets à jour le dépôt sur la branche `Dev`, puis copie le modèle d’environnement :
 
 ```sh
-mkdir -p /volume1/docker/radis-3d-cost-dev/{data,devis,postgres-data,redis-data}
+mkdir -p /volume1/docker/3dcost_dev/{data,devis,postgres-data,redis-data}
 git clone --branch Dev https://github.com/TK-Ryuzaki/radis-3d-cost.git
 cd radis-3d-cost
 cp .env.dev.example .env.dev
 ```
 
-Remplace `POSTGRES_PASSWORD` et `INITIAL_ADMIN_PASSWORD` dans `.env.dev` par deux secrets différents (par exemple `openssl rand -hex 32`). Vérifie que `DATA_ROOT` pointe vers `/volume1/docker/radis-3d-cost-dev`; ne le règle jamais sur le dossier de production. `APP_BIND_IP=172.16.0.16` et `APP_HOST_PORT=8085` permettent à Caddy sur OPNsense (`172.16.0.10`) de joindre cette instance sans réutiliser le port de production. Configure son domaine de test vers `172.16.0.16:8085` et limite l’accès au port 8085 au serveur Caddy dans le pare-feu. `COOKIE_SECURE=true` est prévu pour le domaine HTTPS.
+Remplace `POSTGRES_PASSWORD` et `INITIAL_ADMIN_PASSWORD` dans `.env.dev` par deux secrets différents (par exemple `openssl rand -hex 32`). Vérifie que `DATA_ROOT` pointe vers `/volume1/docker/3dcost_dev`; ne le règle jamais sur le dossier de production. `APP_BIND_IP=172.16.0.16` et `APP_HOST_PORT=8085` permettent à Caddy sur OPNsense (`172.16.0.10`) de joindre cette instance sans réutiliser le port de production. Configure son domaine de test vers `172.16.0.16:8085` et limite l’accès au port 8085 au serveur Caddy dans le pare-feu. `COOKIE_SECURE=true` est prévu pour le domaine HTTPS.
 
 Lance ou reconstruis l’instance avec :
 
