@@ -169,3 +169,64 @@ jobs:
           name: RADIS 3D calculator v${{ steps.version.outputs.value }}
           body_path: ${{ runner.temp }}/release-notes.md
           make_latest: true
+
+  publish-dev:
+    name: build and publish development images
+    if: github.ref == 'refs/heads/Dev' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    needs: validate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Generate Dev app image tags and labels
+        id: app-meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/tk-ryuzaki/3dcost
+          labels: |
+            org.opencontainers.image.version=dev
+            org.opencontainers.image.licenses=PolyForm-Noncommercial-1.0.0
+          tags: |
+            type=raw,value=dev
+            type=sha,prefix=dev-sha-,format=long
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push Dev app image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.app-meta.outputs.tags }}
+          labels: ${{ steps.app-meta.outputs.labels }}
+          build-args: |
+            APP_VERSION=dev
+
+      - name: Generate Dev Brother bridge image tags and labels
+        id: brother-meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/tk-ryuzaki/3dcost
+          labels: |
+            org.opencontainers.image.version=dev
+            org.opencontainers.image.licenses=GPL-3.0-only
+          tags: |
+            type=raw,value=brother-print-dev
+            type=sha,prefix=brother-print-dev-sha-,format=long
+
+      - name: Build and push Dev Brother bridge image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./printer-bridge
+          push: true
+          tags: ${{ steps.brother-meta.outputs.tags }}
+          labels: ${{ steps.brother-meta.outputs.labels }}

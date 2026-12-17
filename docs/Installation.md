@@ -123,9 +123,9 @@ Après le redémarrage, connectez-vous comme Admin et lancez **Paramètres → S
 
 ## Environnement de développement isolé
 
-La branche `Dev` n’est pas publiée sous forme d’image GHCR. Le fichier [`compose.dev.yaml`](../compose.dev.yaml) construit donc l’image depuis le checkout `Dev` sur l’hôte Docker, avec une base PostgreSQL, Redis et des dossiers indépendants de la production. Le fichier [`.env.dev.example`](../.env.dev.example) est un modèle sans secrets.
+Après validation du workflow GitHub Actions, la branche `Dev` publie des images de test sous les tags `ghcr.io/tk-ryuzaki/3dcost:dev` et `ghcr.io/tk-ryuzaki/3dcost:brother-print-dev`. Ces tags sont distincts des images de production (`latest` et tags de version). Le fichier [`compose.dev.yaml`](../compose.dev.yaml) les tire directement; Portainer n’a pas à construire le code sur le NAS. Le fichier [`.env.dev.example`](../.env.dev.example) est un modèle sans secrets.
 
-Sur Vaerminia, crée ces dossiers, clone ou mets à jour le dépôt sur la branche `Dev`, puis copie le modèle d’environnement :
+Sur Vaerminia, crée ces dossiers. Pour exécuter Compose en ligne de commande, clone la branche `Dev` afin d’obtenir les fichiers de stack; avec le Web editor de Portainer, colle `compose.dev.yaml` et reporte les valeurs du modèle dans **Environment variables** :
 
 ```sh
 mkdir -p /volume1/docker/3dcost_dev/{data,devis,postgres-data,redis-data}
@@ -136,11 +136,12 @@ cp .env.dev.example .env.dev
 
 Remplace `POSTGRES_PASSWORD` et `INITIAL_ADMIN_PASSWORD` dans `.env.dev` par deux secrets différents (par exemple `openssl rand -hex 32`). Vérifie que `DATA_ROOT` pointe vers `/volume1/docker/3dcost_dev`; ne le règle jamais sur le dossier de production. `APP_BIND_IP=172.16.0.16` et `APP_HOST_PORT=8085` permettent à Caddy sur OPNsense (`172.16.0.10`) de joindre cette instance sans réutiliser le port de production. Configure son domaine de test vers `172.16.0.16:8085` et limite l’accès au port 8085 au serveur Caddy dans le pare-feu. `COOKIE_SECURE=true` est prévu pour le domaine HTTPS.
 
-Lance ou reconstruis l’instance avec :
+Lance l’instance avec :
 
 ```sh
-docker compose -f compose.dev.yaml --env-file .env.dev up -d --build
+docker compose -f compose.dev.yaml --env-file .env.dev pull
+docker compose -f compose.dev.yaml --env-file .env.dev up -d
 docker compose -f compose.dev.yaml --env-file .env.dev ps
 ```
 
-Dans Portainer, crée une stack depuis le dépôt Git, sélectionne la branche `Dev` et `compose.dev.yaml`, puis définis les mêmes variables que dans `.env.dev`. Active la construction de l’image depuis le Dockerfile du dépôt. Les containers et volumes portent des noms propres à Dev. L’application et le worker sont construits depuis les sources de la branche; le pont Brother utilise le tag public séparé. Ne monte pas les dossiers de production et n’exécute pas de données de production dans cette base de test.
+Dans Portainer, crée une stack avec `compose.dev.yaml` et définis les variables de `.env.dev.example` dans **Environment variables**. Tu peux utiliser le Web editor ou la source Git; Portainer tire les images publiées depuis GHCR et n’a pas à construire le code. Après un push validé sur `Dev`, choisis **Pull and redeploy** pour récupérer les images récentes. Les containers et dossiers de données restent distincts de la production; ne monte pas les dossiers de production et n’importe pas de données de production dans cette base de test.

@@ -1,15 +1,8 @@
 name: radis-3d-cost-dev
 
-x-radis-build: &radis-build
-  context: .
-  dockerfile: Dockerfile
-  args:
-    APP_VERSION: ${APP_VERSION:-dev}
-
 x-radis-runtime: &radis-runtime
-  image: radis-3d-cost:dev
-  pull_policy: build
-  build: *radis-build
+  image: ghcr.io/tk-ryuzaki/3dcost:dev
+  pull_policy: always
   environment: &radis-environment
     DATA_DIR: /data
     QUOTE_DIR: /devis
@@ -47,7 +40,7 @@ services:
     command: ["python", "-m", "app.worker"]
 
   radis-brother-print:
-    image: ghcr.io/tk-ryuzaki/3dcost:brother-print-latest
+    image: ghcr.io/tk-ryuzaki/3dcost:brother-print-dev
     pull_policy: always
     container_name: radis-brother-print-dev
     restart: unless-stopped
