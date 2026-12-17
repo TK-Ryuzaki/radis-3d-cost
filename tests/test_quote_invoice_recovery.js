@@ -96,6 +96,14 @@ test('an untouched quote edit keeps its saved currency and exchange rate until p
   assert.equal(vm.runInContext('preserveQuoteCalculation()', context), false);
 });
 
+test('an untouched TigerSystem quote edit skips fresh stock selection validation', () => {
+  const {context} = makeApp();
+  vm.runInContext("editingQuoteId='quote-tiger'; quotePricingChanged=false", context);
+  assert.equal(vm.runInContext('shouldValidateStockSelections()', context), false);
+  vm.runInContext('quotePricingChanged=true', context);
+  assert.equal(vm.runInContext('shouldValidateStockSelections()', context), true);
+});
+
 test('calculating an untouched edited quote shows its saved amount and does not request current pricing', async () => {
   const requests = [];
   const {context, getElement} = makeApp(async (...args) => { requests.push(args); throw new Error('Unexpected recalculation'); });

@@ -677,6 +677,7 @@ function applyLocale(language) {
     'Activer les alertes de stock bas':'Enable low-stock alerts','Activer les alertes de factures en retard':'Enable overdue invoice alerts',
     'Envoyer un récapitulatif par e-mail interne':'Send an internal email digest','Adresses e-mail internes':'Internal email addresses',
     'Une adresse par ligne ou séparées par une virgule. Aucun e-mail client ni lien invité n’est envoyé.':'One address per line or separated by commas. No customer email or guest link is included.',
+    'Le récapitulatif indique les articles et quantités sous le seuil ainsi que les références et échéances des factures en retard. Choisissez des boîtes réservées aux personnes autorisées.':'The digest includes low-stock item names and quantities, plus overdue invoice references and due dates. Use mailboxes restricted to authorized staff.',
     'Fréquence':'Frequency','Quotidienne':'Daily','Hebdomadaire':'Weekly','Jours choisis':'Selected days',
     'Jour du récapitulatif hebdomadaire':'Weekly digest day','Jours du récapitulatif':'Digest days','Heure d’envoi (fuseau du site)':'Send time (site time zone)',
     'Lundi':'Monday','Mardi':'Tuesday','Mercredi':'Wednesday','Jeudi':'Thursday','Vendredi':'Friday','Samedi':'Saturday','Dimanche':'Sunday',

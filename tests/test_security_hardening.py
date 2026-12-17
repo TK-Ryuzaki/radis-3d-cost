@@ -384,6 +384,99 @@ class SiteLocaleSettingsTests(unittest.TestCase):
         self.assertIn("option.disabled = option.value !== 'EUR' && !settings.currency_rates?.rates?.[option.value]", settings_js)
 
 
+class AuditFindingRegressionTests(unittest.TestCase):
+    def test_document_settings_snapshot_uses_an_explicit_safe_allowlist(self) -> None:
+        snapshot = app_main.document_settings_snapshot({
+            "quote_title": "Devis fictif", "legal_name": "Société fictive", "payment_iban": "BE00000000000000",
+            "oidc_client_secret_encrypted": "secret-oidc", "tigersystem_password_encrypted": "secret-tiger",
+            "smtp_password": "secret-smtp", "future_credential": "secret-future",
+        })
+        self.assertEqual(snapshot, {
+            "quote_title": "Devis fictif", "legal_name": "Société fictive", "payment_iban": "BE00000000000000",
+        })
+
+    def test_cancelled_invoices_are_not_listed_for_stock_consumption(self) -> None:
+        state = {"quotes": [], "invoices": [
+            {"id": "a" * 32, "status": "cancelled"},
+            {"id": "b" * 32, "status": "unpaid"},
+        ]}
+        with (
+            patch.object(app_main, "read_state", return_value=state),
+            patch.object(app_main, "read_invoice_file", return_value={"status": "cancelled"}) as read_invoice,
+        ):
+            self.assertEqual(app_main.stock_documents(), [])
+        read_invoice.assert_called_once_with(state["invoices"][1])
+
+    def test_cancelled_invoice_rejection_happens_before_stock_changes(self) -> None:
+        request = SimpleNamespace(state=SimpleNamespace(user={"username": "fictitious-test"}))
+        with (
+            patch.object(app_main, "LOCK", nullcontext()),
+            patch.object(app_main, "read_persisted_document", return_value={"status": "cancelled"}),
+            patch.object(app_main, "read_invoice_file") as read_invoice,
+            patch.object(app_main, "change_stock") as change_stock,
+        ):
+            with self.assertRaises(HTTPException) as raised:
+                app_main.consume_stock_for_document({"type": "invoice", "id": "c" * 32}, request)
+        self.assertEqual(raised.exception.status_code, 409)
+        self.assertIn("annulée", raised.exception.detail)
+        read_invoice.assert_not_called()
+        change_stock.assert_not_called()
+
+    def test_archived_tiger_line_requires_reselection_or_explicit_manual_price(self) -> None:
+        previous = [{
+            "catalog_source": "stock", "format": "TigerSystem", "stock_external_source": "tigersystem",
+            "stock_external_id": "spool-1", "stock_label": "Bambu · PLA · Rouge · SKU-1", "product": "PLA",
+        }]
+        submitted = [{
+            "catalog_source": "stock", "stock_external_source": "tigersystem", "stock_external_id": "spool-1",
+            "stock_label": "Bambu · PLA · Rouge · SKU-1", "product": "PLA", "model_g": 10,
+            "support_g": 0, "price_eur_kg": 20, "price_is_manual": False,
+        }]
+        with self.assertRaises(HTTPException) as raised:
+            app_main.validate_archived_tigersystem_materials(previous, submitted)
+        self.assertEqual(raised.exception.status_code, 409)
+
+        manual = {**submitted[0], "price_is_manual": True}
+        app_main.validate_archived_tigersystem_materials(previous, [manual])
+        self.assertNotIn("stock_external_id", manual)
+        self.assertNotIn("stock_external_source", manual)
+        self.assertTrue(manual["_preserve_tiger_snapshot"])
+        self.assertEqual(manual["format"], "TigerSystem")
+        manual_inputs = {"materials": [manual]}
+        app_main.canonicalize_stock_materials(manual_inputs, 1)
+        self.assertEqual(manual_inputs["materials"][0]["stock_label"], previous[0]["stock_label"])
+        self.assertNotIn("_preserve_tiger_snapshot", manual_inputs["materials"][0])
+        self.assertNotIn("stock_external_id", manual_inputs["materials"][0])
+
+        selected = {**submitted[0], "stock_filament_id": "tigersystem:spool-2"}
+        app_main.validate_archived_tigersystem_materials(previous, [selected])
+        self.assertNotIn("stock_external_id", selected)
+
+    def test_tigersystem_quote_material_never_persists_provider_identifier(self) -> None:
+        inputs = {"materials": [{
+            "stock_filament_id": "tigersystem:spool-1", "model_g": 20, "support_g": 0,
+            "price_eur_kg": 12.5,
+        }]}
+        settings = {"stock_source": "tigersystem", "tigersystem_email": "person@example.test",
+                    "tigersystem_password_encrypted": "encrypted"}
+        inventory = {"filaments": [{
+            "external_source": "tigersystem", "external_id": "spool-1", "remaining_weight_g": 500,
+            "purchase_cost_eur": 12.5, "initial_weight_g": 1000, "brand": "Brand", "material": "PLA",
+            "color": "Black", "sku": "SKU-1", "product_key": "product-1",
+        }]}
+        with patch.object(app_main, "read_state", return_value={"app_settings": settings}):
+            app_main.canonicalize_stock_materials(
+                inputs, 1, tigersystem_inventory=inventory,
+                tigersystem_config=("tigersystem", settings["tigersystem_email"], settings["tigersystem_password_encrypted"]),
+            )
+        line = inputs["materials"][0]
+        self.assertEqual(line["format"], "TigerSystem")
+        self.assertEqual(line["stock_label"], "Brand · PLA · product-1 · Black · SKU-1")
+        self.assertNotIn("stock_filament_id", line)
+        self.assertNotIn("stock_external_id", line)
+        self.assertNotIn("stock_external_source", line)
+
+
 class DocumentMigrationTests(unittest.TestCase):
     def test_quote_migration_replaces_old_logo_with_current_site_logo(self) -> None:
         quote = {

@@ -25,10 +25,21 @@ Les images suivent le versionnage sémantique. Les notes de chaque version sont 
 
 ### Corrigé
 
+- Les factures annulées ne sont plus proposées pour déduire le stock; l’API refuse aussi une consommation même si un ancien écran envoie encore leur identifiant.
+- La modification descriptive d’un devis conserve désormais les matières TigerSystem historiques sans exiger une nouvelle connexion; une modification de prix requiert une nouvelle bobine ou un prix manuel explicite, sans enregistrer l’identifiant externe dans le devis.
+- Le prix TigerSystem privilégie l’identifiant produit, puis le SKU, puis les attributs descriptifs; une ambiguïté au niveau prioritaire n’est pas masquée par un résultat plus faible.
 - Le client OIDC d’Authlib utilise HTTPX2 dans l’image Python 3.12; HTTPX reste installé pour la compatibilité des outils de test.
 - L’endpoint de test d’impression charge les paramètres du site avant de produire l’étiquette descriptive; il ne renvoie plus une erreur 500.
 - La mise à jour des anciens PDF ne fabrique pas une justification pour une facture à 0 % qui n’en avait pas enregistré; elle signale le blocage et conserve le document existant.
 - Modifier uniquement la description, le client ou la validité d’un ancien devis conserve le calcul, les tarifs, la devise et le taux de change d’origine dans son JSON et son PDF. Les nouveaux devis continuent d’utiliser les réglages actuels.
+
+### Sécurité
+
+- Les instantanés de devis et factures n’enregistrent qu’une liste explicite de réglages nécessaires aux documents; le secret OIDC et les réglages de connexion ne sont plus repris.
+- Les jetons et inventaires TigerSystem expirés sont purgés et leurs caches ont une taille maximale; les changements de compte invalident le cache, les tests de connexion ne gardent pas leur session, et les appels refusent les redirections HTTP.
+- Les lectures TigerSystem nécessaires à un devis ont lieu avant le verrou transactionnel PostgreSQL.
+- Les GitHub Actions sont épinglées à leur SHA de commit et les images de l’application et du pont Brother sont analysées avec Trivy dans la validation CI.
+- Les paramètres du récapitulatif interne précisent les données de stock et de factures qui sont envoyées aux destinataires configurés.
 
 ## [0.6.4] - 2026-12-04
 
