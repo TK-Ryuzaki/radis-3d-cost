@@ -182,7 +182,14 @@ async function loadBudgetStockSummary(force=false){
     try{
       const response=await fetch('/api/budget/stock-summary'),result=await response.json();
       if(!response.ok)throw new Error(result.detail||'TigerSystem stock summary unavailable.');
-      if(requestId!==stockSummaryRequestId||budget.stock_source!==source||result.stock_source!==source)return;
+      if(requestId!==stockSummaryRequestId||budget.stock_source!==source)return;
+      if(result.stock_source!==source){
+        if(!['local','tigersystem'].includes(result.stock_source))throw new Error('Stock source changed to an unsupported value.');
+        budget.stock_source=result.stock_source;
+        stockSummaryState={source:result.stock_source,summary:result.stock_summary||null,error:result.stock_summary_error||'',status:result.stock_summary_status||'ready',updatedAt:result.stock_summary_updated_at||null};
+        stockSummaryLoaded=true;
+        return;
+      }
       stockSummaryState={source,summary:result.stock_summary||null,error:result.stock_summary_error||'',status:result.stock_summary_status||'ready',updatedAt:result.stock_summary_updated_at||null};
     }catch(error){
       if(requestId!==stockSummaryRequestId||budget.stock_source!==source)return;

@@ -81,6 +81,35 @@ test('slow TigerSystem valuation does not block Budget pagination or period chan
   assert.equal(context.testHooks.getStatus(),'');
 });
 
+test('valuation response reconciles a stock-source change that happened while loading',async()=>{
+  const document=makeDocument();
+  let resolveSummary;
+  const delayedSummary=new Promise(resolve=>{resolveSummary=resolve;});
+  const response=data=>({ok:true,json:async()=>data});
+  const context={document,URLSearchParams,fetch:async url=>{
+    if(String(url).startsWith('/api/budget?'))return response(fakeBudgetResponse(1));
+    if(url==='/api/budget/stock-summary')return delayedSummary;
+    throw new Error(`Unexpected request: ${url}`);
+  }};
+  vm.runInNewContext(`${budgetSource}\ntranslateBudget=()=>{};fillCurrencySelect=()=>{};renderMachines=()=>{};renderCharts=()=>{};renderInvoices=()=>{};renderPurchases=()=>{};globalThis.testHooks={loadBudget,getSource:()=>budget.stock_source,getPendingSummary:()=>stockSummaryRequest,getStockValue:()=>$('budget-stock-value').textContent,getStockLabel:()=>$('budget-stock-value-label').textContent,getStockNote:()=>$('budget-stock-value-note').textContent};`,context);
+
+  await context.testHooks.loadBudget();
+  const pendingStockRequest=context.testHooks.getPendingSummary();
+  assert.ok(pendingStockRequest);
+  resolveSummary(response({
+    stock_source:'local',
+    stock_summary:{spool_count:1,remaining_weight_g:1000,estimated_value_eur:24,unpriced_spool_count:0,value_complete:true},
+    stock_summary_error:'',stock_summary_status:'ready',stock_summary_updated_at:'2026-12-05T12:00:00+00:00'
+  }));
+  await pendingStockRequest;
+
+  assert.equal(context.testHooks.getSource(),'local');
+  assert.notEqual(context.testHooks.getStockValue(),'—');
+  assert.equal(context.testHooks.getStockLabel(),'Valeur estimée du stock filament');
+  assert.match(context.testHooks.getStockNote(),/Coût d’achat enregistré/);
+  assert.doesNotMatch(context.testHooks.getStockNote(),/Lecture TigerSystem en cours/);
+});
+
 test('small remaining filament weights are shown in grams, and empty stock stays zero',()=>{
   const stockSource=fs.readFileSync('app/static/stock.js','utf8');
   const context={document:{addEventListener(){}}};

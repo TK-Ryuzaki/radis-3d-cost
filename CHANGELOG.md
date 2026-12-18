@@ -28,6 +28,7 @@ Les images suivent le versionnage sémantique. Les notes de chaque version sont 
 ### Corrigé
 
 - Les totaux et factures du Budget ne sont plus retardés par une lecture lente de TigerSystem : la valorisation est chargée par une requête séparée, réutilisée pendant la pagination et le changement de période. Le bouton Actualiser relance aussi cette lecture.
+- Si la source de stock change pendant la lecture de la valorisation, la carte Budget adopte la nouvelle source et ses données au lieu de rester en chargement.
 - Le poids restant total s’affiche en grammes sous 10 g, afin que les petits restes ne s’arrondissent plus à 0,00 kg.
 - L’interface et la documentation précisent que le CSV RADIS est un export d’inventaire qui ne remplace pas une sauvegarde complète de la base et des volumes.
 
