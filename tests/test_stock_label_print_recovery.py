@@ -108,7 +108,7 @@ class StockLabelPrintRecoveryTests(unittest.TestCase):
         self.ids = ["a" * 32, "b" * 32]
         self.payload = {"ids": self.ids, "format": "description", "request_id": "c" * 32}
         self.request = SimpleNamespace(state=SimpleNamespace(user={"username": "stock-operator"}))
-        self.settings = {"stock_description_printer_enabled": True, "stock_description_printer_ip": "192.0.2.10"}
+        self.settings = {"stock_description_printer_enabled": True, "stock_description_printer_ip": "192.168.1.25"}
 
     def _patched_services(self):
         return (

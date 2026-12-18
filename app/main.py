@@ -21,7 +21,7 @@ import anyio
 import urllib.error
 import urllib.request
 from copy import deepcopy
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from email.message import EmailMessage
@@ -70,8 +70,13 @@ from .auth import (authenticate_and_create_session, audit_event, authentik_user,
                    record_external_login, revoke_session)
 from .passwords import hash_password, verify_password
 from .sso import normalize_oidc_fqdn, oidc_client, oidc_identity
-from .stock_import import RADIS_CSV_FORMAT_VERSION, parse_upload
-from .tigersystem import TigerSystemError, read_inventory as read_tigersystem_inventory
+from .stock_import import RADIS_CSV_FORMAT_VERSION, encode_radis_csv_text, parse_upload
+from .tigersystem import (
+    TigerSystemError,
+    clear_cached_credentials as clear_tigersystem_credentials,
+    clear_cache as clear_tigersystem_cache,
+    read_inventory as read_tigersystem_inventory,
+)
 from .releases import PUBLIC_LICENSE_URL, public_release_url, read_public_release_cache, _version_tuple
 from redis import Redis
 
@@ -281,9 +286,15 @@ def read_state(include_documents: bool = True) -> dict[str, Any]:
 
 
 def document_settings_snapshot(settings: dict[str, Any]) -> dict[str, Any]:
-    """Keep connection credentials out of saved quote and invoice documents."""
-    private_keys = {"stock_source", "tigersystem_email", "tigersystem_password_encrypted", "tigersystem_password_saved"}
-    return {key: value for key, value in settings.items() if key not in private_keys}
+    """Keep only PDF and document-history settings in saved documents."""
+    document_keys = {
+        "quote_title", "invoice_title", "legal_name", "legal_address", "legal_vat_number",
+        "company_country", "vat_regime", "payment_iban", "contact_email", "contact_phone",
+        "contact_website", "logo_url", "guest_link_days", "language", "site_title", "page_title",
+        # Non-sensitive values retained for historical quote settings and display.
+        "default_validity", "currency", "default_labor_eur_h", "electricity_personal_rate_eur_kwh",
+    }
+    return {key: value for key, value in settings.items() if key in document_keys}
 
 
 def smtp_fernet() -> Fernet:
@@ -1813,6 +1824,10 @@ def test_tigersystem_connection(payload: dict[str, Any]) -> dict[str, Any]:
         result = read_tigersystem_inventory(email, password)
     except TigerSystemError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+    finally:
+        # A connection test is one-shot. Do not retain its token or inventory
+        # after returning the test result, even if it used saved credentials.
+        clear_tigersystem_credentials(email, password)
     return {"ok": True, "spool_count": result["count"]}
 
 
@@ -1995,6 +2010,10 @@ def save_settings(payload: dict[str, Any]) -> dict[str, str]:
         app_settings["tigersystem_password_encrypted"] = ""
     else:
         app_settings["tigersystem_password_encrypted"] = stored_settings.get("tigersystem_password_encrypted", "")
+    tiger_cache_changed = any(
+        stored_settings.get(key) != app_settings.get(key)
+        for key in ("stock_source", "tigersystem_email", "tigersystem_password_encrypted")
+    )
     if not isinstance(machines, dict) or not isinstance(catalogs, list) or not isinstance(tariffs, list):
         raise HTTPException(status_code=422, detail="Vérifiez les machines, catalogues et tarifs configurés.")
     if not machines:
@@ -2363,8 +2382,16 @@ def save_settings(payload: dict[str, Any]) -> dict[str, str]:
         if previous_provider != provider:
             current_connection().execute("DELETE FROM radis_sessions")
         write_state(state)
+        try:
+            write_printer_allowlist(configured_printer_ips(state.get("app_settings", {})))
+        except (OSError, RuntimeError):
+            # A stale/empty policy only causes the bridge to reject printing;
+            # never roll back otherwise valid application settings for it.
+            LOGGER.exception("Impossible d’actualiser la liste des IP d’imprimantes autorisées")
         if smtp_config:
             save_smtp_settings(smtp_config)
+    if tiger_cache_changed:
+        clear_tigersystem_cache()
     return {"status": "saved", "message": "Réglages enregistrés."}
 
 
@@ -2829,26 +2856,131 @@ def make_pdf(quote: dict[str, Any], document_type: str = "quote") -> bytes:
     return output.getvalue()
 
 
-def canonicalize_stock_materials(inputs: dict[str, Any], exchange_rate: float) -> None:
+def prefetch_tigersystem_inventory(inputs: dict[str, Any]) -> tuple[dict[str, Any] | None, tuple[str, str, str] | None]:
+    """Fetch TigerSystem inventory before entering a database write lock."""
+    materials = inputs.get("materials", []) if isinstance(inputs, dict) else []
+    if not isinstance(materials, list):
+        return None, None
+    uses_tigersystem = any(
+        isinstance(line, dict) and str(line.get("stock_filament_id") or "").startswith("tigersystem:")
+        for line in materials
+    )
+    if not uses_tigersystem:
+        return None, None
+    settings = read_state(include_documents=False).get("app_settings", {})
+    if settings.get("stock_source") != "tigersystem":
+        raise HTTPException(status_code=409, detail="Reconnectez le stock TigerSystem pour modifier ce devis.")
+    email = str(settings.get("tigersystem_email") or "")
+    encrypted_password = str(settings.get("tigersystem_password_encrypted") or "")
+    try:
+        inventory = read_tigersystem_inventory(email, decrypt_tigersystem_password(settings))
+    except TigerSystemError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return inventory, ("tigersystem", email, encrypted_password)
+
+
+def discard_untrusted_tiger_metadata(inputs: dict[str, Any]) -> None:
+    """Remove provider identifiers and internal markers supplied by the browser."""
+    materials = inputs.get("materials", []) if isinstance(inputs, dict) else []
+    if not isinstance(materials, list):
+        return
+    for line in materials:
+        if isinstance(line, dict):
+            line.pop("_preserve_tiger_snapshot", None)
+            line.pop("stock_external_source", None)
+            line.pop("stock_external_id", None)
+
+
+def validate_archived_tigersystem_materials(previous_lines: Any, submitted_lines: Any) -> None:
+    """Require a fresh Tiger selection or an explicit manual price on recalculation."""
+    if not isinstance(previous_lines, list) or not isinstance(submitted_lines, list):
+        return
+    for previous in previous_lines:
+        if not isinstance(previous, dict):
+            continue
+        archived = (
+            previous.get("stock_external_source") == "tigersystem"
+            or (previous.get("catalog_source") == "stock" and previous.get("format") == "TigerSystem")
+        )
+        if not archived:
+            continue
+        previous_label = str(previous.get("stock_label") or "").strip()
+        previous_product = str(previous.get("product") or "").strip().casefold()
+        matches = []
+        for candidate in submitted_lines:
+            if not isinstance(candidate, dict) or candidate.get("catalog_source") != "stock":
+                continue
+            candidate.pop("_preserve_tiger_snapshot", None)
+            candidate.pop("stock_external_source", None)
+            candidate.pop("stock_external_id", None)
+            candidate_label = str(candidate.get("stock_label") or "").strip()
+            candidate_product = str(candidate.get("product") or "").strip().casefold()
+            same_line = bool(previous_label and candidate_label == previous_label)
+            same_line = same_line or bool(not previous_label and previous_product and candidate_product == previous_product)
+            if same_line:
+                matches.append(candidate)
+        for candidate in matches:
+            try:
+                grams = float(candidate.get("model_g") or 0) + float(candidate.get("support_g") or 0)
+                manual_price = float(candidate.get("price_eur_kg") or 0)
+            except (TypeError, ValueError, OverflowError):
+                grams, manual_price = 0, 0
+            if grams <= 0:
+                continue
+            selected_stock_id = str(candidate.get("stock_filament_id") or "")
+            if selected_stock_id.startswith("tigersystem:") or re.fullmatch(r"[a-f0-9]{32}", selected_stock_id):
+                continue
+            if (candidate.get("price_is_manual") is True and math.isfinite(manual_price)
+                    and 0 <= manual_price <= 1_000_000):
+                # Retain the descriptive snapshot for the quote, but never
+                # restore a provider-side identifier into a saved document.
+                candidate["_preserve_tiger_snapshot"] = True
+                candidate["stock_label"] = candidate_label or previous_label
+                candidate["format"] = "TigerSystem"
+                continue
+            raise HTTPException(
+                status_code=409,
+                detail="Cette matière provient d’une bobine TigerSystem enregistrée. Sélectionnez de nouveau la bobine ou saisissez explicitement un prix manuel avant de recalculer.",
+            )
+
+
+def canonicalize_stock_materials(
+    inputs: dict[str, Any],
+    exchange_rate: float,
+    *,
+    tigersystem_inventory: dict[str, Any] | None = None,
+    tigersystem_config: tuple[str, str, str] | None = None,
+) -> None:
     input_lines = inputs.get("materials", [])
     if not isinstance(input_lines, list):
         raise HTTPException(status_code=422, detail="Les lignes de matières doivent être une liste.")
     for line in input_lines:
         if not isinstance(line, dict):
             raise HTTPException(status_code=422, detail="Chaque ligne de matière doit être un objet valide.")
+        preserve_tiger_snapshot = line.pop("_preserve_tiger_snapshot", False) is True
+        line.pop("stock_external_source", None)
+        line.pop("stock_external_id", None)
         item_id = str(line.get("stock_filament_id") or "")
         if not item_id:
-            line.pop("stock_label", None)
+            if not preserve_tiger_snapshot:
+                line.pop("stock_label", None)
             continue
         if item_id.startswith("tigersystem:"):
             settings = read_state(include_documents=False).get("app_settings", {})
             if settings.get("stock_source") != "tigersystem":
                 raise HTTPException(status_code=409, detail="Reconnectez le stock TigerSystem pour modifier ce devis.")
-            try:
-                inventory = read_tigersystem_inventory(
-                    str(settings.get("tigersystem_email") or ""), decrypt_tigersystem_password(settings))
-            except TigerSystemError as exc:
-                raise HTTPException(status_code=502, detail=str(exc)) from exc
+            email = str(settings.get("tigersystem_email") or "")
+            encrypted_password = str(settings.get("tigersystem_password_encrypted") or "")
+            if tigersystem_config is not None and tigersystem_config != ("tigersystem", email, encrypted_password):
+                raise HTTPException(status_code=409, detail="Les paramètres TigerSystem ont changé pendant le calcul. Réessayez le devis.")
+            inventory = tigersystem_inventory
+            if inventory is None:
+                if current_connection() is not None:
+                    raise HTTPException(status_code=503, detail="Le stock TigerSystem doit être relu avant l’enregistrement du devis. Réessayez.")
+                try:
+                    inventory = read_tigersystem_inventory(email, decrypt_tigersystem_password(settings))
+                except TigerSystemError as exc:
+                    raise HTTPException(status_code=502, detail=str(exc)) from exc
             external_id = item_id.removeprefix("tigersystem:")
             spool = next((row for row in inventory["filaments"]
                           if row.get("external_source") == "tigersystem" and row.get("external_id") == external_id), None)
@@ -2915,11 +3047,14 @@ def create_quote(payload: dict[str, Any], request: Request) -> dict[str, Any]:
         raise HTTPException(status_code=422, detail="Un champ du devis dépasse la longueur maximale autorisée.")
     if client_input.get("email") and not valid_email(str(client_input["email"])):
         raise HTTPException(status_code=422, detail="L’adresse e-mail du client est invalide.")
+    tiger_inventory, tiger_config = prefetch_tigersystem_inventory(payload["inputs"])
     with LOCK:
         state = read_state()
         try:
             inputs = prepare_calculation_inputs(payload["inputs"], state)
-            canonicalize_stock_materials(inputs, inputs["exchange_rate"])
+            discard_untrusted_tiger_metadata(inputs)
+            canonicalize_stock_materials(inputs, inputs["exchange_rate"],
+                                         tigersystem_inventory=tiger_inventory, tigersystem_config=tiger_config)
             calc = calculate(inputs)
         except (TypeError, ValueError, ZeroDivisionError) as exc:
             raise HTTPException(status_code=422, detail="Données de devis invalides.") from exc
@@ -3035,6 +3170,7 @@ def update_quote(quote_id: str, payload: dict[str, Any], request: Request) -> di
     if client_input.get("email") and not valid_email(str(client_input["email"])):
         raise HTTPException(status_code=422, detail="L’adresse e-mail du client est invalide.")
     preserve_calculation = payload.get("preserve_calculation") is True
+    tiger_inventory, tiger_config = (None, None) if preserve_calculation else prefetch_tigersystem_inventory(payload["inputs"])
     with LOCK:
         state = read_state()
         quotes = state.get("quotes", [])
@@ -3062,7 +3198,10 @@ def update_quote(quote_id: str, payload: dict[str, Any], request: Request) -> di
         else:
             try:
                 inputs = prepare_calculation_inputs(payload["inputs"], state, allow_saved_vat=True)
-                canonicalize_stock_materials(inputs, inputs["exchange_rate"])
+                discard_untrusted_tiger_metadata(inputs)
+                validate_archived_tigersystem_materials(previous_inputs.get("materials", []), inputs.get("materials", []))
+                canonicalize_stock_materials(inputs, inputs["exchange_rate"],
+                                             tigersystem_inventory=tiger_inventory, tigersystem_config=tiger_config)
                 calc = calculate(inputs)
             except (TypeError, ValueError, ZeroDivisionError) as exc:
                 raise HTTPException(status_code=422, detail="Données de devis invalides.") from exc
@@ -3871,7 +4010,6 @@ def create_guest_link(document_type: str, document_id: str, reference: str) -> t
     alphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
     with LOCK:
         connection = current_connection()
-        connection.execute("UPDATE radis_guest_links SET revoked_at=now() WHERE document_type=%s AND document_id=%s AND revoked_at IS NULL", (document_type, document_id))
         access_code = ""
         expires_at = None
         for _ in range(5):
@@ -3918,6 +4056,17 @@ def revoke_guest_link(token: str) -> None:
         current_connection().execute("UPDATE radis_guest_links SET revoked_at=now() WHERE token_hash=%s AND revoked_at IS NULL", (digest,))
 
 
+def activate_guest_link(document_type: str, document_id: str, token: str) -> None:
+    """Retire older links only after SMTP confirms delivery of the new one."""
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    with LOCK:
+        current_connection().execute(
+            """UPDATE radis_guest_links SET revoked_at=now()
+               WHERE document_type=%s AND document_id=%s AND token_hash<>%s AND revoked_at IS NULL""",
+            (document_type, document_id, digest),
+        )
+
+
 def send_invoice_email_now(invoice_id: str, payload: dict[str, Any]) -> dict[str, str]:
     if not invoice_id.isalnum():
         raise HTTPException(status_code=404, detail="Facture introuvable.")
@@ -3955,6 +4104,12 @@ def send_invoice_email_now(invoice_id: str, payload: dict[str, Any]) -> dict[str
     except (OSError, smtplib.SMTPException, ValueError) as exc:
         revoke_guest_link(token)
         raise HTTPException(status_code=502, detail=f"Échec de l’envoi de la facture : {exc}") from exc
+    try:
+        activate_guest_link("invoice", invoice_id, token)
+    except Exception:
+        # SMTP accepted the message. Keep the successful result even if the
+        # best-effort cleanup of older links cannot be recorded immediately.
+        LOGGER.exception("Could not retire previous invoice guest links after email %s", invoice_id)
     try:
         path.write_bytes(pdf_content)
     except OSError:
@@ -4024,6 +4179,10 @@ def send_quote_email_now(quote_id: str, payload: dict[str, Any]) -> dict[str, st
     except (OSError, smtplib.SMTPException, ValueError) as exc:
         revoke_guest_link(token)
         raise HTTPException(status_code=502, detail=f"Échec de l’envoi du devis : {exc}") from exc
+    try:
+        activate_guest_link("quote", quote_id, token)
+    except Exception:
+        LOGGER.exception("Could not retire previous quote guest links after email %s", quote_id)
     try:
         path.write_bytes(pdf_content)
     except OSError:
@@ -4312,6 +4471,46 @@ def filament_stock_row(row: tuple[Any, ...]) -> dict[str, Any]:
             "low_stock_alert_threshold_g": float(row[16])}
 
 
+def filament_stock_summary(filaments: list[dict[str, Any]]) -> dict[str, Any]:
+    """Summarize remaining filament and prorated purchase value in EUR."""
+    remaining_total = Decimal("0")
+    estimated_value = Decimal("0")
+    unpriced_spools = 0
+    for filament in filaments:
+        try:
+            remaining = Decimal(str(filament.get("remaining_weight_g") or 0))
+        except (InvalidOperation, TypeError, ValueError):
+            remaining = Decimal("0")
+        if not remaining.is_finite() or remaining < 0:
+            remaining = Decimal("0")
+        remaining_total += remaining
+        if remaining <= 0:
+            continue
+
+        try:
+            initial = Decimal(str(filament.get("initial_weight_g") or 0))
+        except (InvalidOperation, TypeError, ValueError):
+            initial = Decimal("0")
+        try:
+            price_value = filament.get("purchase_cost_eur")
+            price = None if price_value is None else Decimal(str(price_value))
+        except (InvalidOperation, TypeError, ValueError):
+            price = None
+        if (price is None or not price.is_finite() or price < 0
+                or not initial.is_finite() or initial <= 0):
+            unpriced_spools += 1
+            continue
+        estimated_value += price * min(remaining, initial) / initial
+
+    return {
+        "spool_count": len(filaments),
+        "remaining_weight_g": float(remaining_total),
+        "estimated_value_eur": float(estimated_value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
+        "unpriced_spool_count": unpriced_spools,
+        "value_complete": unpriced_spools == 0,
+    }
+
+
 def material_stock_row(row: tuple[Any, ...]) -> dict[str, Any]:
     return {"id": row[0], "name": row[1], "category": row[2], "quantity": float(row[3]), "unit": row[4],
             "minimum_quantity": float(row[5]), "unit_cost_eur": float(row[6]), "location": row[7], "sku": row[8],
@@ -4349,6 +4548,7 @@ def get_stock(history_limit: int = 1000) -> dict[str, Any]:
         except HTTPException as exc:
             filament_error = str(exc.detail)
             filaments = []
+        stock_summary = filament_stock_summary(filaments) if not filament_error else None
         with connect_database() as connection:
             materials = connection.execute(
                 """SELECT id,name,category,quantity,unit,minimum_quantity,unit_cost_eur,location,sku,notes,created_by,updated_at,low_stock_alert_enabled
@@ -4361,6 +4561,7 @@ def get_stock(history_limit: int = 1000) -> dict[str, Any]:
             ).fetchall()
             categories = connection.execute("SELECT id,name FROM radis_stock_categories ORDER BY lower(name)").fetchall()
         return {"filaments": filaments, "filament_error": filament_error,
+                "stock_summary": stock_summary, "stock_summary_error": filament_error,
                 "materials": [material_stock_row(row) for row in materials],
                 "categories": [{"id": row[0], "name": row[1]} for row in categories],
                 "movements": [{"id": row[0], "item_type": row[1], "item_id": row[2], "type": row[3], "quantity": float(row[4]),
@@ -4385,7 +4586,9 @@ def get_stock(history_limit: int = 1000) -> dict[str, Any]:
                FROM radis_stock_movements ORDER BY occurred_at DESC,id DESC LIMIT %s""", (history_limit,)
         ).fetchall()
         categories = connection.execute("SELECT id,name FROM radis_stock_categories ORDER BY lower(name)").fetchall()
-    return {"filaments": [filament_stock_row(row) for row in filaments],
+    filament_rows = [filament_stock_row(row) for row in filaments]
+    stock_summary = filament_stock_summary(filament_rows)
+    return {"filaments": filament_rows, "stock_summary": stock_summary, "stock_summary_error": "",
             "materials": [material_stock_row(row) for row in materials],
             "categories": [{"id": row[0], "name": row[1]} for row in categories],
             "movements": [{"id": row[0], "item_type": row[1], "item_id": row[2], "type": row[3], "quantity": float(row[4]),
@@ -4731,13 +4934,16 @@ def serialize_stock_filaments(export_format: str, job_id: str = "") -> tuple[byt
         headers = ["radis_format_version", "id", "external_source", "external_id", "brand", "material", "color", "sku", "initial_weight_g", "remaining_weight_g", "purchase_cost_eur", "location", "lot_code", "notes"]
         writer = csv.DictWriter(output, fieldnames=headers); writer.writeheader()
         for index,row in enumerate(rows,1):
-            writer.writerow(safe_csv_row({
+            values = {
                 "radis_format_version": RADIS_CSV_FORMAT_VERSION, "id": row[0],
                 "external_source": row[11] or "", "external_id": row[12] or "",
                 "brand": row[1], "material": row[2], "color": row[3], "sku": row[4],
                 "initial_weight_g": row[5], "remaining_weight_g": row[6], "purchase_cost_eur": row[7],
                 "location": row[8], "lot_code": row[9], "notes": row[10],
-            }))
+            }
+            for field in ("id", "external_source", "external_id", "brand", "material", "color", "sku", "location", "lot_code", "notes"):
+                values[field] = encode_radis_csv_text(values[field])
+            writer.writerow(values)
             if job_id and (index % 500 == 0 or index == len(rows)): update_job_progress(job_id,"exporting",index,len(rows))
         filename = "radis-filaments-stock.csv"
     elif export_format == "spoolman":
@@ -5155,8 +5361,12 @@ def stock_documents() -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
     for kind, documents in (("quote", state.get("quotes", [])), ("invoice", state.get("invoices", []))):
         for summary in documents:
+            if kind == "invoice" and summary.get("status") == "cancelled":
+                continue
             full = read_quote_file(summary) if kind == "quote" else read_invoice_file(summary)
             if not full:
+                continue
+            if kind == "invoice" and full.get("status") == "cancelled":
                 continue
             quote = full.get("quote_snapshot", {}) if kind == "invoice" else full
             allocations = stock_document_allocations((quote.get("inputs") or {}).get("materials", []))
@@ -5174,21 +5384,28 @@ def consume_stock_for_document(payload: dict[str, Any], request: Request) -> dic
     kind, document_id = str(payload.get("type") or ""), str(payload.get("id") or "")
     if kind not in {"quote", "invoice"} or not re.fullmatch(r"[a-f0-9]{32}", document_id):
         raise HTTPException(status_code=422, detail="Sélectionnez un devis ou une facture valide.")
-    document = read_persisted_document(kind, document_id)
-    if not document:
-        raise HTTPException(status_code=404, detail="Document introuvable.")
-    document = read_quote_file(document) if kind == "quote" else read_invoice_file(document)
-    if not document:
-        raise HTTPException(status_code=404, detail="Document introuvable.")
-    quote = document if kind == "quote" else document.get("quote_snapshot", {})
-    lines = quote.get("inputs", {}).get("materials", []) if isinstance(quote, dict) else []
-    allocations = stock_document_allocations(lines)
-    if not allocations:
-        raise HTTPException(status_code=409, detail="Ce document ne réserve aucune bobine du stock.")
-    reference = str(document.get("number") if kind == "quote" else document.get("invoice_number"))
-    source_quote_id = document_id if kind == "quote" else str(document.get("source_quote_id") or "")
-    source_document_id = f"quote:{source_quote_id}" if re.fullmatch(r"[a-f0-9]{32}", source_quote_id) else f"{kind}:{document_id}"
     with LOCK:
+        # Re-read the authoritative record while holding the same database lock
+        # used by invoice status changes. A cancelled invoice must never consume
+        # stock, even when a stale client still submits it.
+        record = read_persisted_document(kind, document_id)
+        if not record:
+            raise HTTPException(status_code=404, detail="Document introuvable.")
+        if kind == "invoice" and record.get("status") == "cancelled":
+            raise HTTPException(status_code=409, detail="Une facture annulée ne peut pas déduire le stock.")
+        document = read_quote_file(record) if kind == "quote" else read_invoice_file(record)
+        if not document:
+            raise HTTPException(status_code=404, detail="Document introuvable.")
+        if kind == "invoice" and document.get("status") == "cancelled":
+            raise HTTPException(status_code=409, detail="Une facture annulée ne peut pas déduire le stock.")
+        quote = document if kind == "quote" else document.get("quote_snapshot", {})
+        lines = quote.get("inputs", {}).get("materials", []) if isinstance(quote, dict) else []
+        allocations = stock_document_allocations(lines)
+        if not allocations:
+            raise HTTPException(status_code=409, detail="Ce document ne réserve aucune bobine du stock.")
+        reference = str(document.get("number") if kind == "quote" else document.get("invoice_number"))
+        source_quote_id = document_id if kind == "quote" else str(document.get("source_quote_id") or "")
+        source_document_id = f"quote:{source_quote_id}" if re.fullmatch(r"[a-f0-9]{32}", source_quote_id) else f"{kind}:{document_id}"
         if current_connection().execute("SELECT 1 FROM radis_stock_movements WHERE source_document_id=%s AND movement_type='consume' LIMIT 1", (source_document_id,)).fetchone():
             raise HTTPException(status_code=409, detail="La consommation de ce document a déjà été enregistrée.")
         for item_id, grams in allocations.items():
@@ -5342,8 +5559,8 @@ def direct_filament_label_image(row: tuple[Any, ...], settings: dict[str, Any], 
 
 
 def printer_bridge_token() -> str:
-    token_file = DATA_DIR / ".brother-print-token"
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    token_file = Path(os.environ.get("BROTHER_PRINT_TOKEN_FILE", str(DATA_DIR / ".brother-print-token")))
+    token_file.parent.mkdir(parents=True, exist_ok=True)
     if token_file.is_symlink():
         raise RuntimeError("Le fichier d’accès au service d’impression n’est pas sûr.")
     try:
@@ -5363,6 +5580,55 @@ def printer_bridge_token() -> str:
     return token
 
 
+def configured_printer_ips(settings: dict[str, Any]) -> list[str]:
+    addresses = []
+    for kind in ("round", "description"):
+        value = str(settings.get(f"stock_{kind}_printer_ip") or "").strip()
+        if not settings.get(f"stock_{kind}_printer_enabled") or not value:
+            continue
+        try:
+            address = ipaddress.ip_address(value)
+        except ValueError as exc:
+            raise RuntimeError("Une adresse d’imprimante configurée est invalide.") from exc
+        private_networks = (ipaddress.ip_network("10.0.0.0/8"), ipaddress.ip_network("172.16.0.0/12"), ipaddress.ip_network("192.168.0.0/16"))
+        if address.version != 4 or not any(address in network for network in private_networks):
+            raise RuntimeError("Une imprimante configurée doit utiliser une adresse IPv4 privée.")
+        addresses.append(str(address))
+    return sorted(set(addresses))
+
+
+def write_printer_allowlist(printer_ips: list[str]) -> None:
+    """Publish the current print targets to the read-only bridge policy volume."""
+    private_networks = (ipaddress.ip_network("10.0.0.0/8"), ipaddress.ip_network("172.16.0.0/12"), ipaddress.ip_network("192.168.0.0/16"))
+    allowed = set()
+    for value in printer_ips:
+        try:
+            address = ipaddress.ip_address(str(value).strip())
+        except ValueError as exc:
+            raise RuntimeError("L’adresse d’une imprimante Brother est invalide.") from exc
+        if address.version != 4 or not any(address in network for network in private_networks):
+            raise RuntimeError("Les imprimantes Brother doivent utiliser des adresses IPv4 privées.")
+        allowed.add(str(address))
+    if len(allowed) > 4:
+        raise RuntimeError("La liste des imprimantes Brother autorisées est invalide.")
+
+    allowlist_file = Path(os.environ.get("BROTHER_PRINT_ALLOWED_IPS_FILE", str(DATA_DIR / ".brother-print-allowed-ips.json")))
+    allowlist_file.parent.mkdir(parents=True, exist_ok=True)
+    if allowlist_file.is_symlink():
+        raise RuntimeError("Le fichier de politique du service d’impression n’est pas sûr.")
+    temporary = allowlist_file.with_name(f".{allowlist_file.name}.{uuid4().hex}.tmp")
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            json.dump(sorted(allowed), handle)
+        os.replace(temporary, allowlist_file)
+    finally:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            LOGGER.warning("Fichier temporaire de politique d’impression non supprimé")
+
+
 def direct_test_label_image(label_format: str, settings: dict[str, Any] | None = None) -> tuple[Image.Image, str]:
     """Build a clearly marked, fictitious test label for the selected media."""
     if label_format == "qr":
@@ -5378,7 +5644,8 @@ def direct_test_label_image(label_format: str, settings: dict[str, Any] | None =
     raise HTTPException(status_code=422, detail="Choisissez une imprimante QR ronde ou descriptive.")
 
 
-def send_direct_label_to_printer(image: Image.Image, media: str, printer_ip: str, model: str) -> None:
+def send_direct_label_to_printer(image: Image.Image, media: str, printer_ip: str, model: str,
+                                 allowed_printer_ips: list[str]) -> None:
     image_buffer = BytesIO()
     image.save(image_buffer, format="PNG", optimize=True)
     request_payload = json.dumps({
@@ -5388,6 +5655,13 @@ def send_direct_label_to_printer(image: Image.Image, media: str, printer_ip: str
         "image_base64": base64.b64encode(image_buffer.getvalue()).decode("ascii"),
     }).encode("utf-8")
     try:
+        write_printer_allowlist(allowed_printer_ips)
+        try:
+            normalized_printer_ip = str(ipaddress.ip_address(printer_ip))
+        except ValueError as exc:
+            raise RuntimeError("L’adresse de l’imprimante demandée est invalide.") from exc
+        if normalized_printer_ip not in set(allowed_printer_ips):
+            raise RuntimeError("L’imprimante demandée n’est pas dans la liste autorisée.")
         token = printer_bridge_token()
         bridge_request = urllib.request.Request(
             "http://radis-brother-print:8090/print",
@@ -5444,7 +5718,8 @@ def process_stock_label_print(item_ids: list[str], label_format: str, job_id: st
     for item_id in item_ids:
         try:
             image, media = direct_filament_label_image(rows_by_id[item_id], settings, label_format)
-            send_direct_label_to_printer(image, media, settings[ip_key], settings.get(model_key, "QL-820NWB"))
+            send_direct_label_to_printer(image, media, settings[ip_key], settings.get(model_key, "QL-820NWB"),
+                                         configured_printer_ips(settings))
         except HTTPException as exc:
             uncertain = exc.status_code == 503
             status = "uncertain" if uncertain else ("partial" if accepted else "failed")
@@ -5481,7 +5756,8 @@ def print_filament_label(item_id: str, payload: dict[str, Any]) -> dict[str, Any
     if not row:
         raise HTTPException(status_code=404, detail="Bobine introuvable.")
     image, media = direct_filament_label_image(row, settings, label_format)
-    send_direct_label_to_printer(image, media, settings[ip_key], settings.get(model_key, "QL-820NWB"))
+    send_direct_label_to_printer(image, media, settings[ip_key], settings.get(model_key, "QL-820NWB"),
+                                 configured_printer_ips(settings))
     return {"ok": True, "status": "sent", "message": "Instructions envoyées. L’imprimante ne fournit pas de confirmation d’impression.", "format": label_format}
 
 
@@ -5596,7 +5872,17 @@ def test_label_printer(payload: dict[str, Any]) -> dict[str, Any]:
     if model not in {"QL-810W", "QL-820NWB"}:
         raise HTTPException(status_code=422, detail="Choisissez un modèle Brother QL-810W ou QL-820NWB.")
     image, media = direct_test_label_image(label_format, settings)
-    send_direct_label_to_printer(image, media, str(parsed_printer_ip), model)
+    configured_ips = configured_printer_ips(settings)
+    try:
+        send_direct_label_to_printer(
+            image, media, str(parsed_printer_ip), model,
+            sorted(set(configured_ips + [str(parsed_printer_ip)])),
+        )
+    finally:
+        try:
+            write_printer_allowlist(configured_ips)
+        except (OSError, RuntimeError):
+            LOGGER.exception("Impossible de rétablir les IP Brother enregistrées après l’étiquette test")
     return {"ok": True, "status": "sent", "format": label_format,
             "message": "Étiquette test envoyée. Vérifiez sa sortie sur l’imprimante."}
 
@@ -5610,6 +5896,10 @@ def get_budget(invoice_page: int = 1, invoice_search: str = "", invoice_status: 
     timezone_name = str(app_settings.get("time_zone") or "Europe/Brussels")
     timezone = app_timezone(app_settings)
     language = app_settings.get("language", "fr")
+    stock_source = "tigersystem" if app_settings.get("stock_source") == "tigersystem" else "local"
+    stock_summary = None
+    stock_summary_error = ""
+    stock_summary_status = "pending" if stock_source == "tigersystem" else "ready"
     today = datetime.now(timezone).date()
     if not period_start:
         period_start = f"{today.year:04d}-01"
@@ -5759,6 +6049,14 @@ def get_budget(invoice_page: int = 1, invoice_search: str = "", invoice_status: 
             pg_sql.SQL("SELECT item_type,item_id,quantity,unit,total_cost_eur,reference,details,actor,occurred_at,item_label FROM radis_stock_movements {} ORDER BY occurred_at DESC,id DESC LIMIT %s OFFSET %s").format(purchase_where),
             purchase_params + [page_size, (purchase_page - 1) * page_size],
         ).fetchall()
+        if stock_source == "local":
+            local_filament_rows = connection.execute(
+                "SELECT initial_weight_g,remaining_weight_g,purchase_cost_eur FROM radis_stock_filaments WHERE archived_at IS NULL"
+            ).fetchall()
+            stock_summary = filament_stock_summary([
+                {"initial_weight_g": row[0], "remaining_weight_g": row[1], "purchase_cost_eur": row[2]}
+                for row in local_filament_rows
+            ])
     invoice_trend_map: dict[str, dict[str, dict[str, float]]] = {}
     for month, currency, paid, pending in invoice_trends:
         invoice_trend_map.setdefault(str(currency), {})[month] = {"paid": float(paid or 0), "pending": float(pending or 0)}
@@ -5795,6 +6093,8 @@ def get_budget(invoice_page: int = 1, invoice_search: str = "", invoice_status: 
     return {"purchases": purchases_json, "invoices": invoices_json, "invoice_totals": invoice_totals,
             "machines": machine_prices, "machine_purchase_total_eur": sum(machine["purchase_eur"] for machine in machine_prices),
             "expense_total_eur": float(expense_total or 0), "currency_rates": state.get("currency_rates", {}).get("rates", {"EUR": 1}),
+            "stock_source": stock_source, "stock_summary": stock_summary, "stock_summary_error": stock_summary_error,
+            "stock_summary_status": stock_summary_status, "stock_summary_updated_at": None,
             "language": language, "currency": app_settings.get("currency", "EUR"), "time_zone": timezone_name,
             "invoice_page": invoice_page, "invoice_pages": invoice_pages, "invoice_count": int(invoice_count),
             "purchase_page": purchase_page, "purchase_pages": purchase_pages, "purchase_count": int(purchase_count),
@@ -5804,3 +6104,40 @@ def get_budget(invoice_page: int = 1, invoice_search: str = "", invoice_status: 
                                                 "pending": [values.get(month, {}).get("pending", 0.0) for month in months]}
                                      for currency, values in invoice_trend_map.items()},
                         "available_currencies": sorted(set(invoice_totals) | set(invoice_trend_map))}}
+
+
+@app.get("/api/budget/stock-summary")
+def get_budget_stock_summary() -> dict[str, Any]:
+    """Load stock valuation independently from Budget's local financial data."""
+    state = read_state(include_documents=False)
+    app_settings = state.get("app_settings", {})
+    stock_source = "tigersystem" if app_settings.get("stock_source") == "tigersystem" else "local"
+    stock_summary: dict[str, Any] | None = None
+    stock_summary_error = ""
+    if stock_source == "tigersystem":
+        try:
+            tiger_inventory = read_tigersystem_inventory(
+                str(app_settings.get("tigersystem_email") or ""),
+                decrypt_tigersystem_password(app_settings),
+            )
+            stock_summary = filament_stock_summary(tiger_inventory["filaments"])
+        except TigerSystemError as exc:
+            stock_summary_error = str(exc)
+        except HTTPException as exc:
+            stock_summary_error = str(exc.detail)
+    else:
+        with connect_database() as connection:
+            local_filament_rows = connection.execute(
+                "SELECT initial_weight_g,remaining_weight_g,purchase_cost_eur FROM radis_stock_filaments WHERE archived_at IS NULL"
+            ).fetchall()
+        stock_summary = filament_stock_summary([
+            {"initial_weight_g": row[0], "remaining_weight_g": row[1], "purchase_cost_eur": row[2]}
+            for row in local_filament_rows
+        ])
+    return {
+        "stock_source": stock_source,
+        "stock_summary": stock_summary,
+        "stock_summary_error": stock_summary_error,
+        "stock_summary_status": "ready" if stock_summary is not None else "error",
+        "stock_summary_updated_at": datetime.now(timezone.utc).isoformat(),
+    }

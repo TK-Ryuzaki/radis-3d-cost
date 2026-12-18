@@ -355,7 +355,7 @@ class BudgetRoundingRegressionTests(unittest.TestCase):
                     _Cursor(rows=[("2026-04", "EUR", 0, 18.04)]),
                     _Cursor(rows=[]), _Cursor((2,)),
                     _Cursor(rows=[("TEST-1", "Client 1", "unpaid", payload), ("TEST-2", "Client 2", "unpaid", payload)]),
-                    _Cursor((0,)), _Cursor(rows=[]),
+                    _Cursor((0,)), _Cursor(rows=[]), _Cursor(rows=[(1000, 500, 20)]),
                 ]
 
             def __enter__(self):
@@ -382,6 +382,7 @@ class BudgetRoundingRegressionTests(unittest.TestCase):
         self.assertEqual(budget["invoice_totals"]["EUR"]["pending"], 18.04)
         self.assertEqual(budget["invoice_totals"]["EUR"]["vat"], 3.78)
         self.assertEqual(budget["monthly"]["invoices"]["EUR"]["pending"], [18.04])
+        self.assertEqual(budget["stock_summary"]["estimated_value_eur"], 10.0)
         summary_sql = connection.queries[1].as_string(None)
         self.assertIn("sale_vat_total", summary_sql)
         self.assertIn("ROUND(amount_ht", summary_sql)

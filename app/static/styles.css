@@ -74,7 +74,7 @@ main{padding-top:var(--ui-main-padding)}
 .budget-period-fields{display:grid;grid-template-columns:repeat(2,minmax(150px,220px)) auto minmax(120px,1fr);gap:12px;align-items:end}
 .budget-period-fields>span{align-self:center;color:var(--muted);font-size:var(--ui-font-small)}
 .budget-period-fields .button{min-height:37px}
-.budget-metrics{grid-template-columns:repeat(4,minmax(0,1fr))}
+.budget-metrics{grid-template-columns:repeat(5,minmax(0,1fr))}
 .budget-chart-summary{min-height:19px;margin:0 0 6px;color:var(--navy);font-size:12px;font-weight:800;font-variant-numeric:tabular-nums}
 .budget-chart-outer{overflow-x:auto;padding-bottom:4px}
 .budget-chart{height:auto;display:block;min-width:0;padding:0;border:0;background:none}
@@ -213,3 +213,6 @@ label:has(> input[type="checkbox"]){display:flex;align-items:center;gap:8px;min-
 .nav-email-alert{display:inline-flex;align-items:center;justify-content:center;min-width:17px;height:17px;margin-left:3px;padding:0 5px;border-radius:20px;background:#fff0d9;color:#8e5a05;font-size:10px;font-weight:800;vertical-align:middle}
 @media(max-width:560px){.catalog-discovery-result .button{grid-column:1;grid-row:auto;justify-self:start}}
 .invoice-tax-treatment{display:grid;gap:8px;margin:6px 0 12px;padding:12px;border:1px solid var(--line);border-radius:9px;background:#f8fafb}.invoice-tax-treatment label{margin:0}.invoice-tax-treatment .field-note{margin:0;font-size:11px}
+.stock-filament-metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-bottom:15px}.stock-filament-metric{display:grid;gap:5px;padding:13px 16px}.stock-filament-metric span,.stock-filament-metric small{color:var(--muted);font-size:10px}.stock-filament-metric b{color:var(--navy);font:700 21px Manrope,sans-serif;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}.stock-filament-metric small{line-height:1.35}.budget-metrics article small{line-height:1.35}.budget-metrics article{min-width:0}
+@media(max-width:780px){.stock-filament-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:560px){.stock-filament-metrics{grid-template-columns:1fr}}

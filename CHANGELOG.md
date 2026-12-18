@@ -2,6 +2,58 @@
 
 Les images suivent le versionnage sémantique. Les notes de chaque version sont reprises dans une Release GitHub et restent consignées ici.
 
+## [Unreleased]
+
+## [0.6.14] - 2026-12-18
+
+### Ajouté
+
+- Les pages Stock et Budget affichent le nombre de bobines, le poids restant cumulé et une valeur estimée du stock de filaments. En mode local, l’estimation répartit le coût enregistré au prorata du poids restant; avec TigerSystem, elle utilise le prix produit HT disponible. Les prix manquants rendent le total explicitement partiel et une indisponibilité TigerSystem n’empêche pas d’afficher le reste du Budget.
+
+- Les paramètres de facturation distinguent le pays d’établissement (Belgique, France ou autre) et le régime de TVA pris en charge. La franchise belge ou française applique 0 % aux nouveaux devis et ajoute sa mention aux PDF; les factures à 0 % en régime normal demandent le motif et la mention correspondants.
+- Les mentions françaises sont adaptées à la date du document : références du CGI jusqu’au 31 décembre 2026, puis références du CIBS qui entre en vigueur le 1er janvier 2027.
+- Une facture à 0 % avec motif connu exige les numéros TVA de l’émetteur et du client pour l’autoliquidation et les livraisons intracommunautaires de biens. RADIS rappelle les limites de ses contrôles et les justificatifs à conserver.
+
+- Les paramètres permettent de choisir TigerSystem comme source des filaments. Le connecteur lit les bobines, emplacements et prix HT de produit disponibles via Firebase/Firestore, chiffre le mot de passe dans le volume Docker, et ne recopie aucun identifiant externe ni secret dans les devis/factures. Les bobines externes sont proposées dans le calculateur, restent en lecture seule et ne sont pas déduites par les devis; le prix produit est indicatif, avec saisie d’un prix au kg s’il manque. Les matériels, catégories et leur historique restent locaux dans RADIS, accessibles et modifiables même en mode TigerSystem; les alertes de stock des matériels continuent de fonctionner.
+
+- La sélection de bobines peut maintenant envoyer jusqu’à 200 étiquettes QR ou descriptives à la file du worker, une par une, avec une progression visible dans Stock et dans le suivi des tâches.
+- Les paramètres Brother QL proposent un test d’impression séparé pour le QR rond et l’étiquette descriptive 17 × 54 mm. Le test utilise l’adresse et le modèle saisis, imprime un exemple fictif et ne sauvegarde pas les réglages.
+- L’étiquette 17 × 54 mm utilise maintenant un code-barres Code 128 qui remplace la ligne d’ID minuscule. Un scanner configuré pour envoyer Entrée peut le lire dans la recherche Stock et ouvrir la fiche de la bobine.
+
+### Amélioré
+
+- Quand l’imprimante correspondant au format est configurée, le tableau des bobines affiche son bouton d’impression et masque le lien PDF de ce même format.
+- Les impressions groupées s’arrêtent sur la première erreur et conservent les bobines restantes sélectionnées; une étiquette à l’état incertain n’est jamais relancée automatiquement.
+- Les accents français sont rendus avec une police Unicode; le texte long est réduit puis tronqué proprement pour tenir sur l’étiquette. Le favicon du site apparaît sur l’étiquette quand il est configuré, avec l’icône RADIS par défaut.
+- Le code-barres Code 128 17 × 54 mm utilise davantage la largeur, tout en gardant sa zone de silence; le favicon est agrandi et la légende imprimée supprimée.
+
+### Corrigé
+
+- Les totaux et factures du Budget ne sont plus retardés par une lecture lente de TigerSystem : la valorisation est chargée par une requête séparée, réutilisée pendant la pagination et le changement de période. Le bouton Actualiser relance aussi cette lecture.
+- Si la source de stock change pendant la lecture de la valorisation, la carte Budget adopte la nouvelle source et ses données au lieu de rester en chargement.
+- Le poids restant total s’affiche en grammes sous 10 g, afin que les petits restes ne s’arrondissent plus à 0,00 kg.
+- L’interface et la documentation précisent que le CSV RADIS est un export d’inventaire qui ne remplace pas une sauvegarde complète de la base et des volumes.
+
+- Lors d’un renvoi d’e-mail, un lien invité précédent reste valide après un refus SMTP; il est révoqué uniquement après confirmation du nouvel envoi. Un résultat SMTP incertain conserve les deux liens utilisables.
+- Le CSV complet RADIS passe au format version 2 : les textes risqués pour les tableurs sont encodés de manière réversible, les SKU et notes longues sont restaurés sans apostrophe ajoutée ni troncature. Le format version 1 reste importable.
+- Les factures annulées ne sont plus proposées pour déduire le stock; l’API refuse aussi une consommation même si un ancien écran envoie encore leur identifiant.
+- La modification descriptive d’un devis conserve désormais les matières TigerSystem historiques sans exiger une nouvelle connexion; une modification de prix requiert une nouvelle bobine ou un prix manuel explicite, sans enregistrer l’identifiant externe dans le devis.
+- Le prix TigerSystem privilégie l’identifiant produit, puis le SKU, puis les attributs descriptifs; une ambiguïté au niveau prioritaire n’est pas masquée par un résultat plus faible.
+- Le client OIDC d’Authlib utilise HTTPX2 dans l’image Python 3.12; HTTPX reste installé pour la compatibilité des outils de test.
+- L’endpoint de test d’impression charge les paramètres du site avant de produire l’étiquette descriptive; il ne renvoie plus une erreur 500.
+- La mise à jour des anciens PDF ne fabrique pas une justification pour une facture à 0 % qui n’en avait pas enregistré; elle signale le blocage et conserve le document existant.
+- Modifier uniquement la description, le client ou la validité d’un ancien devis conserve le calcul, les tarifs, la devise et le taux de change d’origine dans son JSON et son PDF. Les nouveaux devis continuent d’utiliser les réglages actuels.
+
+### Sécurité
+
+- Le pont Brother n’accède plus à `/data`; il partage seulement un jeton et une liste d’adresses d’imprimantes via des volumes dédiés en lecture seule. Compose isole le pont de PostgreSQL et Redis et l’application limite les destinations d’impression aux IP configurées. Le pare-feu NAS peut restreindre le trafic aux IP des imprimantes sur TCP 9100.
+- Les Compose Release utilisent des images applicatives versionnées et des empreintes pour les images de base Python, PostgreSQL, Redis et Alpine; Dev conserve les tags mobiles pour les essais et produit aussi des tags SHA immuables.
+- Les instantanés de devis et factures n’enregistrent qu’une liste explicite de réglages nécessaires aux documents; le secret OIDC et les réglages de connexion ne sont plus repris.
+- Les jetons et inventaires TigerSystem expirés sont purgés et leurs caches ont une taille maximale; les changements de compte invalident le cache, les tests de connexion ne gardent pas leur session, et les appels refusent les redirections HTTP.
+- Les lectures TigerSystem nécessaires à un devis ont lieu avant le verrou transactionnel PostgreSQL.
+- Les GitHub Actions sont épinglées à leur SHA de commit et les images de l’application et du pont Brother sont analysées avec Trivy dans la validation CI.
+- Les paramètres du récapitulatif interne précisent les données de stock et de factures qui sont envoyées aux destinataires configurés.
+
 ## [0.6.13] - 2026-12-17
 
 ### Ajouté

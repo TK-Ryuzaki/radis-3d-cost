@@ -15,6 +15,7 @@ let stockOptions = [];
 const STOCK_CATALOG_VALUE = '__radis_stock__';
 const hasUntouchedQuoteSnapshot = () => Boolean(editingQuoteId && !quotePricingChanged && editingQuoteSnapshot?.inputs && editingQuoteSnapshot?.calculation);
 const preserveQuoteCalculation = () => Boolean(editingQuoteId && !quotePricingChanged);
+const shouldValidateStockSelections = () => !preserveQuoteCalculation();
 const currencyCode = () => hasUntouchedQuoteSnapshot() ? (editingQuoteSnapshot.currency || 'EUR') : (data?.app_settings?.currency || 'EUR');
 const localeCode = () => data?.app_settings?.language === 'en' ? 'en-GB' : 'fr-BE';
 const fxRate = () => hasUntouchedQuoteSnapshot() ? Number(editingQuoteSnapshot.exchange_rate || editingQuoteSnapshot.inputs?.exchange_rate || 1) : Number(data?.currency_rates?.rates?.[currencyCode()] || (currencyCode()==='EUR' ? 1 : 1));
@@ -255,7 +256,9 @@ function currentMaterials() {
     brand: row.querySelector('.brand-select')?.value || '', product: row.querySelector('.product-select')?.value || '',
     catalog_source: row.querySelector('.brand-select')?.value === STOCK_CATALOG_VALUE ? 'stock' : 'catalog',
     model: row.querySelector('.material-model_g')?.value || '', support: row.querySelector('.material-support_g')?.value || '',
-    override: row.querySelector('.material-override_price')?.value || '', stock_id:row.querySelector('.stock-filament-select')?.value||''
+    override: row.querySelector('.material-override_price')?.value || '', stock_id:row.querySelector('.stock-filament-select')?.value||'',
+    archived_tiger: row.dataset.archivedTigerSpool === 'true',
+    archived_tiger_label: row.dataset.archivedTigerLabel || ''
   }));
 }
 function isQuotePricingEditor(target) {
@@ -304,6 +307,10 @@ function fillMaterials(rows = null, appendOnly = false) {
   const brands = catalogBrands();
   for (let i = firstNewRow; i < previous.length; i++) {
     const tr = document.createElement('tr');
+    const archivedTiger = previous[i].archived_tiger === true;
+    tr.dataset.archivedTigerSpool = archivedTiger ? 'true' : 'false';
+    tr.dataset.archivedTigerLabel = previous[i].archived_tiger_label || '';
+    tr.dataset.archivedTigerPriceEdited = 'false';
     const brandCell = document.createElement('td');
     const brandSelect = document.createElement('select'); brandSelect.className = 'brand-select'; brandSelect.dataset.row = i;
     const all = document.createElement('option'); all.value = ''; all.textContent = data.app_settings.language === 'en' ? 'All' : 'Tous'; brandSelect.append(all);
@@ -361,6 +368,7 @@ function fillMaterials(rows = null, appendOnly = false) {
         if (selected && brandSelect.value && brandFor(selected) !== brandSelect.value) updated[i].product = '';
         updated[i].brand = brandSelect.value;
         updated[i].catalog_source = 'catalog';
+        updated[i].archived_tiger = false; updated[i].archived_tiger_label = '';
         if (stockSource) { updated[i].product = ''; updated[i].stock_id = ''; updated[i].override = ''; }
       }
       fillMaterials(updated); scheduleCalculation();
@@ -369,11 +377,21 @@ function fillMaterials(rows = null, appendOnly = false) {
     const noStock=document.createElement('option');noStock.value='';noStock.textContent=data.app_settings.language==='en'?'No stock spool':'Aucune bobine';stockSelect.append(noStock);
     for(const spool of stockOptions){const option=document.createElement('option');option.value=spool.id;option.textContent=stockSpoolLabel(spool);stockSelect.append(option);}
     stockSelect.value=previous[i].stock_id||'';stockCell.append(stockSelect);
+    if (archivedTiger && !previous[i].stock_id) {
+      const archiveNote=document.createElement('small');
+      archiveNote.textContent=data.app_settings.language==='en'
+        ?'Saved TigerSystem spool snapshot. Reselect it or enter a manual price to recalculate.'
+        :'Instantané de bobine TigerSystem. Sélectionnez-la à nouveau ou saisissez un prix manuel pour recalculer.';
+      stockCell.append(archiveNote);
+    }
     select.addEventListener('change', () => {
       if (brandSelect.value === STOCK_CATALOG_VALUE) {
         const selected = stockOptions.find(spool => stockSpoolLabel(spool) === select.value);
         stockSelect.value = selected?.id || '';
-        if (selected) select.value = stockSpoolLabel(selected);
+        if (selected) {
+          select.value = stockSpoolLabel(selected);
+          tr.dataset.archivedTigerSpool='false';tr.dataset.archivedTigerLabel='';
+        }
         updateTigerPriceRequirement(tr,selected);
       }
       scheduleCalculation();
@@ -383,7 +401,9 @@ function fillMaterials(rows = null, appendOnly = false) {
         const selected = stockOptions.find(spool => spool.id === stockSelect.value);
         brandSelect.value = STOCK_CATALOG_VALUE;
         select.value = selected ? stockSpoolLabel(selected) : '';
+        tr.dataset.archivedTigerSpool='false';tr.dataset.archivedTigerLabel='';
         const updated = currentMaterials(); updated[i].override = '';
+        updated[i].archived_tiger=false;updated[i].archived_tiger_label='';
         fillMaterials(updated);
       } else if (brandSelect.value === STOCK_CATALOG_VALUE) {
         select.value = '';
@@ -407,7 +427,14 @@ function fillMaterials(rows = null, appendOnly = false) {
     remove.addEventListener('click', () => { markQuotePricingChanged(); const updated=currentMaterials(); updated.splice(i,1); fillMaterials(updated); scheduleCalculation(); }); action.append(remove); tr.append(action);
     body.append(tr);
   }
-  body.oninput = event => { if (isQuotePricingEditor(event.target) && !event.target.matches('.fee-price,.material-override_price')) markQuotePricingChanged(); scheduleCalculation(event); };
+  body.oninput = event => {
+    if (event.target.matches('.material-override_price') && event.target.closest('tr')?.dataset.archivedTigerSpool === 'true') {
+      const row=event.target.closest('tr');
+      row.dataset.archivedTigerPriceEdited='true';
+      quotePricingChanged=true;
+    } else if (isQuotePricingEditor(event.target) && !event.target.matches('.fee-price,.material-override_price')) markQuotePricingChanged();
+    scheduleCalculation(event);
+  };
   body.onchange = event => { if (isQuotePricingEditor(event.target)) markQuotePricingChanged(); scheduleCalculation(event); };
 }
 
@@ -451,8 +478,9 @@ function payload() {
     const stockId=row.querySelector('.stock-filament-select')?.value||'';const spool=stockOptions.find(item=>item.id===stockId);
     const missingTigerPrice=Boolean(spool?.external_source==='tigersystem'&&spool.purchase_cost_eur==null&&override==='');
     const price = override !== '' ? Number(override) : (spool && spool.purchase_cost_eur!=null ? Number(spool.purchase_cost_eur)*fxRate()*1000/Math.max(1,Number(spool.initial_weight_g||1000)) : product ? Number(product.price_eur || 0) * fxRate() * 1000 / Math.max(1, Number(product.weight_g || 1000)) : 0);
-    const stockLabel=spool?`${spool.brand?spool.brand+' · ':''}${spool.material}${spool.color?' · '+spool.color:''}${spool.sku?' · '+spool.sku:''}`:'';
-    if (label || grams || supports || stockId) materials.push({product: product?.product || (stockCatalogSelected && spool ? spool.material : '') || label || spool?.material || 'Filament', product_key: product?.key || '', brand: product ? brandFor(product) : spool?.brand||(stockCatalogSelected?'Stock':selectedBrand), sku: product?.sku || spool?.sku||'', color: product?.color || spool?.color||'', format: product?.format || '', catalog_source:stockCatalogSelected?'stock':(product?'catalog':'custom'), model_g: grams, support_g: supports, price_eur_kg: price, price_is_manual:Boolean(spool?.external_source==='tigersystem'&&override!==''), stock_filament_id:stockId, stock_label:stockLabel});
+    const archivedTiger=row.dataset.archivedTigerSpool==='true';
+    const stockLabel=spool?`${spool.brand?spool.brand+' · ':''}${spool.material}${spool.color?' · '+spool.color:''}${spool.sku?' · '+spool.sku:''}`:(archivedTiger?row.dataset.archivedTigerLabel||'':'');
+    if (label || grams || supports || stockId) materials.push({product: product?.product || (stockCatalogSelected && spool ? spool.material : '') || label || spool?.material || 'Filament', product_key: product?.key || '', brand: product ? brandFor(product) : spool?.brand||(stockCatalogSelected?'Stock':selectedBrand), sku: product?.sku || spool?.sku||'', color: product?.color || spool?.color||'', format: product?.format || (archivedTiger?'TigerSystem':''), catalog_source:stockCatalogSelected?'stock':(product?'catalog':'custom'), model_g: grams, support_g: supports, price_eur_kg: price, price_is_manual:Boolean((spool?.external_source==='tigersystem'&&override!=='')||(archivedTiger&&row.dataset.archivedTigerPriceEdited==='true'&&override!=='')), stock_filament_id:stockId, stock_label:stockLabel});
     const priceCell = row.querySelector('.catalog-price');
     const costCell = row.querySelector('.row-cost');
     if (priceCell) priceCell.textContent = missingTigerPrice?(data.app_settings.language==='en'?'Enter price':'Prix à saisir'):label ? `${money(price)}/kg` : '—';
@@ -881,7 +909,8 @@ function restoreInputs(inputs, client = {}, quote = {}) {
   const materialRows = Array.from({length:Math.max(1,materials.length)}, (_,i) => {
     const material=materials[i]||{};
     const product = (data.catalog || []).find(item => item.key === material.product_key) || (data.catalog || []).find(item => material.sku && item.sku === material.sku && (!material.brand || brandFor(item) === material.brand));
-    return {brand:product?brandFor(product):(material.brand||''),product:product?productLabel(product):(material.product||''),catalog_source:material.catalog_source||(material.stock_filament_id?'stock':'catalog'),model:material.model_g??'',support:material.support_g??'',override:material.price_eur_kg==null?'':Number(material.price_eur_kg)*conversion,stock_id:material.stock_filament_id||''};
+    const archivedTiger=material.stock_external_source==='tigersystem'||(material.format==='TigerSystem'&&material.catalog_source==='stock');
+    return {brand:product?brandFor(product):(material.brand||''),product:product?productLabel(product):(material.product||''),catalog_source:material.catalog_source||(material.stock_filament_id?'stock':'catalog'),model:material.model_g??'',support:material.support_g??'',override:material.price_eur_kg==null?'':Number(material.price_eur_kg)*conversion,stock_id:material.stock_filament_id||'',archived_tiger:archivedTiger,archived_tiger_label:material.stock_label||''};
   });
   fillMaterials(materialRows);
   const savedFees=(inputs.other_fees||[]).map(fee=>({name:fee.name||'',description:fee.description||'',price:Number(fee.price_eur??0)*conversion,quantity:fee.quantity??1}));
@@ -1062,21 +1091,25 @@ async function createQuote(sendByEmail = false) {
   const button = sendByEmail ? $('quote-send-button') : $('quote-button'); button.disabled = true;$('quote-status').classList.remove('quote-status-error'); $('quote-status').textContent = english?(shouldSendEmail?'Creating quote and sending…':'Creating PDF…'):(shouldSendEmail ? 'Création du devis et envoi…' : 'Création du PDF…');
   try {
     const inputs = payload();
-    const incompleteStockRow = [...document.querySelectorAll('#materials-body tr')].some(row =>
-      row.querySelector('.brand-select')?.value === STOCK_CATALOG_VALUE
-      && Number(row.querySelector('.material-model_g')?.value || 0) + Number(row.querySelector('.material-support_g')?.value || 0) > 0
-      && !row.querySelector('.stock-filament-select')?.value);
-    if (incompleteStockRow) throw new Error(english?'Select a saved stock spool for every non-empty stock line.':'Sélectionnez une bobine enregistrée pour chaque ligne de stock utilisée.');
-    const missingTigerPrice=[...document.querySelectorAll('#materials-body tr')].some(row=>{
-      const spool=stockOptions.find(item=>item.id===row.querySelector('.stock-filament-select')?.value);
-      return spool?.external_source==='tigersystem'&&spool.purchase_cost_eur==null&&!row.querySelector('.material-override_price')?.value.trim();
-    });
-    if(missingTigerPrice)throw new Error(english?'Enter an override price per kg for the selected TigerSystem spool.':'Saisissez un prix forcé au kg pour la bobine TigerSystem sélectionnée.');
+    const validateStockSelections=shouldValidateStockSelections();
+    if(validateStockSelections){
+      const incompleteStockRow = [...document.querySelectorAll('#materials-body tr')].some(row =>
+        row.querySelector('.brand-select')?.value === STOCK_CATALOG_VALUE
+        && Number(row.querySelector('.material-model_g')?.value || 0) + Number(row.querySelector('.material-support_g')?.value || 0) > 0
+        && !row.querySelector('.stock-filament-select')?.value
+        && !(row.dataset.archivedTigerSpool==='true'&&row.dataset.archivedTigerPriceEdited==='true'&&row.querySelector('.material-override_price')?.value.trim()!==''));
+      if (incompleteStockRow) throw new Error(english?'Select a saved stock spool for every non-empty stock line.':'Sélectionnez une bobine enregistrée pour chaque ligne de stock utilisée.');
+      const missingTigerPrice=[...document.querySelectorAll('#materials-body tr')].some(row=>{
+        const spool=stockOptions.find(item=>item.id===row.querySelector('.stock-filament-select')?.value);
+        return spool?.external_source==='tigersystem'&&spool.purchase_cost_eur==null&&!row.querySelector('.material-override_price')?.value.trim();
+      });
+      if(missingTigerPrice)throw new Error(english?'Enter an override price per kg for the selected TigerSystem spool.':'Saisissez un prix forcé au kg pour la bobine TigerSystem sélectionnée.');
+    }
     if (currencyCode()!=='EUR'&&!data.currency_rates?.rates?.[currencyCode()]) throw new Error(english?'ECB exchange rates are unavailable. Refresh the sources first.':'Les taux BCE sont indisponibles. Actualisez les sources avant ce devis.');
     if (inputs.region === 'Personnel' && inputs.electricity_rate === null) throw new Error(english?'Configure the personal electricity rate in Settings.':'Configurez le tarif électrique personnel dans les paramètres.');
     if (recipient && !$('client-email').checkValidity()) throw new Error(english?'Enter a valid customer email address.':'Saisissez une adresse e-mail client valide.');
     const quotePayload={inputs,client:{name:$('client-name').value,email:recipient,validity:$('quote-validity').value},description:$('project-description').value,
-      preserve_calculation:preserveQuoteCalculation()};
+      preserve_calculation:!validateStockSelections};
     const response = await fetch(editingQuoteId?`/api/quotes/${encodeURIComponent(editingQuoteId)}`:'/api/quotes', {method:editingQuoteId?'PUT':'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(quotePayload)});
     const result = await response.json(); if (!response.ok) throw new Error(localizedAppError(result.detail || 'Impossible de générer le devis.'));
     $('quote-status').textContent = english?`Quote ${result.number} · version ${result.version||1} saved.`:`Devis ${result.number} · version ${result.version||1} enregistré.`;

@@ -1,5 +1,6 @@
 const $=id=>document.getElementById(id);
 let budget={language:'fr',invoice_page:1,purchase_page:1},requestNumber=0,searchTimer;
+let stockSummaryState={source:'',summary:null,error:'',status:'idle',updatedAt:null},stockSummaryRequest=null,stockSummaryRequestId=0,stockSummaryLoaded=false;
 const isEnglish=()=>budget.language==='en';
 const locale=()=>isEnglish()?'en-GB':'fr-BE';
 const money=(amount,currency='EUR')=>new Intl.NumberFormat(locale(),{style:'currency',currency}).format(Number(amount||0));
@@ -116,6 +117,20 @@ function renderMetrics(){
   $('budget-paid').textContent=sumByCurrency('paid');$('budget-pending').textContent=sumByCurrency('pending');$('budget-vat').textContent=sumByCurrency('vat');
   const currencyList=Object.keys(budget.invoice_totals||{}).join(' · ')||budget.currency||'EUR';
   $('budget-paid-currency').textContent=currencyList;$('budget-pending-currency').textContent=currencyList;$('budget-vat-currency').textContent=currencyList;
+  const remote=budget.stock_source==='tigersystem',stock=stockSummaryState.source===budget.stock_source?stockSummaryState.summary:null;
+  $('budget-stock-value-label').textContent=remote?tr('Valeur estimée du stock filament (HT)','Estimated filament stock value (excl. VAT)'):tr('Valeur estimée du stock filament','Estimated filament stock value');
+  if(!stock){
+    $('budget-stock-value').textContent='—';
+    if(remote&&['idle','loading'].includes(stockSummaryState.status))$('budget-stock-value-note').textContent=tr('Lecture TigerSystem en cours, indépendamment du chargement du Budget.','Loading TigerSystem separately from Budget data.');
+    else if(remote){const reason=stockSummaryState.error?` ${stockSummaryState.error}`:'';$('budget-stock-value-note').textContent=`${tr('Valorisation TigerSystem indisponible; les factures et dépenses restent affichées.','TigerSystem valuation is unavailable; invoices and expenses remain visible.')}${reason}`;}
+    else $('budget-stock-value-note').textContent=tr('Stock de filaments indisponible.','Filament stock is unavailable.');
+    return;
+  }
+  const missing=Number(stock.unpriced_spool_count||0);
+  $('budget-stock-value').textContent=missing&&!Number(stock.estimated_value_eur)?'—':money(stock.estimated_value_eur,'EUR');
+  const basis=remote?tr('Prix produit HT TigerSystem au prorata du poids restant.','TigerSystem product price excl. VAT, prorated by remaining weight.'):tr('Coût d’achat enregistré, au prorata du poids restant.','Recorded purchase cost, prorated by remaining weight.');
+  const updated=remote&&stockSummaryState.updatedAt?` ${tr('Mis à jour à','Updated at')} ${new Date(stockSummaryState.updatedAt).toLocaleTimeString(locale(),{hour:'2-digit',minute:'2-digit'})}.`:'';
+  $('budget-stock-value-note').textContent=`${missing?`${basis} ${tr(`Partielle : prix absent pour ${missing} bobine(s).`,`Partial: price missing for ${missing} spool(s).`)}`:basis}${updated}`;
 }
 function renderMachines(){
   const host=$('budget-machines');host.replaceChildren();
@@ -159,18 +174,51 @@ function setPeriodDefaults(){
   const year=new Intl.DateTimeFormat('en',{timeZone:zone,year:'numeric'}).format(now);
   $('budget-period-start').value=`${year}-01`;$('budget-period-end').value=`${year}-12`;
 }
-async function loadBudget(){
+async function loadBudgetStockSummary(force=false){
+  if(budget.stock_source!=='tigersystem'||stockSummaryRequest||(stockSummaryLoaded&&!force))return stockSummaryRequest;
+  const source=budget.stock_source,requestId=++stockSummaryRequestId;
+  stockSummaryState={source,summary:stockSummaryState.source===source?stockSummaryState.summary:null,error:'',status:'loading',updatedAt:null};renderMetrics();
+  const request=(async()=>{
+    try{
+      const response=await fetch('/api/budget/stock-summary'),result=await response.json();
+      if(!response.ok)throw new Error(result.detail||'TigerSystem stock summary unavailable.');
+      if(requestId!==stockSummaryRequestId||budget.stock_source!==source)return;
+      if(result.stock_source!==source){
+        if(!['local','tigersystem'].includes(result.stock_source))throw new Error('Stock source changed to an unsupported value.');
+        budget.stock_source=result.stock_source;
+        stockSummaryState={source:result.stock_source,summary:result.stock_summary||null,error:result.stock_summary_error||'',status:result.stock_summary_status||'ready',updatedAt:result.stock_summary_updated_at||null};
+        stockSummaryLoaded=true;
+        return;
+      }
+      stockSummaryState={source,summary:result.stock_summary||null,error:result.stock_summary_error||'',status:result.stock_summary_status||'ready',updatedAt:result.stock_summary_updated_at||null};
+    }catch(error){
+      if(requestId!==stockSummaryRequestId||budget.stock_source!==source)return;
+      stockSummaryState={source,summary:null,error:error.message,status:'error',updatedAt:null};
+    }finally{
+      if(requestId===stockSummaryRequestId){if(budget.stock_source===source)stockSummaryLoaded=true;renderMetrics();}
+    }
+  })();
+  stockSummaryRequest=request;
+  try{await request;}finally{if(requestId===stockSummaryRequestId)stockSummaryRequest=null;}
+}
+async function loadBudget(forceStockSummary=false){
   const status=$('budget-status'),sequence=++requestNumber;status.classList.add('hidden');
   const params=new URLSearchParams({invoice_page:String(budget.invoice_page||1),invoice_search:$('invoice-search').value,invoice_status:$('invoice-status').value,purchase_page:String(budget.purchase_page||1),purchase_search:$('purchase-search').value,period_start:$('budget-period-start').value,period_end:$('budget-period-end').value});
   try{
     const response=await fetch(`/api/budget?${params}`),result=await response.json();if(!response.ok)throw new Error(result.detail||'Budget unavailable.');if(sequence!==requestNumber)return;
-    budget={...budget,...result};translateBudget();fillCurrencySelect();renderMetrics();renderMachines();renderCharts();renderInvoices();renderPurchases();
+    const previousSource=budget.stock_source;budget={...budget,...result};
+    if(previousSource!==budget.stock_source||stockSummaryState.source!==budget.stock_source){
+      stockSummaryRequestId++;stockSummaryRequest=null;stockSummaryLoaded=budget.stock_source!=='tigersystem';
+      stockSummaryState={source:budget.stock_source,summary:budget.stock_source==='local'?result.stock_summary:null,error:'',status:budget.stock_source==='local'?'ready':'idle',updatedAt:null};
+    }else if(budget.stock_source==='local')stockSummaryState={source:'local',summary:result.stock_summary,error:'',status:'ready',updatedAt:null};
+    translateBudget();fillCurrencySelect();renderMetrics();renderMachines();renderCharts();renderInvoices();renderPurchases();
+    if(budget.stock_source==='tigersystem')void loadBudgetStockSummary(forceStockSummary);
   }catch(error){if(sequence!==requestNumber)return;status.textContent=error.message;status.classList.remove('hidden');}
 }
 function queueSearch(){clearTimeout(searchTimer);searchTimer=setTimeout(()=>{budget.invoice_page=1;budget.purchase_page=1;loadBudget();},300);}
 document.addEventListener('DOMContentLoaded',async()=>{
   await window.radisAuthReady;setPeriodDefaults();translateBudget();
-  $('budget-refresh').onclick=loadBudget;$('invoice-search').addEventListener('input',queueSearch);$('purchase-search').addEventListener('input',queueSearch);
+  $('budget-refresh').onclick=()=>loadBudget(true);$('invoice-search').addEventListener('input',queueSearch);$('purchase-search').addEventListener('input',queueSearch);
   $('invoice-status').addEventListener('change',()=>{budget.invoice_page=1;loadBudget();});$('budget-chart-currency').addEventListener('change',renderCharts);
   $('budget-period-apply').onclick=()=>{const start=$('budget-period-start').value,end=$('budget-period-end').value;if(!start||!end||start>end){$('budget-period-status').textContent=tr('Vérifiez les mois de début et de fin.','Check the start and end months.');return;}$('budget-period-status').textContent='';budget.invoice_page=1;budget.purchase_page=1;loadBudget();};
   $('invoice-prev').onclick=()=>{budget.invoice_page=Math.max(1,budget.invoice_page-1);loadBudget();};$('invoice-next').onclick=()=>{budget.invoice_page+=1;loadBudget();};

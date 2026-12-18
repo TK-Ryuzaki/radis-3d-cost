@@ -28,6 +28,7 @@ MAX_INVENTORY_PAGES = 500
 TOKEN_REFRESH_SKEW = 90
 LOOKUP_CACHE_SECONDS = 24 * 60 * 60
 INVENTORY_CACHE_SECONDS = 30
+MAX_CACHED_CREDENTIALS = 32
 
 
 class TigerSystemError(RuntimeError):
@@ -43,6 +44,8 @@ _INVENTORIES: dict[str, dict[str, Any]] = {}
 
 
 def _request_error(response: requests.Response, context: str) -> TigerSystemError:
+    if 300 <= response.status_code < 400:
+        return TigerSystemError(f"TigerSystem a redirigé la requête de {context}; la redirection a été refusée.")
     error_code = ""
     try:
         error_code = str(response.json().get("error", {}).get("message", ""))
@@ -63,10 +66,10 @@ def _request_error(response: requests.Response, context: str) -> TigerSystemErro
 
 def _request_json(method: str, url: str, *, context: str, **kwargs: Any) -> dict[str, Any]:
     try:
-        response = requests.request(method, url, timeout=HTTP_TIMEOUT, **kwargs)
+        response = requests.request(method, url, timeout=HTTP_TIMEOUT, allow_redirects=False, **kwargs)
     except requests.RequestException as exc:
         raise TigerSystemError("TigerSystem est injoignable. Vérifiez l’accès Internet du container.") from exc
-    if not response.ok:
+    if 300 <= response.status_code < 400 or not response.ok:
         raise _request_error(response, context)
     try:
         data = response.json()
@@ -94,6 +97,34 @@ def _firebase_config() -> dict[str, Any]:
 
 def _credential_key(email: str, password: str) -> str:
     return hashlib.sha256((email.strip().casefold() + "\0" + password).encode("utf-8")).hexdigest()
+
+
+def _prune_credential_caches(now: float) -> None:
+    for key, token in list(_TOKENS.items()):
+        if float(token.get("expires_at", 0)) <= now:
+            _TOKENS.pop(key, None)
+    for key, inventory in list(_INVENTORIES.items()):
+        if float(inventory.get("expires_at", 0)) <= now:
+            _INVENTORIES.pop(key, None)
+    while len(_TOKENS) > MAX_CACHED_CREDENTIALS:
+        _TOKENS.pop(next(iter(_TOKENS)))
+    while len(_INVENTORIES) > MAX_CACHED_CREDENTIALS:
+        _INVENTORIES.pop(next(iter(_INVENTORIES)))
+
+
+def clear_cache() -> None:
+    """Drop all cached TigerSystem credentials and inventory snapshots."""
+    with _LOCK:
+        _TOKENS.clear()
+        _INVENTORIES.clear()
+
+
+def clear_cached_credentials(email: str, password: str) -> None:
+    """Remove one credential pair's tokens and inventory from memory."""
+    key = _credential_key(email, password)
+    with _LOCK:
+        _TOKENS.pop(key, None)
+        _INVENTORIES.pop(key, None)
 
 
 def _sign_in(email: str, password: str, config: dict[str, Any]) -> dict[str, Any]:
@@ -124,18 +155,27 @@ def _session(email: str, password: str, *, force_refresh: bool = False) -> tuple
     config = _firebase_config()
     key = _credential_key(email, password)
     with _LOCK:
+        _prune_credential_caches(time.time())
         token = _TOKENS.get(key)
         now = time.time()
         if token and not force_refresh and token["expires_at"] > now + TOKEN_REFRESH_SKEW:
+            _TOKENS.pop(key, None)
+            _TOKENS[key] = token
             return token, str(config["projectId"])
-        if token and token.get("refresh_token"):
-            try:
-                token = _refresh_token(token, config)
-            except TigerSystemError:
-                token = _sign_in(email, password, config)
-        else:
+        cached_token = token
+    # Do not hold the shared cache mutex during Firebase network I/O.
+    if cached_token and cached_token.get("refresh_token"):
+        try:
+            token = _refresh_token(cached_token, config)
+        except TigerSystemError:
             token = _sign_in(email, password, config)
+    else:
+        token = _sign_in(email, password, config)
+    with _LOCK:
+        _prune_credential_caches(time.time())
+        _TOKENS.pop(key, None)
         _TOKENS[key] = token
+        _prune_credential_caches(time.time())
     return token, str(config["projectId"])
 
 
@@ -185,12 +225,13 @@ def _firestore_collection(token: dict[str, Any], project_id: str, collection: st
             params["pageToken"] = page_token
         try:
             response = requests.get(url, params=params,
-                                    headers={"Authorization": f"Bearer {token['id_token']}"}, timeout=HTTP_TIMEOUT)
+                                    headers={"Authorization": f"Bearer {token['id_token']}"}, timeout=HTTP_TIMEOUT,
+                                    allow_redirects=False)
         except requests.RequestException as exc:
             raise TigerSystemError("TigerSystem est injoignable. Vérifiez l’accès Internet du container.") from exc
         if response.status_code == 401:
             raise TigerSystemError("La session TigerSystem a expiré; reconnectez le compte dans les paramètres.")
-        if not response.ok:
+        if 300 <= response.status_code < 400 or not response.ok:
             raise _request_error(response, "inventory")
         try:
             data = response.json()
@@ -211,8 +252,8 @@ def _lookup_tables() -> tuple[dict[str, str], dict[str, str]]:
     tables: dict[str, dict[str, str]] = {"brand": {}, "material": {}}
     for kind, url in LOOKUP_URLS.items():
         try:
-            response = requests.get(url, timeout=HTTP_TIMEOUT)
-            if not response.ok:
+            response = requests.get(url, timeout=HTTP_TIMEOUT, allow_redirects=False)
+            if 300 <= response.status_code < 400 or not response.ok:
                 continue
             data = response.json()
             if isinstance(data, list):
@@ -279,7 +320,9 @@ def _product_price(spool: dict[str, Any], products: list[dict[str, Any]], brand:
     TigerSystem stores buyPriceHt on product records, not on each physical spool.
     This is therefore a product-level estimate, not the spool's purchase history.
     """
-    candidates: list[dict[str, Any]] = []
+    exact_candidates: list[float] = []
+    sku_candidates: list[float] = []
+    descriptive_candidates: list[float] = []
     product_id = str(spool.get("id_product") or "").strip()
     sku = _normalized(spool.get("sku") or spool.get("barcode"))
     color = _normalized(spool.get("name") or spool.get("color_name"))
@@ -301,12 +344,12 @@ def _product_price(spool: dict[str, Any], products: list[dict[str, Any]], brand:
         label = product.get("label") if isinstance(product.get("label"), dict) else {}
         seed = product.get("cloudSeed") if isinstance(product.get("cloudSeed"), dict) else {}
         if product_id and (product_key == f"tt:{product_id}" or str(product.get("id_product") or "") == product_id):
-            candidates.append({"price": price_value, "id": product.get("_id")})
+            exact_candidates.append(price_value)
             continue
 
         product_sku = _normalized(product.get("sku") or product.get("ean") or label.get("sku") or seed.get("sku"))
         if sku and product_sku and sku == product_sku:
-            candidates.append({"price": price_value, "id": product.get("_id")})
+            sku_candidates.append(price_value)
             continue
 
         product_brand = _normalized(label.get("brand") or seed.get("brand"))
@@ -318,12 +361,15 @@ def _product_price(spool: dict[str, Any], products: list[dict[str, Any]], brand:
             continue
         if series and product_series and series != product_series:
             continue
-        candidates.append({"price": price_value, "id": product.get("_id")})
+        descriptive_candidates.append(price_value)
 
-    if not candidates:
-        return None
-    prices = {candidate["price"] for candidate in candidates}
-    return next(iter(prices)) if len(prices) == 1 else None
+    # Prefer the strongest available identity. Conflicting weaker matches
+    # cannot invalidate an unambiguous exact product or SKU match.
+    for candidates in (exact_candidates, sku_candidates, descriptive_candidates):
+        if candidates:
+            prices = set(candidates)
+            return next(iter(prices)) if len(prices) == 1 else None
+    return None
 
 
 def _inventory_rows(spools: list[dict[str, Any]], racks: dict[str, str], products: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -391,8 +437,11 @@ def read_inventory(email: str, password: str) -> dict[str, Any]:
     key = _credential_key(email, password)
     now = time.time()
     with _LOCK:
+        _prune_credential_caches(now)
         cached = _INVENTORIES.get(key)
         if cached and cached["expires_at"] > now:
+            _INVENTORIES.pop(key, None)
+            _INVENTORIES[key] = cached
             return {"filaments": [dict(row) for row in cached["filaments"]], "count": cached["count"]}
     token, project_id = _session(email, password)
     try:
@@ -413,5 +462,8 @@ def read_inventory(email: str, password: str) -> dict[str, Any]:
     racks = {str(item.get("_id")): str(item.get("name") or item.get("label") or item.get("_id")) for item in rack_docs}
     rows = _inventory_rows(spools, racks, product_docs)
     with _LOCK:
+        _prune_credential_caches(time.time())
+        _INVENTORIES.pop(key, None)
         _INVENTORIES[key] = {"filaments": rows, "count": len(rows), "expires_at": now + INVENTORY_CACHE_SECONDS}
+        _prune_credential_caches(time.time())
     return {"filaments": [dict(row) for row in rows], "count": len(rows)}
