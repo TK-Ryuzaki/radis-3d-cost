@@ -4504,7 +4504,7 @@ def filament_stock_summary(filaments: list[dict[str, Any]]) -> dict[str, Any]:
 
     return {
         "spool_count": len(filaments),
-        "remaining_weight_g": float(remaining_total.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
+        "remaining_weight_g": float(remaining_total),
         "estimated_value_eur": float(estimated_value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
         "unpriced_spool_count": unpriced_spools,
         "value_complete": unpriced_spools == 0,
@@ -5899,17 +5899,7 @@ def get_budget(invoice_page: int = 1, invoice_search: str = "", invoice_status: 
     stock_source = "tigersystem" if app_settings.get("stock_source") == "tigersystem" else "local"
     stock_summary = None
     stock_summary_error = ""
-    if stock_source == "tigersystem":
-        try:
-            tiger_inventory = read_tigersystem_inventory(
-                str(app_settings.get("tigersystem_email") or ""),
-                decrypt_tigersystem_password(app_settings),
-            )
-            stock_summary = filament_stock_summary(tiger_inventory["filaments"])
-        except TigerSystemError as exc:
-            stock_summary_error = str(exc)
-        except HTTPException as exc:
-            stock_summary_error = str(exc.detail)
+    stock_summary_status = "pending" if stock_source == "tigersystem" else "ready"
     today = datetime.now(timezone).date()
     if not period_start:
         period_start = f"{today.year:04d}-01"
@@ -6104,6 +6094,7 @@ def get_budget(invoice_page: int = 1, invoice_search: str = "", invoice_status: 
             "machines": machine_prices, "machine_purchase_total_eur": sum(machine["purchase_eur"] for machine in machine_prices),
             "expense_total_eur": float(expense_total or 0), "currency_rates": state.get("currency_rates", {}).get("rates", {"EUR": 1}),
             "stock_source": stock_source, "stock_summary": stock_summary, "stock_summary_error": stock_summary_error,
+            "stock_summary_status": stock_summary_status, "stock_summary_updated_at": None,
             "language": language, "currency": app_settings.get("currency", "EUR"), "time_zone": timezone_name,
             "invoice_page": invoice_page, "invoice_pages": invoice_pages, "invoice_count": int(invoice_count),
             "purchase_page": purchase_page, "purchase_pages": purchase_pages, "purchase_count": int(purchase_count),
@@ -6113,3 +6104,40 @@ def get_budget(invoice_page: int = 1, invoice_search: str = "", invoice_status: 
                                                 "pending": [values.get(month, {}).get("pending", 0.0) for month in months]}
                                      for currency, values in invoice_trend_map.items()},
                         "available_currencies": sorted(set(invoice_totals) | set(invoice_trend_map))}}
+
+
+@app.get("/api/budget/stock-summary")
+def get_budget_stock_summary() -> dict[str, Any]:
+    """Load stock valuation independently from Budget's local financial data."""
+    state = read_state(include_documents=False)
+    app_settings = state.get("app_settings", {})
+    stock_source = "tigersystem" if app_settings.get("stock_source") == "tigersystem" else "local"
+    stock_summary: dict[str, Any] | None = None
+    stock_summary_error = ""
+    if stock_source == "tigersystem":
+        try:
+            tiger_inventory = read_tigersystem_inventory(
+                str(app_settings.get("tigersystem_email") or ""),
+                decrypt_tigersystem_password(app_settings),
+            )
+            stock_summary = filament_stock_summary(tiger_inventory["filaments"])
+        except TigerSystemError as exc:
+            stock_summary_error = str(exc)
+        except HTTPException as exc:
+            stock_summary_error = str(exc.detail)
+    else:
+        with connect_database() as connection:
+            local_filament_rows = connection.execute(
+                "SELECT initial_weight_g,remaining_weight_g,purchase_cost_eur FROM radis_stock_filaments WHERE archived_at IS NULL"
+            ).fetchall()
+        stock_summary = filament_stock_summary([
+            {"initial_weight_g": row[0], "remaining_weight_g": row[1], "purchase_cost_eur": row[2]}
+            for row in local_filament_rows
+        ])
+    return {
+        "stock_source": stock_source,
+        "stock_summary": stock_summary,
+        "stock_summary_error": stock_summary_error,
+        "stock_summary_status": "ready" if stock_summary is not None else "error",
+        "stock_summary_updated_at": datetime.now(timezone.utc).isoformat(),
+    }

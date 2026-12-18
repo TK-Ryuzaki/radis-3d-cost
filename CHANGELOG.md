@@ -27,6 +27,10 @@ Les images suivent le versionnage sémantique. Les notes de chaque version sont 
 
 ### Corrigé
 
+- Les totaux et factures du Budget ne sont plus retardés par une lecture lente de TigerSystem : la valorisation est chargée par une requête séparée, réutilisée pendant la pagination et le changement de période. Le bouton Actualiser relance aussi cette lecture.
+- Le poids restant total s’affiche en grammes sous 10 g, afin que les petits restes ne s’arrondissent plus à 0,00 kg.
+- L’interface et la documentation précisent que le CSV RADIS est un export d’inventaire qui ne remplace pas une sauvegarde complète de la base et des volumes.
+
 - Lors d’un renvoi d’e-mail, un lien invité précédent reste valide après un refus SMTP; il est révoqué uniquement après confirmation du nouvel envoi. Un résultat SMTP incertain conserve les deux liens utilisables.
 - Le CSV complet RADIS passe au format version 2 : les textes risqués pour les tableurs sont encodés de manière réversible, les SKU et notes longues sont restaurés sans apostrophe ajoutée ni troncature. Le format version 1 reste importable.
 - Les factures annulées ne sont plus proposées pour déduire le stock; l’API refuse aussi une consommation même si un ancien écran envoie encore leur identifiant.

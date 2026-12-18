@@ -74,6 +74,7 @@ function translateStock() {
     'Importer / exporter le stock de filaments':'Import / export filament stock','Importez les exports InvenTree ou Spoolman, puis téléchargez un CSV compatible.':'Import InvenTree or Spoolman exports, then download a compatible CSV.',
     'Fichier CSV, TSV, XLSX ou JSON':'CSV, TSV, XLSX or JSON file','Poids par défaut si absent (g)':'Default weight if missing (g)','Devise des prix sans devise':'Price currency when unspecified','Analyser le fichier':'Preview file','Importer les bobines':'Import spools',
     'Format d’export':'Export format','RADIS CSV — complet':'RADIS CSV — full','Spoolman CSV':'Spoolman CSV','InvenTree CSV':'InvenTree CSV','Exporter le stock':'Export stock',
+    'Le CSV RADIS est un export d’inventaire, pas une sauvegarde complète : il ne contient ni les seuils d’alerte ni l’historique des mouvements. Pour une restauration complète, sauvegardez PostgreSQL et les volumes Docker RADIS.':'RADIS CSV is an inventory export, not a full backup: it does not include alert thresholds or movement history. For a full restore, back up PostgreSQL and the RADIS Docker volumes.',
     'Déduire une consommation liée à un document':'Deduct stock for a document','Les devis/factures ne retirent pas le stock automatiquement. Validez la sortie quand la fabrication est réellement effectuée.':'Quotes and invoices do not deduct stock automatically. Confirm the stock issue when production is complete.',
     'Devis ou facture avec une bobine liée':'Quote or invoice linked to a spool','Déduire la matière consommée':'Deduct consumed material','Ajouter un matériel':'Add an item',
     'Buses, plateaux, accessoires, huile et pièces d’entretien ou de réparation.':'Nozzles, build plates, accessories, oil and maintenance or repair parts.','Nom':'Name','Catégorie':'Category','Sans catégorie':'Uncategorized',
@@ -238,12 +239,19 @@ function renderFilamentStockSummary(){
   }
   $('filament-summary-count').textContent=Number(summary.spool_count||0).toLocaleString(locale());
   $('filament-summary-count-note').textContent=remote?tr('bobines TigerSystem','TigerSystem spools'):tr('bobines locales','local spools');
-  $('filament-summary-weight').textContent=`${(Number(summary.remaining_weight_g||0)/1000).toLocaleString(locale(),{minimumFractionDigits:2,maximumFractionDigits:2})} kg`;
+  $('filament-summary-weight').textContent=formatRemainingWeight(summary.remaining_weight_g);
   $('filament-summary-weight-note').textContent=tr('poids restant cumulé','total remaining weight');
   $('filament-summary-value').textContent=summary.unpriced_spool_count&&!Number(summary.estimated_value_eur)?'—':money(summary.estimated_value_eur,'EUR');
   const basis=remote?tr('Prix produit HT TigerSystem au prorata du poids restant.','TigerSystem product price excl. VAT, prorated by remaining weight.'):tr('Coût d’achat enregistré, au prorata du poids restant.','Recorded purchase cost, prorated by remaining weight.');
   const missing=Number(summary.unpriced_spool_count||0);
   $('filament-summary-value-note').textContent=missing?`${basis} ${tr(`Partielle : prix absent pour ${missing} bobine(s).`,`Partial: price missing for ${missing} spool(s).`)}`:basis;
+}
+function formatRemainingWeight(grams){
+  const value=Number(grams);
+  if(!Number.isFinite(value)||value<=0)return '0 g';
+  if(value<0.000001)return `< ${Number(0.000001).toLocaleString(locale(),{minimumFractionDigits:6,maximumFractionDigits:6})} g`;
+  if(value<10)return `${value.toLocaleString(locale(),{minimumFractionDigits:0,maximumFractionDigits:6})} g`;
+  return `${(value/1000).toLocaleString(locale(),{minimumFractionDigits:2,maximumFractionDigits:3})} kg`;
 }
 function fillSelect(select, values, selected, allLabel, label = value => value) {
   const first=document.createElement('option');first.value='';first.textContent=allLabel;select.replaceChildren(first);

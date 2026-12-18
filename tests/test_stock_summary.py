@@ -4,7 +4,7 @@ import os
 import tempfile
 import unittest
 from datetime import datetime, timezone
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 _test_data_dir = tempfile.TemporaryDirectory(prefix="radis-stock-summary-tests-")
 with patch.dict(os.environ, {"DATA_DIR": _test_data_dir.name}):
@@ -75,6 +75,13 @@ class FilamentStockSummaryTests(unittest.TestCase):
             "value_complete": True,
         })
 
+    def test_summary_preserves_subgram_small_stock_in_grams(self):
+        summary = main.filament_stock_summary([
+            {"initial_weight_g": 1000, "remaining_weight_g": 0.5, "purchase_cost_eur": 20},
+            {"initial_weight_g": 1000, "remaining_weight_g": 0.004, "purchase_cost_eur": 20},
+        ])
+        self.assertEqual(summary["remaining_weight_g"], 0.504)
+
     def test_stock_api_summarizes_local_table_when_tiger_system_is_disabled(self):
         received_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
         row = ("a" * 32, "Marque", "PLA", "Noir", "", "SKU-1", 1000, 500, 20,
@@ -139,31 +146,44 @@ class FilamentStockSummaryTests(unittest.TestCase):
         self.assertEqual(result["stock_source"], "local")
         self.assertEqual(result["stock_summary"]["estimated_value_eur"], 10)
 
-    def test_budget_api_uses_tiger_summary_without_failing_when_tiger_is_down(self):
+    def test_budget_api_does_not_wait_for_tigersystem_summary(self):
         state = {"app_settings": {"stock_source": "tigersystem", "time_zone": "Europe/Brussels", "language": "fr", "currency": "EUR"},
                  "currency_rates": {"rates": {"EUR": 1}}, "machines": {}}
+        delayed_tiger_read = Mock(side_effect=AssertionError("Budget ne doit pas appeler TigerSystem"))
+        with (
+            patch.object(main, "read_state", return_value=state),
+            patch.object(main, "read_tigersystem_inventory", delayed_tiger_read),
+            patch.object(main, "connect_database", return_value=_BudgetConnection(local_stock_rows=None)),
+        ):
+            result = main.get_budget(period_start="2026-01", period_end="2026-01")
+        self.assertEqual(result["stock_source"], "tigersystem")
+        self.assertIsNone(result["stock_summary"])
+        self.assertEqual(result["stock_summary_status"], "pending")
+        self.assertEqual(result["expense_total_eur"], 0)
+        delayed_tiger_read.assert_not_called()
+
+    def test_separate_budget_summary_endpoint_reports_tiger_value_or_unavailability(self):
+        state = {"app_settings": {"stock_source": "tigersystem", "language": "fr"}}
         inventory = {"filaments": [{"initial_weight_g": 1000, "remaining_weight_g": 250, "purchase_cost_eur": 24}]}
         with (
             patch.object(main, "read_state", return_value=state),
             patch.object(main, "read_tigersystem_inventory", return_value=inventory),
             patch.object(main, "decrypt_tigersystem_password", return_value="fictitious-password"),
-            patch.object(main, "connect_database", return_value=_BudgetConnection(local_stock_rows=None)),
         ):
-            result = main.get_budget(period_start="2026-01", period_end="2026-01")
-        self.assertEqual(result["stock_source"], "tigersystem")
+            result = main.get_budget_stock_summary()
         self.assertEqual(result["stock_summary"]["estimated_value_eur"], 6)
-        self.assertEqual(result["expense_total_eur"], 0)
+        self.assertEqual(result["stock_summary_status"], "ready")
+        self.assertTrue(result["stock_summary_updated_at"])
 
         with (
             patch.object(main, "read_state", return_value=state),
             patch.object(main, "read_tigersystem_inventory", side_effect=main.TigerSystemError("Tiger indisponible")),
             patch.object(main, "decrypt_tigersystem_password", return_value="fictitious-password"),
-            patch.object(main, "connect_database", return_value=_BudgetConnection(local_stock_rows=None)),
         ):
-            unavailable = main.get_budget(period_start="2026-01", period_end="2026-01")
+            unavailable = main.get_budget_stock_summary()
         self.assertIsNone(unavailable["stock_summary"])
         self.assertIn("indisponible", unavailable["stock_summary_error"])
-        self.assertEqual(unavailable["expense_total_eur"], 0)
+        self.assertEqual(unavailable["stock_summary_status"], "error")
 
 
 if __name__ == "__main__":
