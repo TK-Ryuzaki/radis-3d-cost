@@ -1,6 +1,6 @@
 services:
   radis-3d-cost:
-    image: ghcr.io/tk-ryuzaki/3dcost:v0.6.15
+    image: ghcr.io/tk-ryuzaki/3dcost:v0.6.16
     pull_policy: always
     container_name: radis-3d-cost
     restart: unless-stopped
@@ -40,7 +40,7 @@ services:
       - printer-bridge
 
   radis-brother-print:
-    image: ghcr.io/tk-ryuzaki/3dcost:brother-print-v0.6.15
+    image: ghcr.io/tk-ryuzaki/3dcost:brother-print-v0.6.16
     pull_policy: always
     container_name: radis-brother-print
     restart: unless-stopped
@@ -68,7 +68,7 @@ services:
       - no-new-privileges:true
 
   radis-3d-worker:
-    image: ghcr.io/tk-ryuzaki/3dcost:v0.6.15
+    image: ghcr.io/tk-ryuzaki/3dcost:v0.6.16
     pull_policy: always
     container_name: radis-3d-worker
     restart: unless-stopped

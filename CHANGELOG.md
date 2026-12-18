@@ -4,13 +4,7 @@ Les images suivent le versionnage sémantique. Les notes de chaque version sont 
 
 ## [Unreleased]
 
-## [0.6.15] - 2026-12-18
-
-### Corrigé
-
-- Les aides de facturation et d’impression, le choix « Français » dans les réglages anglais et le nom accessible de la carte Stock sont maintenant traduits en anglais.
-
-## [0.6.14] - 2026-12-18
+## [0.6.16] - 2026-12-18
 
 ### Ajouté
 
@@ -21,6 +15,16 @@ Les images suivent le versionnage sémantique. Les notes de chaque version sont 
 ### Amélioré
 
 - Le worker vérifie chaque catalogue une fois par heure et ne le met en file que si sa dernière réussite remonte à au moins 24 heures. Les catalogues ayant reçu une limitation HTTP 429 restent soumis au système de reprise différée existant; CREG et BCE gardent leur cadence quotidienne.
+
+## [0.6.15] - 2026-12-18
+
+### Corrigé
+
+- Les aides de facturation et d’impression, le choix « Français » dans les réglages anglais et le nom accessible de la carte Stock sont maintenant traduits en anglais.
+
+## [0.6.14] - 2026-12-18
+
+### Ajouté
 
 - Les pages Stock et Budget affichent le nombre de bobines, le poids restant cumulé et une valeur estimée du stock de filaments. En mode local, l’estimation répartit le coût enregistré au prorata du poids restant; avec TigerSystem, elle utilise le prix produit HT disponible. Les prix manquants rendent le total explicitement partiel et une indisponibilité TigerSystem n’empêche pas d’afficher le reste du Budget.
 
