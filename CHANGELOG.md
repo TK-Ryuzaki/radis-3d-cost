@@ -39,6 +39,7 @@ Les images suivent le versionnage sémantique. Les notes de chaque version sont 
 - Le prix TigerSystem privilégie l’identifiant produit, puis le SKU, puis les attributs descriptifs; une ambiguïté au niveau prioritaire n’est pas masquée par un résultat plus faible.
 - Le client OIDC d’Authlib utilise HTTPX2 dans l’image Python 3.12; HTTPX reste installé pour la compatibilité des outils de test.
 - L’endpoint de test d’impression charge les paramètres du site avant de produire l’étiquette descriptive; il ne renvoie plus une erreur 500.
+- Les aides de facturation et d’impression, le choix « Français » dans les réglages anglais et l’étiquette d’accessibilité de la carte Stock disposent maintenant de leur traduction anglaise.
 - La mise à jour des anciens PDF ne fabrique pas une justification pour une facture à 0 % qui n’en avait pas enregistré; elle signale le blocage et conserve le document existant.
 - Modifier uniquement la description, le client ou la validité d’un ancien devis conserve le calcul, les tarifs, la devise et le taux de change d’origine dans son JSON et son PDF. Les nouveaux devis continuent d’utiliser les réglages actuels.
 

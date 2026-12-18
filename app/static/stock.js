@@ -97,7 +97,7 @@ function translateStock() {
   }
   const placeholders = {'Rechercher ou saisir un filament':'Search for or enter a filament','Étagère A · bac 2':'Shelf A · bin 2','Marque, matière, couleur, lot…':'Brand, material, color, lot…'};
   document.querySelectorAll('input[placeholder]').forEach(input => {const original=input.dataset.stockFrPlaceholder||input.placeholder;input.dataset.stockFrPlaceholder=original;if(placeholders[original])input.placeholder=placeholders[original];});
-  const attributes={'Étagère A · bac 2':'Shelf A · bin 2','Marque, matière, couleur, lot…':'Brand, material, color, lot…','Fermer':'Close','Logo':'Logo','Progression de l’impression':'Print progress'};
+  const attributes={'Résumé du stock de filaments':'Filament stock summary','Étagère A · bac 2':'Shelf A · bin 2','Marque, matière, couleur, lot…':'Brand, material, color, lot…','Fermer':'Close','Logo':'Logo','Progression de l’impression':'Print progress'};
   for(const node of document.querySelectorAll('[title],[aria-label],[alt]'))for(const attribute of ['title','aria-label','alt'])if(node.hasAttribute(attribute)){const original=node.getAttribute(attribute);if(attributes[original])node.setAttribute(attribute,attributes[original]);}
 }
 
