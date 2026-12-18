@@ -169,24 +169,29 @@ def app_timezone(app_settings: dict[str, Any] | None = None) -> ZoneInfo:
         return ZoneInfo("Europe/Brussels")
 
 
-def normalize_manyfold_url(value: Any) -> str:
+def normalize_external_site_url(value: Any, site_name: str) -> str:
+    error = f"L’URL {site_name} doit être une adresse HTTP ou HTTPS valide, sans identifiants."
     if value is not None and not isinstance(value, str):
-        raise ValueError("L’URL Manyfold doit être une adresse HTTP ou HTTPS valide, sans identifiants.")
+        raise ValueError(error)
     url = (value or "").strip()
     if not url:
         return ""
     if len(url) > 2048 or any(character.isspace() or ord(character) < 32 for character in url) or "\\" in url:
-        raise ValueError("L’URL Manyfold doit être une adresse HTTP ou HTTPS valide, sans identifiants.")
+        raise ValueError(error)
     parsed = urlsplit(url)
     try:
         port = parsed.port
     except ValueError as exc:
-        raise ValueError("L’URL Manyfold doit être une adresse HTTP ou HTTPS valide, sans identifiants.") from exc
+        raise ValueError(error) from exc
     if (parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc or not parsed.hostname
             or parsed.username is not None or parsed.password is not None
             or (parsed.netloc.endswith(":") and port is None)):
-        raise ValueError("L’URL Manyfold doit être une adresse HTTP ou HTTPS valide, sans identifiants.")
+        raise ValueError(error)
     return url
+
+
+def normalize_manyfold_url(value: Any) -> str:
+    return normalize_external_site_url(value, "Manyfold")
 
 
 def seed_state() -> dict[str, Any]:
@@ -204,6 +209,7 @@ def seed_state() -> dict[str, Any]:
             "electricity_default_region": "", "electricity_personal_rate_eur_kwh": None,
             "site_title": "RADIS Laboratory", "page_title": "Calculateur impression 3D",
             "manyfold_url": "", "manyfold_button_enabled": False,
+            "tigerstudio_url": "https://studio.tigersystem.io/", "tigerstudio_button_enabled": True,
             "logo_url": "/static/logo.svg", "favicon_url": "/static/favicon.svg",
             "currency": "EUR", "language": "fr", "time_zone": "Europe/Brussels",
             "ui_font_body_px": 16, "ui_font_small_px": 11, "ui_font_table_px": 10,
@@ -220,6 +226,7 @@ def seed_state() -> dict[str, Any]:
             "oidc_scope": "openid email groups", "local_admin_fallback_enabled": True,
             "local_admin_ip_restriction_enabled": False, "local_admin_allowed_cidrs": [],
             "stock_source": "local", "tigersystem_email": "", "tigersystem_password_encrypted": "",
+            "tigersystem_material_vat_enabled": False, "tigersystem_material_vat_rate": 21,
             "stock_qr_label_mm": 24, "stock_label_width_mm": 54, "stock_label_height_mm": 17,
             "stock_label_printer_name": "",
             "stock_round_printer_enabled": False, "stock_round_printer_ip": "",
@@ -508,7 +515,9 @@ def invoice_payment_details(invoice: dict[str, Any]) -> dict[str, Any]:
     return details if isinstance(details, dict) else {}
 
 
-def refresh_sources(source_ids: list[str] | None = None) -> dict[str, Any]:
+def refresh_sources(source_ids: list[str] | None = None,
+                   refresh_shared: bool | None = None) -> dict[str, Any]:
+    refresh_shared = source_ids is None if refresh_shared is None else bool(refresh_shared)
     with LOCK:
         state = read_state(include_documents=False)
         saved_currency_rates = state.get("currency_rates", {}).get("rates", {"EUR": 1})
@@ -521,7 +530,8 @@ def refresh_sources(source_ids: list[str] | None = None) -> dict[str, Any]:
         started_at = now_iso()
         log_id = uuid4().hex
         state.setdefault("refresh_log", []).insert(
-            0, {"id": log_id, "at": started_at, "status": "running", "messages": ["Actualisation des catalogues démarrée."]}
+            0, {"id": log_id, "at": started_at, "status": "running",
+                "messages": ["Actualisation des catalogues démarrée." if selected_ids else "Actualisation des tarifs et devises démarrée."]}
         )
         state["refresh_log"] = state["refresh_log"][:30]
         catalog_sync = state.setdefault("catalog_sync", {})
@@ -570,7 +580,7 @@ def refresh_sources(source_ids: list[str] | None = None) -> dict[str, Any]:
     currency_result: dict[str, Any] | None = None
     currency_error: str | None = None
     current_currency_rates = saved_currency_rates if isinstance(saved_currency_rates, dict) else {"EUR": 1}
-    if source_ids is None:
+    if refresh_shared:
         try:
             currency_result = refresh_currency_rates()
             current_currency_rates = currency_result.get("rates", current_currency_rates)
@@ -693,7 +703,7 @@ def refresh_sources(source_ids: list[str] | None = None) -> dict[str, Any]:
 
     electricity_result: dict[str, Any] | None = None
     electricity_error: str | None = None
-    if source_ids is None:
+    if refresh_shared:
         try:
             electricity_result = refresh_creg()
         except Exception as exc:
@@ -775,7 +785,7 @@ def refresh_sources(source_ids: list[str] | None = None) -> dict[str, Any]:
         elif errors:
             if source_ids is None:
                 catalog_sync["status"] = "error"
-        elif not enabled_sources:
+        elif not enabled_sources and not refresh_shared:
             catalog_sync["status"] = "disabled"
         catalog_sync["is_refreshing"] = False
         catalog_sync["last_error"] = " | ".join(current_source_errors) if current_source_errors else None
@@ -804,10 +814,11 @@ def refresh_sources(source_ids: list[str] | None = None) -> dict[str, Any]:
 
         log_entry = next((item for item in state.get("refresh_log", []) if item.get("id") == log_id), None)
         if log_entry is not None:
-            if source_ids is None:
+            if refresh_shared:
                 log_entry.setdefault("messages", []).extend([electricity_message, currency_message])
             run_source_errors = current_source_errors if source_ids is None else attempted_source_errors
-            partial = bool(errors or duplicate_source_ids or run_source_errors or electricity_error or currency_error or not enabled_sources)
+            partial = bool(errors or duplicate_source_ids or run_source_errors or electricity_error or currency_error
+                            or (not enabled_sources and not refresh_shared))
             log_entry["status"] = "error" if errors and not fresh_records else "partial" if partial else "success"
             log_entry["completed_at"] = now_iso()
         write_state(state)
@@ -824,7 +835,7 @@ def refresh_sources(source_ids: list[str] | None = None) -> dict[str, Any]:
         result_errors.append(f"CREG : {electricity_error}")
     if currency_error:
         result_errors.append(f"BCE : {currency_error}")
-    if not enabled_sources:
+    if not enabled_sources and not refresh_shared:
         result_errors.append("Aucun catalogue n’est activé.")
     is_partial = bool(result_errors)
     return {
@@ -1458,9 +1469,16 @@ def auth_status(request: Request) -> dict[str, Any]:
             manyfold_url = normalize_manyfold_url(settings.get("manyfold_url"))
         except ValueError:
             manyfold_url = ""
+        try:
+            tigerstudio_url = normalize_external_site_url(settings.get("tigerstudio_url"), "TigerStudio")
+        except ValueError:
+            tigerstudio_url = ""
         response["external_sites"] = {"manyfold": {
             "enabled": settings.get("manyfold_button_enabled") is True and bool(manyfold_url),
             "url": manyfold_url,
+        }, "tigerstudio": {
+            "enabled": settings.get("tigerstudio_button_enabled", defaults["tigerstudio_button_enabled"]) is True and bool(tigerstudio_url),
+            "url": tigerstudio_url,
         }}
     return response
 
@@ -1987,6 +2005,9 @@ def save_settings(payload: dict[str, Any]) -> dict[str, str]:
     if not isinstance(submitted_settings, dict):
         raise HTTPException(status_code=422, detail="Les paramètres généraux doivent être un objet valide.")
     app_settings = dict(submitted_settings)
+    for key in ("tigerstudio_url", "tigerstudio_button_enabled", "tigersystem_material_vat_enabled", "tigersystem_material_vat_rate"):
+        if key not in app_settings:
+            app_settings[key] = stored_settings.get(key, seed_state()["app_settings"][key])
     app_settings["time_zone"] = str(app_settings.get("time_zone") or stored_settings.get("time_zone") or "Europe/Brussels").strip()
     submitted_oidc_secret = str(app_settings.pop("oidc_client_secret", ""))
     clear_oidc_secret = bool(app_settings.pop("clear_oidc_client_secret", False))
@@ -2037,6 +2058,25 @@ def save_settings(payload: dict[str, Any]) -> dict[str, str]:
             raise ValueError("Renseignez une URL valide avant d’afficher le bouton Manyfold.")
         app_settings["manyfold_button_enabled"] = manyfold_enabled
         app_settings["manyfold_url"] = manyfold_url
+        tigerstudio_enabled = app_settings.get("tigerstudio_button_enabled", True)
+        if not isinstance(tigerstudio_enabled, bool):
+            raise ValueError("L’option du bouton TigerStudio doit être une case à cocher valide.")
+        tigerstudio_url = normalize_external_site_url(app_settings.get("tigerstudio_url", "https://studio.tigersystem.io/"), "TigerStudio")
+        if tigerstudio_enabled and not tigerstudio_url:
+            raise ValueError("Renseignez une URL valide avant d’afficher le bouton TigerStudio.")
+        app_settings["tigerstudio_button_enabled"] = tigerstudio_enabled
+        app_settings["tigerstudio_url"] = tigerstudio_url
+        tiger_vat_enabled = app_settings.get("tigersystem_material_vat_enabled", False)
+        if not isinstance(tiger_vat_enabled, bool):
+            raise ValueError("L’option d’ajout de TVA aux prix TigerSystem doit être une case à cocher valide.")
+        try:
+            tiger_vat_rate = float(app_settings.get("tigersystem_material_vat_rate", 21))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Le taux de TVA appliqué aux prix TigerSystem est invalide.") from exc
+        if not math.isfinite(tiger_vat_rate) or not 0 <= tiger_vat_rate <= 100:
+            raise ValueError("Le taux de TVA appliqué aux prix TigerSystem doit être compris entre 0 et 100 %.")
+        app_settings["tigersystem_material_vat_enabled"] = tiger_vat_enabled
+        app_settings["tigersystem_material_vat_rate"] = tiger_vat_rate
         for name, values in machines.items():
             if not str(name).strip():
                 raise ValueError("Chaque machine doit avoir un nom.")
@@ -2944,6 +2984,18 @@ def validate_archived_tigersystem_materials(previous_lines: Any, submitted_lines
             )
 
 
+def tigersystem_quote_material_multiplier(settings: dict[str, Any]) -> float:
+    if settings.get("tigersystem_material_vat_enabled") is not True:
+        return 1.0
+    try:
+        rate = float(settings.get("tigersystem_material_vat_rate", 21))
+    except (TypeError, ValueError):
+        return 1.0
+    if not math.isfinite(rate) or not 0 <= rate <= 100:
+        return 1.0
+    return 1.0 + rate / 100.0
+
+
 def canonicalize_stock_materials(
     inputs: dict[str, Any],
     exchange_rate: float,
@@ -2995,7 +3047,9 @@ def canonicalize_stock_materials(
             if line.get("price_is_manual"):
                 price_eur_kg = supplied_price
             elif spool.get("purchase_cost_eur") is not None:
-                price_eur_kg = float(spool["purchase_cost_eur"]) * exchange_rate * 1000 / max(1.0, float(spool.get("initial_weight_g") or 1000))
+                price_eur_kg = (float(spool["purchase_cost_eur"]) * exchange_rate * 1000
+                                / max(1.0, float(spool.get("initial_weight_g") or 1000))
+                                * tigersystem_quote_material_multiplier(settings))
             else:
                 raise HTTPException(status_code=422, detail="Aucun prix TigerSystem n’est associé à ce produit. Saisissez un prix forcé au kg.")
             parts = [str(value).strip() for value in (spool.get("brand"), spool.get("material"), spool.get("product_key"), spool.get("color"), spool.get("sku")) if value]
@@ -6057,6 +6111,9 @@ def get_budget(invoice_page: int = 1, invoice_search: str = "", invoice_status: 
                 {"initial_weight_g": row[0], "remaining_weight_g": row[1], "purchase_cost_eur": row[2]}
                 for row in local_filament_rows
             ])
+        material_stock_value = connection.execute(
+            "SELECT COALESCE(SUM(quantity * unit_cost_eur),0) FROM radis_stock_materials WHERE archived_at IS NULL"
+        ).fetchone()[0]
     invoice_trend_map: dict[str, dict[str, dict[str, float]]] = {}
     for month, currency, paid, pending in invoice_trends:
         invoice_trend_map.setdefault(str(currency), {})[month] = {"paid": float(paid or 0), "pending": float(pending or 0)}
@@ -6093,6 +6150,7 @@ def get_budget(invoice_page: int = 1, invoice_search: str = "", invoice_status: 
     return {"purchases": purchases_json, "invoices": invoices_json, "invoice_totals": invoice_totals,
             "machines": machine_prices, "machine_purchase_total_eur": sum(machine["purchase_eur"] for machine in machine_prices),
             "expense_total_eur": float(expense_total or 0), "currency_rates": state.get("currency_rates", {}).get("rates", {"EUR": 1}),
+            "material_stock_value_eur": float(material_stock_value or 0),
             "stock_source": stock_source, "stock_summary": stock_summary, "stock_summary_error": stock_summary_error,
             "stock_summary_status": stock_summary_status, "stock_summary_updated_at": None,
             "language": language, "currency": app_settings.get("currency", "EUR"), "time_zone": timezone_name,

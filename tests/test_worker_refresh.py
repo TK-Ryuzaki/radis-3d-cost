@@ -18,7 +18,7 @@ class AutomaticRefreshSchedulingTests(unittest.TestCase):
         self.assertTrue(auto_refresh_due({}, self.now))
 
     def test_recent_success_prevents_automatic_refresh(self) -> None:
-        sync = {"fetched_at": (self.now - timedelta(hours=11)).isoformat()}
+        sync = {"fetched_at": (self.now - timedelta(hours=23)).isoformat()}
         self.assertFalse(auto_refresh_due(sync, self.now))
 
     def test_recent_failed_attempt_prevents_repeated_requests(self) -> None:
@@ -28,10 +28,10 @@ class AutomaticRefreshSchedulingTests(unittest.TestCase):
         }
         self.assertFalse(auto_refresh_due(sync, self.now))
 
-    def test_old_success_and_attempt_allow_automatic_refresh(self) -> None:
+    def test_success_and_attempt_older_than_24_hours_allow_automatic_refresh(self) -> None:
         sync = {
-            "fetched_at": (self.now - timedelta(hours=13)).isoformat(),
-            "last_attempt": (self.now - timedelta(hours=13)).isoformat(),
+            "fetched_at": (self.now - timedelta(hours=25)).isoformat(),
+            "last_attempt": (self.now - timedelta(hours=25)).isoformat(),
         }
         self.assertTrue(auto_refresh_due(sync, self.now))
 

@@ -141,16 +141,19 @@
       if(nav){
         if(english)for(const link of nav.querySelectorAll('a')){const map={'Nouveau devis':'New quote','Devis':'Quotes','Factures':'Invoices','Stock':'Stock','Budget':'Budget','Alertes':'Alerts','Paramètres':'Settings','Compte':'Account'};if(map[link.textContent])link.textContent=map[link.textContent];}
         let accountLink=nav.querySelector('a[href="/account"]');if(!accountLink){accountLink=document.createElement('a');accountLink.href='/account';nav.insertBefore(accountLink,nav.querySelector('#logout-button'));}accountLink.textContent=`${english?'Account':'Compte'} · ${status.user.display_name||status.user.username}`;
-        const applyManyfoldLink=sites=>{
-          const configuration=sites?.manyfold;
-          let link=nav.querySelector('[data-external-site="manyfold"]');
-          if(!configuration?.enabled||!configuration.url){link?.remove();return;}
-          if(!link){link=document.createElement('a');link.dataset.externalSite='manyfold';link.target='_blank';link.rel='noopener noreferrer';nav.insertBefore(link,accountLink);}
-          link.href=configuration.url;link.textContent='Manyfold';link.setAttribute('aria-label',english?'Open Manyfold in a new tab':'Ouvrir Manyfold dans un nouvel onglet');
+        const applyExternalSiteLinks=sites=>{
+          for(const [key,label] of [['manyfold','Manyfold'],['tigerstudio','TigerStudio']]){
+            const configuration=sites?.[key];
+            let link=nav.querySelector(`[data-external-site="${key}"]`);
+            if(!configuration?.enabled||!configuration.url){link?.remove();continue;}
+            if(!link){link=document.createElement('a');link.dataset.externalSite=key;link.target='_blank';link.rel='noopener noreferrer';nav.insertBefore(link,accountLink);}
+            link.href=configuration.url;link.textContent=label;
+            link.setAttribute('aria-label',english?`Open ${label} in a new tab`:`Ouvrir ${label} dans un nouvel onglet`);
+          }
         };
-        applyManyfoldLink(status.external_sites);
+        applyExternalSiteLinks(status.external_sites);
         window.radisRefreshExternalSites=async()=>{
-          try{const response=await nativeFetch('/api/auth/status',{cache:'no-store'});if(response.ok)applyManyfoldLink((await response.json()).external_sites);}catch{}
+          try{const response=await nativeFetch('/api/auth/status',{cache:'no-store'});if(response.ok)applyExternalSiteLinks((await response.json()).external_sites);}catch{}
         };
         if(english&&nav.querySelector('#logout-button'))nav.querySelector('#logout-button').textContent='Sign out';
         for(const link of document.querySelectorAll('[data-access]'))if(!status.user.roles.includes('admin')&&!status.user.roles.includes(link.dataset.access))link.classList.add('hidden');

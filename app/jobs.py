@@ -354,6 +354,8 @@ def retry_background_job(job_id: str) -> tuple[Job, bool]:
         previous_ids = previous.args[2]
         if isinstance(previous_ids, (list, tuple)) and all(isinstance(item, str) for item in previous_ids):
             task_args = (list(previous_ids),)
+            if len(previous.args) > 3 and isinstance(previous.args[3], bool):
+                task_args += (previous.args[3],)
     elif task_kind == "catalog-discovery" and len(previous.args) > 2 and isinstance(previous.args[2], str):
         task_args = (previous.args[2],)
     unique_key = ""
