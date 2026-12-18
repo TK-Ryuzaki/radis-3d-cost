@@ -14,6 +14,7 @@ function translateBudget(){
     'SUIVI FINANCIER':'FINANCIAL OVERVIEW','Dépenses de stock et recettes de facturation hors TVA.':'Inventory spending and invoice revenue excluding VAT.',
     'Période observée':'Observation period','Par défaut, l’année civile complète en cours.':'The current full calendar year is selected by default.','Du mois':'From month','Au mois':'To month','Appliquer':'Apply',
     'Achats de stock cumulés':'Total inventory purchases','Factures payées HT':'Paid invoices excl. VAT','Factures en attente HT':'Pending invoices excl. VAT','TVA des factures émises':'VAT on issued invoices',
+    'Valeur estimée du stock matériel':'Estimated material stock value','Quantité en stock × coût unitaire enregistré.':'On-hand quantity × recorded unit cost.',
     'Achats de stock':'Inventory purchases','Montants d’achat enregistrés par mois, en euros.':'Recorded purchase amounts per month, in euros.','Factures par mois':'Invoices per month',
     'Parc machines':'Printers','Prix d’achat configurés dans les paramètres machine.':'Purchase prices configured in printer settings.','Valeur d’achat totale':'Total purchase value','Prix d’achat':'Purchase price',
     'Montants hors TVA, payés et en attente, par devise.':'Amounts excluding VAT, paid and pending, by currency.','Devise du graphique':'Chart currency','Payées HT':'Paid excl. VAT','En attente HT':'Pending excl. VAT',
@@ -38,6 +39,8 @@ function translateBudget(){
   $('budget-paid-label').textContent=tr('Factures payées HT','Paid invoices excl. VAT');
   $('budget-pending-label').textContent=tr('Factures en attente HT','Pending invoices excl. VAT');
   $('budget-vat-label').textContent=tr('TVA des factures émises','VAT on issued invoices');
+  $('budget-material-stock-value-label').textContent=tr('Valeur estimée du stock matériel','Estimated material stock value');
+  $('budget-material-stock-value-note').textContent=tr('Quantité en stock × coût unitaire enregistré.','On-hand quantity × recorded unit cost.');
   $('budget-machine-title').textContent=tr('Parc machines','Printers');
   $('budget-machine-subtitle').textContent=tr('Prix d’achat configurés dans les paramètres machine.','Purchase prices configured in printer settings.');
   $('budget-machine-total-label').textContent=tr('Valeur d’achat totale','Total purchase value');
@@ -115,6 +118,7 @@ function sumByCurrency(status){
 function renderMetrics(){
   $('budget-expenses').textContent=money(budget.expense_total_eur,'EUR');
   $('budget-paid').textContent=sumByCurrency('paid');$('budget-pending').textContent=sumByCurrency('pending');$('budget-vat').textContent=sumByCurrency('vat');
+  $('budget-material-stock-value').textContent=money(budget.material_stock_value_eur,'EUR');
   const currencyList=Object.keys(budget.invoice_totals||{}).join(' · ')||budget.currency||'EUR';
   $('budget-paid-currency').textContent=currencyList;$('budget-pending-currency').textContent=currencyList;$('budget-vat-currency').textContent=currencyList;
   const remote=budget.stock_source==='tigersystem',stock=stockSummaryState.source===budget.stock_source?stockSummaryState.summary:null;

@@ -23,6 +23,12 @@ const personalElectricityRate = () => {
   const rate = data?.app_settings?.electricity_personal_rate_eur_kwh;
   return rate == null || rate === '' ? null : Number(rate) * fxRate();
 };
+const tigerMaterialVatMultiplier = () => {
+  if(data?.app_settings?.tigersystem_material_vat_enabled!==true)return 1;
+  const rate=Number(data?.app_settings?.tigersystem_material_vat_rate??21);
+  return Number.isFinite(rate)&&rate>=0&&rate<=100?1+rate/100:1;
+};
+const stockSpoolPricePerKg = spool => Number(spool?.purchase_cost_eur||0)*fxRate()*1000/Math.max(1,Number(spool?.initial_weight_g||1000))*(spool?.external_source==='tigersystem'?tigerMaterialVatMultiplier():1);
 const money = (n, currency = currencyCode()) => new Intl.NumberFormat(localeCode(), {style:'currency',currency}).format(Number(n || 0));
 const esc = (v) => String(v ?? '');
 const localizedAppError = message => {
@@ -330,7 +336,7 @@ function fillMaterials(rows = null, appendOnly = false) {
     if (brandSelect.value === STOCK_CATALOG_VALUE) {
       for (const spool of stockOptions) {
         const option = document.createElement('option'); option.value = stockSpoolLabel(spool);
-        const priceLabel=spool.purchase_cost_eur==null?(data.app_settings.language==='en'?'Enter price/kg':'Saisir prix/kg'):`${money(Number(spool.purchase_cost_eur) * fxRate() * 1000 / Math.max(1, Number(spool.initial_weight_g || 1000)))}/kg`;
+        const priceLabel=spool.purchase_cost_eur==null?(data.app_settings.language==='en'?'Enter price/kg':'Saisir prix/kg'):`${money(stockSpoolPricePerKg(spool))}/kg`;
         option.label = `${priceLabel} · ${Number(spool.remaining_weight_g || 0).toFixed(0)} g`;
         datalist.append(option);
       }
@@ -477,7 +483,7 @@ function payload() {
     const override = row.querySelector('.material-override_price').value;
     const stockId=row.querySelector('.stock-filament-select')?.value||'';const spool=stockOptions.find(item=>item.id===stockId);
     const missingTigerPrice=Boolean(spool?.external_source==='tigersystem'&&spool.purchase_cost_eur==null&&override==='');
-    const price = override !== '' ? Number(override) : (spool && spool.purchase_cost_eur!=null ? Number(spool.purchase_cost_eur)*fxRate()*1000/Math.max(1,Number(spool.initial_weight_g||1000)) : product ? Number(product.price_eur || 0) * fxRate() * 1000 / Math.max(1, Number(product.weight_g || 1000)) : 0);
+    const price = override !== '' ? Number(override) : (spool && spool.purchase_cost_eur!=null ? stockSpoolPricePerKg(spool) : product ? Number(product.price_eur || 0) * fxRate() * 1000 / Math.max(1, Number(product.weight_g || 1000)) : 0);
     const archivedTiger=row.dataset.archivedTigerSpool==='true';
     const stockLabel=spool?`${spool.brand?spool.brand+' · ':''}${spool.material}${spool.color?' · '+spool.color:''}${spool.sku?' · '+spool.sku:''}`:(archivedTiger?row.dataset.archivedTigerLabel||'':'');
     if (label || grams || supports || stockId) materials.push({product: product?.product || (stockCatalogSelected && spool ? spool.material : '') || label || spool?.material || 'Filament', product_key: product?.key || '', brand: product ? brandFor(product) : spool?.brand||(stockCatalogSelected?'Stock':selectedBrand), sku: product?.sku || spool?.sku||'', color: product?.color || spool?.color||'', format: product?.format || (archivedTiger?'TigerSystem':''), catalog_source:stockCatalogSelected?'stock':(product?'catalog':'custom'), model_g: grams, support_g: supports, price_eur_kg: price, price_is_manual:Boolean((spool?.external_source==='tigersystem'&&override!=='')||(archivedTiger&&row.dataset.archivedTigerPriceEdited==='true'&&override!=='')), stock_filament_id:stockId, stock_label:stockLabel});
@@ -969,7 +975,13 @@ async function initCalculator() {
     await loadBootstrap();
     let stockOptionsError='';
     try{const response=await fetch('/api/stock/filament-options');if(response.ok)stockOptions=await response.json();else{const failure=await response.json().catch(()=>({}));stockOptionsError=failure.detail||'Impossible de charger les bobines du stock.';}}catch(error){stockOptionsError=error.message||'Impossible de charger les bobines du stock.';stockOptions=[];}
-    const stockNote=$('stock-quote-note');if(stockNote&&data.app_settings.stock_source==='tigersystem')stockNote.textContent=data.app_settings.language==='en'?'TigerSystem stock is read-only. Product price is used when available; otherwise enter a per-kg override. Quotes do not deduct external stock.':'Le stock TigerSystem est en lecture seule. Le prix produit est repris s’il existe; sinon saisissez un prix forcé au kg. Les devis ne déduisent pas le stock externe.';
+    const stockNote=$('stock-quote-note');if(stockNote&&data.app_settings.stock_source==='tigersystem'){
+      const taxEnabled=data.app_settings.tigersystem_material_vat_enabled===true,rate=Number(data.app_settings.tigersystem_material_vat_rate??21);
+      const taxNotice=data.app_settings.language==='en'
+        ?(taxEnabled?`The configured ${rate}% VAT is added to material cost.`:'VAT is not added; enable it in Settings if needed.')
+        :(taxEnabled?`La TVA configurée de ${rate}% est ajoutée au coût matière.`:'La TVA n’est pas ajoutée; activez-la dans les paramètres si nécessaire.');
+      stockNote.textContent=data.app_settings.language==='en'?`TigerSystem stock is read-only. Product prices are excl. VAT. ${taxNotice} A manual override is treated as final. Quotes do not deduct external stock.`:`Le stock TigerSystem est en lecture seule. Ses prix produit sont HT. ${taxNotice} Un prix forcé est considéré comme final. Les devis ne déduisent pas le stock externe.`;
+    }
     fillMachines(); fillRegions(); fillMaterials([{}]); renderFees([{name:'',price:'',quantity:'1'}]); applyQuoteDefaults(); paintFreshness(); renderCatalogStatuses();
     if(stockOptionsError)setQuoteStatus(stockOptionsError,true);
     $('quote-validity').value=data.app_settings.language==='en'&&data.app_settings.default_validity==='30 jours'?'30 days':(data.app_settings.default_validity||'30 jours');

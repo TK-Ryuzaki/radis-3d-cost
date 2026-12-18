@@ -5,11 +5,12 @@ from __future__ import annotations
 from .jobs import prune_resolved_job_history, release_active_job
 
 
-def refresh_sources_task(job_id: str, active_key: str, source_ids: list[str] | None = None) -> dict[str, object]:
+def refresh_sources_task(job_id: str, active_key: str, source_ids: list[str] | None = None,
+                        refresh_shared: bool | None = None) -> dict[str, object]:
     from .main import refresh_sources
 
     try:
-        result = refresh_sources(source_ids)
+        result = refresh_sources(source_ids, refresh_shared)
         prune_resolved_job_history("catalog-refresh", job_id, result)
         return result
     finally:

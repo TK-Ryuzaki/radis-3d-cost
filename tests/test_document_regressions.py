@@ -366,6 +366,8 @@ class BudgetRoundingRegressionTests(unittest.TestCase):
 
             def execute(self, query, _params=()):
                 self.queries.append(query)
+                if "FROM radis_stock_materials" in str(query):
+                    return _Cursor((0,))
                 return self.responses[len(self.queries) - 1]
 
         connection = FakeConnection()
