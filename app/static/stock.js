@@ -222,6 +222,29 @@ function configureStockSourceView(){
     panel.hidden=!active;panel.classList.toggle('hidden',!active);
   }
 }
+function renderFilamentStockSummary(){
+  const summary=inventory.stock_summary,remote=inventory.source==='tigersystem';
+  $('filament-summary-count-label').textContent=tr('Bobines','Spools');
+  $('filament-summary-weight-label').textContent=tr('Poids restant','Remaining weight');
+  $('filament-summary-value-label').textContent=remote?tr('Valeur estimée du stock (HT)','Estimated stock value (excl. VAT)'):tr('Valeur estimée du stock','Estimated stock value');
+  if(!summary){
+    $('filament-summary-count').textContent='—';
+    $('filament-summary-weight').textContent='—';
+    $('filament-summary-value').textContent='—';
+    $('filament-summary-count-note').textContent=tr('Données indisponibles','Data unavailable');
+    $('filament-summary-weight-note').textContent=remote?tr('TigerSystem indisponible','TigerSystem unavailable'):tr('Stock indisponible','Stock unavailable');
+    $('filament-summary-value-note').textContent=inventory.stock_summary_error||tr('Valeur indisponible','Value unavailable');
+    return;
+  }
+  $('filament-summary-count').textContent=Number(summary.spool_count||0).toLocaleString(locale());
+  $('filament-summary-count-note').textContent=remote?tr('bobines TigerSystem','TigerSystem spools'):tr('bobines locales','local spools');
+  $('filament-summary-weight').textContent=`${(Number(summary.remaining_weight_g||0)/1000).toLocaleString(locale(),{minimumFractionDigits:2,maximumFractionDigits:2})} kg`;
+  $('filament-summary-weight-note').textContent=tr('poids restant cumulé','total remaining weight');
+  $('filament-summary-value').textContent=summary.unpriced_spool_count&&!Number(summary.estimated_value_eur)?'—':money(summary.estimated_value_eur,'EUR');
+  const basis=remote?tr('Prix produit HT TigerSystem au prorata du poids restant.','TigerSystem product price excl. VAT, prorated by remaining weight.'):tr('Coût d’achat enregistré, au prorata du poids restant.','Recorded purchase cost, prorated by remaining weight.');
+  const missing=Number(summary.unpriced_spool_count||0);
+  $('filament-summary-value-note').textContent=missing?`${basis} ${tr(`Partielle : prix absent pour ${missing} bobine(s).`,`Partial: price missing for ${missing} spool(s).`)}`:basis;
+}
 function fillSelect(select, values, selected, allLabel, label = value => value) {
   const first=document.createElement('option');first.value='';first.textContent=allLabel;select.replaceChildren(first);
   for (const value of values) {const option=document.createElement('option');option.value=value;option.textContent=label(value);select.append(option);}
@@ -553,7 +576,7 @@ async function loadDocuments() {
   const select=$('stock-document-select');try{const docs=await api('/api/stock/documents');select.replaceChildren(new Option(tr('Sélectionner…','Select…'),''));for(const doc of docs){const option=new Option(`${doc.type==='invoice'?tr('Facture','Invoice'):tr('Devis','Quote')} ${doc.reference}${doc.consumed?` · ${tr('déjà déduit','already consumed')}`:''}`,JSON.stringify({type:doc.type,id:doc.id}));option.disabled=doc.consumed;select.add(option);}$('consume-document').disabled=!docs.some(doc=>!doc.consumed);}catch{$('consume-document').disabled=true;}
 }
 async function loadStock() {
-  try{inventory=await api('/api/stock?history_limit=5000');translateStock();configureStockSourceView();const filamentId=new URLSearchParams(location.search).get('filament');if(filamentId&&!$('filament-search').value&&!inventory.filaments_read_only)$('filament-search').value=filamentId;catalogDatalist();refreshFilters();renderCategories();renderFilaments();renderMaterials();renderMovements();await loadDocuments();if(inventory.language==='en'){$('stock-heading').textContent='Stock';$('stock-subtitle').textContent='Spools, consumables, locations and inventory movements.';}}
+  try{inventory=await api('/api/stock?history_limit=5000');translateStock();configureStockSourceView();renderFilamentStockSummary();const filamentId=new URLSearchParams(location.search).get('filament');if(filamentId&&!$('filament-search').value&&!inventory.filaments_read_only)$('filament-search').value=filamentId;catalogDatalist();refreshFilters();renderCategories();renderFilaments();renderMaterials();renderMovements();await loadDocuments();if(inventory.language==='en'){$('stock-heading').textContent='Stock';$('stock-subtitle').textContent='Spools, consumables, locations and inventory movements.';}}
   catch(error){setStatus(error.message,true);}
 }
 

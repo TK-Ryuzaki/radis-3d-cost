@@ -116,6 +116,17 @@ function renderMetrics(){
   $('budget-paid').textContent=sumByCurrency('paid');$('budget-pending').textContent=sumByCurrency('pending');$('budget-vat').textContent=sumByCurrency('vat');
   const currencyList=Object.keys(budget.invoice_totals||{}).join(' · ')||budget.currency||'EUR';
   $('budget-paid-currency').textContent=currencyList;$('budget-pending-currency').textContent=currencyList;$('budget-vat-currency').textContent=currencyList;
+  const stock=budget.stock_summary,remote=budget.stock_source==='tigersystem';
+  $('budget-stock-value-label').textContent=remote?tr('Valeur estimée du stock filament (HT)','Estimated filament stock value (excl. VAT)'):tr('Valeur estimée du stock filament','Estimated filament stock value');
+  if(!stock){
+    $('budget-stock-value').textContent='—';
+    $('budget-stock-value-note').textContent=remote?tr('TigerSystem indisponible; les autres données du budget restent accessibles.','TigerSystem is unavailable; the rest of the budget remains available.'):tr('Stock de filaments indisponible.','Filament stock is unavailable.');
+    return;
+  }
+  const missing=Number(stock.unpriced_spool_count||0);
+  $('budget-stock-value').textContent=missing&&!Number(stock.estimated_value_eur)?'—':money(stock.estimated_value_eur,'EUR');
+  const basis=remote?tr('Prix produit HT TigerSystem au prorata du poids restant.','TigerSystem product price excl. VAT, prorated by remaining weight.'):tr('Coût d’achat enregistré, au prorata du poids restant.','Recorded purchase cost, prorated by remaining weight.');
+  $('budget-stock-value-note').textContent=missing?`${basis} ${tr(`Partielle : prix absent pour ${missing} bobine(s).`,`Partial: price missing for ${missing} spool(s).`)}`:basis;
 }
 function renderMachines(){
   const host=$('budget-machines');host.replaceChildren();

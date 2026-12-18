@@ -345,6 +345,7 @@ class BudgetTotalsTests(unittest.TestCase):
                     FakeCursor(many=[("RADIS-F-TEST", "Client fictif", self.status, legacy_payload)]),
                     FakeCursor((0,)),
                     FakeCursor(many=[]),
+                    FakeCursor(many=[]),
                 ]
                 return results[len(self.queries) - 1]
 

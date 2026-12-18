@@ -21,7 +21,7 @@ import anyio
 import urllib.error
 import urllib.request
 from copy import deepcopy
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from email.message import EmailMessage
@@ -4471,6 +4471,46 @@ def filament_stock_row(row: tuple[Any, ...]) -> dict[str, Any]:
             "low_stock_alert_threshold_g": float(row[16])}
 
 
+def filament_stock_summary(filaments: list[dict[str, Any]]) -> dict[str, Any]:
+    """Summarize remaining filament and prorated purchase value in EUR."""
+    remaining_total = Decimal("0")
+    estimated_value = Decimal("0")
+    unpriced_spools = 0
+    for filament in filaments:
+        try:
+            remaining = Decimal(str(filament.get("remaining_weight_g") or 0))
+        except (InvalidOperation, TypeError, ValueError):
+            remaining = Decimal("0")
+        if not remaining.is_finite() or remaining < 0:
+            remaining = Decimal("0")
+        remaining_total += remaining
+        if remaining <= 0:
+            continue
+
+        try:
+            initial = Decimal(str(filament.get("initial_weight_g") or 0))
+        except (InvalidOperation, TypeError, ValueError):
+            initial = Decimal("0")
+        try:
+            price_value = filament.get("purchase_cost_eur")
+            price = None if price_value is None else Decimal(str(price_value))
+        except (InvalidOperation, TypeError, ValueError):
+            price = None
+        if (price is None or not price.is_finite() or price < 0
+                or not initial.is_finite() or initial <= 0):
+            unpriced_spools += 1
+            continue
+        estimated_value += price * min(remaining, initial) / initial
+
+    return {
+        "spool_count": len(filaments),
+        "remaining_weight_g": float(remaining_total.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
+        "estimated_value_eur": float(estimated_value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
+        "unpriced_spool_count": unpriced_spools,
+        "value_complete": unpriced_spools == 0,
+    }
+
+
 def material_stock_row(row: tuple[Any, ...]) -> dict[str, Any]:
     return {"id": row[0], "name": row[1], "category": row[2], "quantity": float(row[3]), "unit": row[4],
             "minimum_quantity": float(row[5]), "unit_cost_eur": float(row[6]), "location": row[7], "sku": row[8],
@@ -4508,6 +4548,7 @@ def get_stock(history_limit: int = 1000) -> dict[str, Any]:
         except HTTPException as exc:
             filament_error = str(exc.detail)
             filaments = []
+        stock_summary = filament_stock_summary(filaments) if not filament_error else None
         with connect_database() as connection:
             materials = connection.execute(
                 """SELECT id,name,category,quantity,unit,minimum_quantity,unit_cost_eur,location,sku,notes,created_by,updated_at,low_stock_alert_enabled
@@ -4520,6 +4561,7 @@ def get_stock(history_limit: int = 1000) -> dict[str, Any]:
             ).fetchall()
             categories = connection.execute("SELECT id,name FROM radis_stock_categories ORDER BY lower(name)").fetchall()
         return {"filaments": filaments, "filament_error": filament_error,
+                "stock_summary": stock_summary, "stock_summary_error": filament_error,
                 "materials": [material_stock_row(row) for row in materials],
                 "categories": [{"id": row[0], "name": row[1]} for row in categories],
                 "movements": [{"id": row[0], "item_type": row[1], "item_id": row[2], "type": row[3], "quantity": float(row[4]),
@@ -4544,7 +4586,9 @@ def get_stock(history_limit: int = 1000) -> dict[str, Any]:
                FROM radis_stock_movements ORDER BY occurred_at DESC,id DESC LIMIT %s""", (history_limit,)
         ).fetchall()
         categories = connection.execute("SELECT id,name FROM radis_stock_categories ORDER BY lower(name)").fetchall()
-    return {"filaments": [filament_stock_row(row) for row in filaments],
+    filament_rows = [filament_stock_row(row) for row in filaments]
+    stock_summary = filament_stock_summary(filament_rows)
+    return {"filaments": filament_rows, "stock_summary": stock_summary, "stock_summary_error": "",
             "materials": [material_stock_row(row) for row in materials],
             "categories": [{"id": row[0], "name": row[1]} for row in categories],
             "movements": [{"id": row[0], "item_type": row[1], "item_id": row[2], "type": row[3], "quantity": float(row[4]),
@@ -5852,6 +5896,20 @@ def get_budget(invoice_page: int = 1, invoice_search: str = "", invoice_status: 
     timezone_name = str(app_settings.get("time_zone") or "Europe/Brussels")
     timezone = app_timezone(app_settings)
     language = app_settings.get("language", "fr")
+    stock_source = "tigersystem" if app_settings.get("stock_source") == "tigersystem" else "local"
+    stock_summary = None
+    stock_summary_error = ""
+    if stock_source == "tigersystem":
+        try:
+            tiger_inventory = read_tigersystem_inventory(
+                str(app_settings.get("tigersystem_email") or ""),
+                decrypt_tigersystem_password(app_settings),
+            )
+            stock_summary = filament_stock_summary(tiger_inventory["filaments"])
+        except TigerSystemError as exc:
+            stock_summary_error = str(exc)
+        except HTTPException as exc:
+            stock_summary_error = str(exc.detail)
     today = datetime.now(timezone).date()
     if not period_start:
         period_start = f"{today.year:04d}-01"
@@ -6001,6 +6059,14 @@ def get_budget(invoice_page: int = 1, invoice_search: str = "", invoice_status: 
             pg_sql.SQL("SELECT item_type,item_id,quantity,unit,total_cost_eur,reference,details,actor,occurred_at,item_label FROM radis_stock_movements {} ORDER BY occurred_at DESC,id DESC LIMIT %s OFFSET %s").format(purchase_where),
             purchase_params + [page_size, (purchase_page - 1) * page_size],
         ).fetchall()
+        if stock_source == "local":
+            local_filament_rows = connection.execute(
+                "SELECT initial_weight_g,remaining_weight_g,purchase_cost_eur FROM radis_stock_filaments WHERE archived_at IS NULL"
+            ).fetchall()
+            stock_summary = filament_stock_summary([
+                {"initial_weight_g": row[0], "remaining_weight_g": row[1], "purchase_cost_eur": row[2]}
+                for row in local_filament_rows
+            ])
     invoice_trend_map: dict[str, dict[str, dict[str, float]]] = {}
     for month, currency, paid, pending in invoice_trends:
         invoice_trend_map.setdefault(str(currency), {})[month] = {"paid": float(paid or 0), "pending": float(pending or 0)}
@@ -6037,6 +6103,7 @@ def get_budget(invoice_page: int = 1, invoice_search: str = "", invoice_status: 
     return {"purchases": purchases_json, "invoices": invoices_json, "invoice_totals": invoice_totals,
             "machines": machine_prices, "machine_purchase_total_eur": sum(machine["purchase_eur"] for machine in machine_prices),
             "expense_total_eur": float(expense_total or 0), "currency_rates": state.get("currency_rates", {}).get("rates", {"EUR": 1}),
+            "stock_source": stock_source, "stock_summary": stock_summary, "stock_summary_error": stock_summary_error,
             "language": language, "currency": app_settings.get("currency", "EUR"), "time_zone": timezone_name,
             "invoice_page": invoice_page, "invoice_pages": invoice_pages, "invoice_count": int(invoice_count),
             "purchase_page": purchase_page, "purchase_pages": purchase_pages, "purchase_count": int(purchase_count),

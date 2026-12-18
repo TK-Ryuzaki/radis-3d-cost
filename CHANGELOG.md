@@ -6,6 +6,8 @@ Les images suivent le versionnage sémantique. Les notes de chaque version sont 
 
 ### Ajouté
 
+- Les pages Stock et Budget affichent le nombre de bobines, le poids restant cumulé et une valeur estimée du stock de filaments. En mode local, l’estimation répartit le coût enregistré au prorata du poids restant; avec TigerSystem, elle utilise le prix produit HT disponible. Les prix manquants rendent le total explicitement partiel et une indisponibilité TigerSystem n’empêche pas d’afficher le reste du Budget.
+
 - Les paramètres de facturation distinguent le pays d’établissement (Belgique, France ou autre) et le régime de TVA pris en charge. La franchise belge ou française applique 0 % aux nouveaux devis et ajoute sa mention aux PDF; les factures à 0 % en régime normal demandent le motif et la mention correspondants.
 - Les mentions françaises sont adaptées à la date du document : références du CGI jusqu’au 31 décembre 2026, puis références du CIBS qui entre en vigueur le 1er janvier 2027.
 - Une facture à 0 % avec motif connu exige les numéros TVA de l’émetteur et du client pour l’autoliquidation et les livraisons intracommunautaires de biens. RADIS rappelle les limites de ses contrôles et les justificatifs à conserver.
