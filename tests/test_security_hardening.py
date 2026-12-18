@@ -335,6 +335,8 @@ class BudgetTotalsTests(unittest.TestCase):
 
             def execute(self, query, _params=()):
                 self.queries.append(query)
+                if "FROM radis_stock_materials" in str(query):
+                    return FakeCursor((0,))
                 paid = self.status == "paid"
                 results = [
                     FakeCursor((0,)),

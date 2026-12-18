@@ -41,8 +41,9 @@ class _StockConnection:
 
 
 class _BudgetConnection:
-    def __init__(self, local_stock_rows=()):
+    def __init__(self, local_stock_rows=(), material_stock_value=0):
         self.local_stock_rows = None if local_stock_rows is None else list(local_stock_rows)
+        self.material_stock_value = material_stock_value
         self.responses = [
             _Cursor((0,)), _Cursor(rows=[]), _Cursor(rows=[]), _Cursor(rows=[]),
             _Cursor((0,)), _Cursor(rows=[]), _Cursor((0,)), _Cursor(rows=[]),
@@ -57,7 +58,9 @@ class _BudgetConnection:
     def __exit__(self, *_args):
         return False
 
-    def execute(self, *_args, **_kwargs):
+    def execute(self, query, *_args, **_kwargs):
+        if "FROM radis_stock_materials" in str(query):
+            return _Cursor((self.material_stock_value,))
         response = self.responses[self.calls]
         self.calls += 1
         return response
@@ -137,7 +140,7 @@ class FilamentStockSummaryTests(unittest.TestCase):
     def test_budget_api_returns_local_filament_value(self):
         state = {"app_settings": {"stock_source": "local", "time_zone": "Europe/Brussels", "language": "fr", "currency": "EUR"},
                  "currency_rates": {"rates": {"EUR": 1}}, "machines": {}}
-        connection = _BudgetConnection([(1000, 500, 20)])
+        connection = _BudgetConnection([(1000, 500, 20)], material_stock_value=37.5)
         with (
             patch.object(main, "read_state", return_value=state),
             patch.object(main, "connect_database", return_value=connection),
@@ -145,6 +148,7 @@ class FilamentStockSummaryTests(unittest.TestCase):
             result = main.get_budget(period_start="2026-01", period_end="2026-01")
         self.assertEqual(result["stock_source"], "local")
         self.assertEqual(result["stock_summary"]["estimated_value_eur"], 10)
+        self.assertEqual(result["material_stock_value_eur"], 37.5)
 
     def test_budget_api_does_not_wait_for_tigersystem_summary(self):
         state = {"app_settings": {"stock_source": "tigersystem", "time_zone": "Europe/Brussels", "language": "fr", "currency": "EUR"},
